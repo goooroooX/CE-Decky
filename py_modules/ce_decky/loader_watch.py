@@ -28,6 +28,18 @@ it, so in both shapes the grandparent is gone exactly when the loader is.
 A grandparent that is PID 1 counts as gone, because that is the case where the
 parent was the only thing between this process and init.
 
+Nor does the parent changing say it, under the forkserver. CPython hands every
+process the forkserver starts the write end of the forkserver's "alive" pipe
+(`Lib/multiprocessing/forkserver.py`, `_serve_one`), and the forkserver leaves
+only once every write end is closed. So while this plugin lives, the forkserver
+lives, and a loader killed on its own leaves this process's parent exactly
+where it was. When the parent is a forkserver, which its command line says,
+the grandparent going is therefore enough on its own. Under `fork` or `spawn`
+both still have to change, as before: there the grandparent is the bootloader,
+and it going alone while the loader lives is not the loader going. A parent
+whose command line cannot be read is taken as not a forkserver, which is the
+rule this had before, and the line that says the watch is armed names which.
+
 Where the ancestry cannot be read at start, nothing is armed and the plugin
 behaves as it did before this existed: a watch that cannot tell the two cases
 apart is worse than none.
@@ -53,6 +65,12 @@ POLL_S = 1.0
 
 PROC_ROOT = Path("/proc")
 
+# What CPython's forkserver is started with: `-c 'from multiprocessing.forkserver
+# import main; main(...)'`, read on the device as `PluginLoader -B -S -I -c ...
+# multiprocessing.forkserver ...`.
+FORKSERVER_MARKER = b"multiprocessing.forkserver"
+MAX_CMDLINE_BYTES = 64 * 1024
+
 
 @dataclass(frozen=True)
 class ProcessStat:
@@ -74,6 +92,10 @@ def read_stat(pid: int, proc_root: Path = PROC_ROOT) -> ProcessStat | None:
         text = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
+    return _parse_stat(pid, text)
+
+
+def _parse_stat(pid: int, text: str) -> ProcessStat | None:
     end = text.rfind(")")
     if end < 0:
         return None
@@ -86,6 +108,34 @@ def read_stat(pid: int, proc_root: Path = PROC_ROOT) -> ProcessStat | None:
         return ProcessStat(pid=pid, ppid=int(rest[1]), state=rest[0], start_ticks=int(rest[19]))
     except ValueError:
         return None
+
+
+def is_gone(expected: ProcessStat, proc_root: Path = PROC_ROOT) -> bool:
+    """Whether the process recorded as `expected` has provably gone.
+
+    Stricter than `not is_alive`, because the watch acts on it: only a missing
+    `stat`, another start time or a zombie is an answer. Any other failure to
+    read raises, and the watch asks again a second later rather than leave a
+    living loader over one unreadable file.
+    """
+    try:
+        text = (proc_root / str(expected.pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    current = _parse_stat(expected.pid, text)
+    if current is None:
+        raise ValueError(f"unreadable stat for {expected.pid}")
+    return current.start_ticks != expected.start_ticks or current.state in {"Z", "X", "x"}
+
+
+def is_forkserver(pid: int, proc_root: Path = PROC_ROOT) -> bool | None:
+    """Whether one process is CPython's forkserver, or None when that cannot be read."""
+    try:
+        with (proc_root / str(pid) / "cmdline").open("rb") as handle:
+            command = handle.read(MAX_CMDLINE_BYTES)
+    except OSError:
+        return None
+    return FORKSERVER_MARKER in command
 
 
 def is_alive(expected: ProcessStat, proc_root: Path = PROC_ROOT) -> bool:
@@ -116,6 +166,7 @@ class LoaderWatch:
         self._thread: threading.Thread | None = None
         self._parent: int | None = None
         self._grandparent: ProcessStat | None = None
+        self._forkserver = False
 
     def arm(self) -> dict[str, object]:
         """Record the ancestry and start watching it; say what was recorded.
@@ -137,13 +188,16 @@ class LoaderWatch:
                     "armed": False, "reason": "grandparent_unreadable",
                     "parent_pid": parent, "grandparent_pid": parent_stat.ppid,
                 }
+        forkserver = is_forkserver(parent, self._proc_root)
         self._parent = parent
         self._grandparent = grandparent
+        self._forkserver = bool(forkserver)
         self._thread = threading.Thread(target=self._run, name="ce-decky-loader-watch", daemon=True)
         self._thread.start()
         return {
             "armed": True, "parent_pid": parent,
             "grandparent_pid": grandparent.pid if grandparent is not None else parent_stat.ppid,
+            "parent_kind": "forkserver" if forkserver else ("direct" if forkserver is False else "unknown"),
         }
 
     def stop(self) -> None:
@@ -155,9 +209,12 @@ class LoaderWatch:
         if self._parent is None:
             return None
         current = self._getppid()
-        if current == self._parent:
+        # Under a forkserver this plugin keeps alive, an unchanged parent says
+        # nothing, so the loader it was started under is read every time. One
+        # small file a second; anywhere else the parent changing comes first.
+        if current == self._parent and not (self._forkserver and self._grandparent is not None):
             return None
-        if self._grandparent is not None and is_alive(self._grandparent, self._proc_root):
+        if self._grandparent is not None and not is_gone(self._grandparent, self._proc_root):
             return None
         return {
             "parent_pid": self._parent,

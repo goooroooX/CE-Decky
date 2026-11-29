@@ -224,6 +224,7 @@ class _Ancestry:
         _write_stat(root, 2256, ppid=1781, start=691)
         _write_stat(root, 1781, ppid=1598, start=620)
         _write_stat(root, 1598, ppid=1, start=587)
+        (root / "2256" / "cmdline").write_bytes(b"PluginLoader\x00-c\x00from multiprocessing.forkserver import main\x00")
 
     def getppid(self) -> int:
         return self.parent
@@ -232,6 +233,11 @@ class _Ancestry:
         # Reparented to init, while the loader recorded as the grandparent lives.
         self.parent = 1
         (self.root / "2256" / "stat").unlink()
+
+    def loader_alone_dies(self) -> None:
+        # An OOM kill of the loader: the forkserver stays, because this plugin
+        # holds its "alive" pipe, so the parent does not change.
+        (self.root / "1781" / "stat").unlink()
 
     def loader_dies(self) -> None:
         self.parent = 1
@@ -298,6 +304,30 @@ def test_a_loader_that_dies_while_the_unload_hangs_still_ends_the_backend(monkey
     # The prologue ran again on the watch thread, which is what it does for any
     # lost loader and costs nothing a second time.
     assert plugin.service.prologues == 2
+
+
+def test_a_loader_killed_alone_while_the_unload_hangs_still_ends_the_backend(monkeypatch, tmp_path: Path):
+    plugin, ancestry, exited = _watched_plugin(monkeypatch, tmp_path)
+    held = asyncio.Event()
+    reached = asyncio.Event()
+
+    async def hang() -> None:
+        reached.set()
+        await held.wait()
+
+    plugin.operations.close = hang
+
+    async def scenario() -> None:
+        unload = asyncio.create_task(plugin._unload())
+        await asyncio.wait_for(reached.wait(), 5)
+        ancestry.loader_alone_dies()
+        assert ancestry.getppid() == 2256
+        assert await asyncio.to_thread(exited.wait, 5)
+        unload.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await unload
+
+    asyncio.run(scenario())
 
 
 def test_an_unload_under_a_living_loader_never_sets_the_watch_off(monkeypatch, tmp_path: Path):

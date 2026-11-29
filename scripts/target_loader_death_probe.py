@@ -18,19 +18,26 @@ service's: a PyInstaller bootloader, under it the loader, under that the
 `multiprocessing` forkserver, under that the plugin. Everything the plugin
 writes goes into the run's own directory under `build/loader-death/`.
 
-Two things are then done to it, each to a process this probe started and whose
-identity (pid, name and parent) is read again immediately before the signal:
+Each scenario starts a loader of its own, and each signal goes to a process
+this probe started and whose identity (pid, name and parent) is read again
+immediately before it:
 
-1. The forkserver alone is killed. The loader still lives, so the plugin must
-   stay: leaving then would close its socket under a loader still reading it.
-2. The loader is killed. The plugin must leave, and the probe watches it for
-   `--wait` seconds, sampling its resident size, and reads its log for
-   `backend.loader_lost`.
+- `forkserver-then-loader`: the forkserver alone is killed first. The loader
+  still lives, so the plugin must stay: leaving then would close its socket
+  under a loader still reading it. Then the loader is killed.
+- `loader-only`: the loader alone is killed, which is what an OOM kill of
+  `Decky Loader` does. The forkserver outlives it, because every plugin it
+  forked holds the write end of its "alive" pipe, so the plugin's parent does
+  not change: a watch that waits for its parent to change never fires here.
+
+After the loader's kill the plugin must leave, and the probe watches it for
+`--wait` seconds, sampling its resident size, and reads its log for
+`backend.loader_lost`. `--scenario both`, the default, runs the two in turn.
 
 Whatever is still running afterwards is killed with the whole session. A package
 older than 0.9.36 has no watch, and is the control: it stays, and the line says
-how much it grew. Exit 0 when the package stayed for (1) and left after (2),
-1 when it did not, 2 when the probe could not run, 3 on a host that is not the
+how much it grew. Exit 0 when every scenario run behaved as required, 1 when one
+did not, 2 when the probe could not run, 3 on a host that is not the
 target. The plugin is started with an address-space limit of 4 GiB, so a control
 that never leaves is bounded even if this probe is.
 """
@@ -75,6 +82,7 @@ FORKSERVER_GRACE_S = 4.0
 MAX_PHASE_JITTER_S = 1.0
 DEFAULT_WAIT_S = 10.0
 SAMPLE_S = 0.1
+SCENARIOS = ("forkserver-then-loader", "loader-only")
 
 
 def read_stat(pid: int, proc_root: Path = Path("/proc")) -> dict[str, object] | None:
@@ -133,14 +141,24 @@ def _kill_checked(pid: int, *, comm: str, parent: int) -> None:
 
 def verdict(report: dict[str, object]) -> tuple[bool, str]:
     """Whether the package behaved as required, and the one line that says so."""
+    scenario = report.get("scenario") or "forkserver-then-loader"
     phase_a = report.get("forkserver_killed") or {}
     phase_b = report.get("loader_killed") or {}
-    stayed = bool(phase_a.get("plugin_alive")) and not phase_a.get("lost_logged")
     left_after = phase_b.get("plugin_exited_after_s")
     parts = [f"CE Decky {report.get('package_version')}", f"Decky runtime {str(report.get('runtime_sha256'))[:12]}"]
+    parts.append(scenario)
     started = report.get("started") or {}
     parts.append("watch armed" if started.get("watch_armed") else "no watch")
-    parts.append("forkserver alone: stayed" if stayed else "forkserver alone: did not stay")
+    if scenario == "loader-only":
+        # Nothing to survive first; what this scenario adds is that the parent
+        # the plugin was started under is still there when the loader is gone.
+        stayed = True
+        parent = phase_b.get("plugin_parent_last")
+        same = parent is not None and parent == started.get("forkserver")
+        parts.append("forkserver outlived the loader" if same else f"plugin parent then {parent}")
+    else:
+        stayed = bool(phase_a.get("plugin_alive")) and not phase_a.get("lost_logged")
+        parts.append("forkserver alone: stayed" if stayed else "forkserver alone: did not stay")
     first, last = phase_b.get("rss_first_mib"), phase_b.get("rss_last_mib")
     grown = f", RSS {first}→{last} MiB" if first is not None and last is not None else ""
     if left_after is not None:
@@ -176,7 +194,12 @@ def _digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def probe(package: Path, expected_sha: str, runtime: Path, output_root: Path, wait_s: float) -> dict[str, object]:
+def probe(
+    package: Path, expected_sha: str, runtime: Path, output_root: Path, wait_s: float,
+    scenario: str = "forkserver-then-loader",
+) -> dict[str, object]:
+    if scenario not in SCENARIOS:
+        raise ValueError(f"unknown scenario {scenario!r}")
     # The package's own version, not the repository's: an older package is the
     # control this probe is run against.
     with zipfile.ZipFile(package) as archive:
@@ -192,14 +215,16 @@ def probe(package: Path, expected_sha: str, runtime: Path, output_root: Path, wa
     if not runtime.is_file():
         raise RuntimeError(f"Decky runtime is not a file: {runtime}")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    root = output_root / f"{stamp}-{inspected['version']}"
+    # The scenario is in the name, because `both` starts two runs inside one
+    # second and each has a directory of its own.
+    root = output_root / f"{stamp}-{inspected['version']}-{scenario}"
     (root / "home").mkdir(parents=True)
     (root / "homebrew" / "plugins").mkdir(parents=True)
     with zipfile.ZipFile(package) as archive:
         archive.extractall(root / "homebrew" / "plugins")
     pids_file = root / "pids.json"
     report: dict[str, object] = {
-        "schema": 1, "package": str(package), "package_sha256": expected_sha,
+        "schema": 1, "scenario": scenario, "package": str(package), "package_sha256": expected_sha,
         "package_version": inspected["version"], "runtime": str(runtime), "runtime_sha256": _digest(runtime),
         "directory": str(root),
     }
@@ -239,16 +264,17 @@ def probe(package: Path, expected_sha: str, runtime: Path, output_root: Path, wa
             "forkserver_parent": (read_stat(forkserver) or {}).get("ppid"),
             "watch_armed": bool(watch), "watch": watch[-1] if watch else None, "rss_mib": _rss_mib(plugin),
         }
-        _kill_checked(forkserver, comm="PluginLoader", parent=loader)
-        time.sleep(FORKSERVER_GRACE_S)
-        report["forkserver_killed"] = {
-            "plugin_alive": _alive(plugin), "plugin_parent": (read_stat(plugin) or {}).get("ppid"),
-            "loader_alive": _alive(loader), "lost_logged": bool(_events(_log_lines(root), "backend.loader_lost")),
-            "rss_mib": _rss_mib(plugin),
-        }
+        if scenario == "forkserver-then-loader":
+            _kill_checked(forkserver, comm="PluginLoader", parent=loader)
+            time.sleep(FORKSERVER_GRACE_S)
+            report["forkserver_killed"] = {
+                "plugin_alive": _alive(plugin), "plugin_parent": (read_stat(plugin) or {}).get("ppid"),
+                "loader_alive": _alive(loader), "lost_logged": bool(_events(_log_lines(root), "backend.loader_lost")),
+                "rss_mib": _rss_mib(plugin),
+            }
         jitter = random.uniform(0.0, MAX_PHASE_JITTER_S)
         time.sleep(jitter)
-        report["forkserver_killed"]["jitter_s"] = round(jitter, 2)
+        report["jitter_s"] = round(jitter, 2)
         before = read_stat(plugin)
         _kill_checked(loader, comm="PluginLoader", parent=process.pid)
         killed = time.monotonic()
@@ -273,6 +299,10 @@ def probe(package: Path, expected_sha: str, runtime: Path, output_root: Path, wa
             "cpu_share": None if ticks is None or exited_after is not None else round(ticks / hertz / waited, 2),
             "lost_logged": bool(_events(_log_lines(root), "backend.loader_lost")),
             "log": _events(_log_lines(root), "backend.loader_lost"),
+            # The parent the plugin had the last time it was read alive, which
+            # in `loader-only` is the forkserver the loader left behind.
+            "plugin_parent_last": (last or {}).get("ppid"),
+            "forkserver_alive_after": _alive(forkserver),
         }
     finally:
         try:
@@ -300,6 +330,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Decky's PluginLoader; by default the one beside the installed plugin's homebrew root")
     parser.add_argument("--wait", type=float, default=DEFAULT_WAIT_S,
                         help="seconds to watch the plugin after the loader is killed (1-60)")
+    parser.add_argument("--scenario", choices=("both", *SCENARIOS), default="both",
+                        help="which death to stage; `both` runs each with a loader of its own")
     parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument("--json", action="store_true", help="print the whole report")
     args = parser.parse_args(argv)
@@ -309,14 +341,23 @@ def main(argv: list[str] | None = None) -> int:
         return host_platform.refuse(exc)
     if not 1 <= args.wait <= 60:
         parser.error("--wait must be between 1 and 60 seconds")
+    scenarios = SCENARIOS if args.scenario == "both" else (args.scenario,)
+    reports: list[dict[str, object]] = []
     try:
         runtime = args.runtime or _runtime_from_authority()
-        report = probe(args.package.resolve(), args.sha256, runtime.resolve(), args.output_root, args.wait)
+        for scenario in scenarios:
+            reports.append(probe(
+                args.package.resolve(), args.sha256, runtime.resolve(), args.output_root, args.wait, scenario,
+            ))
     except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
         print(f"target loader death probe: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(report, indent=1, sort_keys=True) if args.json else report["summary"])
-    return 0 if report["ok"] else 1
+    if args.json:
+        print(json.dumps(reports[0] if len(reports) == 1 else reports, indent=1, sort_keys=True))
+    else:
+        for report in reports:
+            print(report["summary"])
+    return 0 if all(report["ok"] for report in reports) else 1
 
 
 if __name__ == "__main__":

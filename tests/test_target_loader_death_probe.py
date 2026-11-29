@@ -36,8 +36,8 @@ def test_a_package_that_stays_for_the_forkserver_and_leaves_after_the_loader_pas
     }))
     assert ok is True
     assert line == (
-        "target loader death probe: CE Decky 0.9.36 · Decky runtime 7bb73b0502c4 · watch armed"
-        " · forkserver alone: stayed · loader killed: left after 0.9s with backend.loader_lost,"
+        "target loader death probe: CE Decky 0.9.36 · Decky runtime 7bb73b0502c4 · forkserver-then-loader"
+        " · watch armed · forkserver alone: stayed · loader killed: left after 0.9s with backend.loader_lost,"
         " RSS 63→201 MiB"
     )
 
@@ -66,6 +66,55 @@ def test_the_control_that_never_leaves_fails_and_says_what_it_cost():
 def test_leaving_for_the_wrong_reason_or_silently_is_not_a_pass(phase_a, phase_b):
     ok, _line = probe.verdict(_report(forkserver_killed=phase_a, loader_killed=phase_b))
     assert ok is False
+
+
+def _loader_only(**loader_killed):
+    return {
+        "scenario": "loader-only", "package_version": "0.9.36", "runtime_sha256": "7bb73b0502c49e7194f34f9c",
+        "started": {"watch_armed": True, "forkserver": 2256}, "loader_killed": loader_killed,
+    }
+
+
+def test_a_package_that_leaves_when_only_the_loader_dies_passes_and_names_the_surviving_parent():
+    ok, line = probe.verdict(_loader_only(
+        plugin_exited_after_s=1.2, lost_logged=True, plugin_parent_last=2256, rss_first_mib=63, rss_last_mib=90,
+    ))
+    assert ok is True
+    assert line == (
+        "target loader death probe: CE Decky 0.9.36 · Decky runtime 7bb73b0502c4 · loader-only · watch armed"
+        " · forkserver outlived the loader · loader killed: left after 1.2s with backend.loader_lost,"
+        " RSS 63→90 MiB"
+    )
+
+
+def test_a_plugin_left_behind_by_its_loader_under_a_living_forkserver_fails():
+    # The defect this scenario exists for: the parent never changes, so a watch
+    # that waits for it to change never fires.
+    ok, line = probe.verdict(_loader_only(
+        plugin_exited_after_s=None, waited_s=10.0, lost_logged=False, plugin_parent_last=2256,
+        rss_first_mib=63, rss_last_mib=1100, cpu_share=0.99,
+    ))
+    assert ok is False
+    assert "loader-only" in line and "forkserver outlived the loader" in line
+    assert "still running after 10.0s" in line
+
+
+def test_every_scenario_runs_with_a_loader_of_its_own_and_all_must_pass(monkeypatch, tmp_path: Path):
+    ran: list[str] = []
+
+    def fake_probe(*_args, **_kwargs):
+        scenario = _args[5] if len(_args) > 5 else _kwargs["scenario"]
+        ran.append(scenario)
+        return {"ok": scenario != "loader-only", "summary": f"line {scenario}"}
+
+    monkeypatch.setattr(probe.host_platform, "require", lambda _what: None)
+    monkeypatch.setattr(probe, "probe", fake_probe)
+    args = [str(tmp_path / "x.zip"), "--sha256", "0" * 64, "--runtime", str(tmp_path / "PluginLoader")]
+    assert probe.main(args) == 1
+    assert ran == ["forkserver-then-loader", "loader-only"]
+    ran.clear()
+    assert probe.main([*args, "--scenario", "forkserver-then-loader"]) == 0
+    assert ran == ["forkserver-then-loader"]
 
 
 def test_nothing_is_signalled_once_a_pid_is_no_longer_the_process_identified(monkeypatch):

@@ -44,11 +44,16 @@ class _Parent:
         return self.pid
 
 
-def _forkserver_tree(root: Path) -> None:
+FORKSERVER_CMDLINE = b"PluginLoader\x00-B\x00-S\x00-I\x00-c\x00from multiprocessing.forkserver import main; main(9, 10)\x00"
+
+
+def _forkserver_tree(root: Path, *, cmdline: bytes | None = FORKSERVER_CMDLINE) -> None:
     # The device's shape: plugin -> forkserver 2256 -> loader 1781 -> bootloader 1598 -> init.
     _write_stat(root, 2256, ppid=1781, start=691, comm="PluginLoader")
     _write_stat(root, 1781, ppid=1598, start=620, comm="Decky Loader")
     _write_stat(root, 1598, ppid=1, start=587, comm="PluginLoader")
+    if cmdline is not None:
+        (root / "2256" / "cmdline").write_bytes(cmdline)
 
 
 def test_the_forkserver_dying_alone_is_not_the_loader_dying(tmp_path: Path):
@@ -56,13 +61,86 @@ def test_the_forkserver_dying_alone_is_not_the_loader_dying(tmp_path: Path):
     parent = _Parent(2256)
     watch = LoaderWatch(lambda _observed: None, getppid=parent, proc_root=tmp_path)
     try:
-        assert watch.arm() == {"armed": True, "parent_pid": 2256, "grandparent_pid": 1781}
+        assert watch.arm() == {"armed": True, "parent_pid": 2256, "grandparent_pid": 1781, "parent_kind": "forkserver"}
         assert watch.check() is None
         parent.pid = 1
         (tmp_path / "2256" / "stat").unlink()
         assert watch.check() is None
         (tmp_path / "1781" / "stat").unlink()
         assert watch.check() == {"parent_pid": 2256, "grandparent_pid": 1781, "now_parent_pid": 1}
+    finally:
+        watch.stop()
+
+
+def test_the_loader_dying_alone_under_a_forkserver_it_cannot_end_is_the_loader_dying(tmp_path: Path):
+    # The OOM kill: the loader goes, and the forkserver stays, because this
+    # plugin holds the write end of its "alive" pipe. The parent never changes.
+    _forkserver_tree(tmp_path)
+    parent = _Parent(2256)
+    watch = LoaderWatch(lambda _observed: None, getppid=parent, proc_root=tmp_path)
+    try:
+        assert watch.arm()["parent_kind"] == "forkserver"
+        assert watch.check() is None
+        (tmp_path / "1781" / "stat").unlink()
+        assert watch.check() == {"parent_pid": 2256, "grandparent_pid": 1781, "now_parent_pid": 2256}
+    finally:
+        watch.stop()
+
+
+def test_a_reused_loader_pid_is_not_the_loader(tmp_path: Path):
+    _forkserver_tree(tmp_path)
+    watch = LoaderWatch(lambda _observed: None, getppid=_Parent(2256), proc_root=tmp_path)
+    try:
+        watch.arm()
+        _write_stat(tmp_path, 1781, ppid=1, start=999, comm="Decky Loader")
+        assert watch.check() is not None
+    finally:
+        watch.stop()
+
+
+def test_a_loader_that_cannot_be_read_this_second_is_asked_again_rather_than_left(tmp_path: Path):
+    # Only a missing stat, another start time or a zombie is an answer; one
+    # failed read is not proof a living loader has gone.
+    _forkserver_tree(tmp_path)
+    watch = LoaderWatch(lambda _observed: None, getppid=_Parent(2256), proc_root=tmp_path)
+    try:
+        watch.arm()
+        (tmp_path / "1781" / "stat").unlink()
+        (tmp_path / "1781" / "stat").mkdir()
+        with pytest.raises(OSError):
+            watch.check()
+    finally:
+        watch.stop()
+
+
+def test_a_parent_whose_command_line_cannot_be_read_keeps_the_rule_from_before(tmp_path: Path):
+    _forkserver_tree(tmp_path, cmdline=None)
+    parent = _Parent(2256)
+    watch = LoaderWatch(lambda _observed: None, getppid=parent, proc_root=tmp_path)
+    try:
+        assert watch.arm()["parent_kind"] == "unknown"
+        (tmp_path / "1781" / "stat").unlink()
+        assert watch.check() is None
+        parent.pid = 1
+        assert watch.check() is not None
+    finally:
+        watch.stop()
+
+
+def test_a_bootloader_ending_alone_under_a_direct_parent_is_not_the_loader_dying(tmp_path: Path):
+    # Under `fork` or `spawn` the parent is the loader and the grandparent the
+    # bootloader; the loader is what has to go.
+    _write_stat(tmp_path, 1781, ppid=1598, start=620, comm="Decky Loader")
+    _write_stat(tmp_path, 1598, ppid=1, start=587, comm="PluginLoader")
+    (tmp_path / "1781" / "cmdline").write_bytes(b"PluginLoader\x00")
+    parent = _Parent(1781)
+    watch = LoaderWatch(lambda _observed: None, getppid=parent, proc_root=tmp_path)
+    try:
+        assert watch.arm()["parent_kind"] == "direct"
+        (tmp_path / "1598" / "stat").unlink()
+        assert watch.check() is None
+        parent.pid = 1
+        assert watch.check() is not None
     finally:
         watch.stop()
 
@@ -176,8 +254,18 @@ def _kill(pid: int) -> None:
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
-@pytest.mark.parametrize("method", ["forkserver", "fork"])
-def test_a_real_plugin_process_leaves_when_its_loader_is_killed(tmp_path: Path, method: str):
+@pytest.mark.parametrize(
+    ("method", "forkserver_first"),
+    [
+        # The forkserver ends alone first, which the plugin must survive.
+        ("forkserver", True),
+        # Only the loader is killed, as an OOM kill does; the forkserver stays,
+        # because the plugin holds its "alive" pipe, and the parent never changes.
+        ("forkserver", False),
+        ("fork", False),
+    ],
+)
+def test_a_real_plugin_process_leaves_when_its_loader_is_killed(tmp_path: Path, method: str, forkserver_first: bool):
     script = tmp_path / "loader.py"
     script.write_text(_LOADER)
     marker, parent_file, pids_file = tmp_path / "marker", tmp_path / "parent", tmp_path / "pids"
@@ -192,11 +280,12 @@ def test_a_real_plugin_process_leaves_when_its_loader_is_killed(tmp_path: Path, 
         parent = int(_wait_for(parent_file))
         assert not marker.exists()
         if method == "forkserver":
-            # The forkserver is the parent, and it dying alone is not the loader dying.
             assert parent != loader_pid
-            _kill(parent)
-            time.sleep(0.5)
-            assert not marker.exists()
+            if forkserver_first:
+                # The forkserver is the parent, and it dying alone is not the loader dying.
+                _kill(parent)
+                time.sleep(0.5)
+                assert not marker.exists()
         else:
             assert parent == loader_pid
         _kill(loader_pid)
