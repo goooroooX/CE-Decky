@@ -385,6 +385,111 @@ def test_the_runners_result_is_folded_into_the_record_and_consumed(tmp_path: Pat
     assert snapshot["checked_at"] is None
 
 
+INCIDENT = (
+    "Decky's loader exited while CE Decky was being updated, so CE Decky stopped asking it anything."
+    " If the device slows down or stops responding, restart it."
+)
+
+
+def _runner_result(manager: PluginUpdateManager, attempt: str, **fields: object) -> None:
+    manager.result_path.write_text(json.dumps({
+        "schema": 1, "attempt": attempt, "version": "0.9.28", "ok": True, "error": None,
+        "archive_kept_at": None, "finished_at": 5.0, "restart_requested": False, **fields,
+    }), encoding="utf-8")
+
+
+def test_a_loader_incident_beside_a_successful_install_reaches_the_record(tmp_path: Path):
+    manager = _manager(tmp_path, FakeNetwork(), version="0.9.28")
+    manager.state.update(install={"attempt": "a" * 32, "version": "0.9.28", "started_at": time.time()})
+    _runner_result(manager, "a" * 32, loader_incident=INCIDENT)
+    manager.consume_runner_result()
+    result = manager.snapshot()["last_result"]
+    assert result["ok"] is True and result["error"] is None
+    assert result["loader_incident"] == INCIDENT and result["restart_requested"] is False
+
+
+def test_an_install_settled_by_version_takes_the_runners_report_when_it_arrives(tmp_path: Path):
+    """The new backend loads while its installer is still finishing.
+
+    It sees the new version running and settles the attempt on that, before the
+    runner has asked for the restart or written anything. What only the runner
+    knows is not invented in the meantime, and is not thrown away as an orphan
+    when it arrives.
+    """
+    manager = _manager(tmp_path, FakeNetwork(), version="0.9.28")
+    attempt = "a" * 32
+    manager.state.update(install={"attempt": attempt, "version": "0.9.28", "started_at": time.time()})
+    manager.consume_runner_result()
+    early = manager.state.load()
+    assert early["last_result"]["ok"] is True and early["last_result"]["restart_requested"] is None
+    assert early["settled_attempt"] == attempt and early["install"] is None
+
+    _runner_result(manager, attempt, loader_incident=INCIDENT)
+    manager.consume_runner_result()
+    record = manager.state.load()
+    assert record["last_result"]["ok"] is True and record["last_result"]["attempt"] == attempt
+    assert record["last_result"]["loader_incident"] == INCIDENT
+    assert record["last_result"]["restart_requested"] is False
+    assert record["settled_attempt"] is None
+    assert not manager.result_path.exists()
+
+
+def test_a_late_warning_is_said_even_after_the_success_line_was_let_go(tmp_path: Path):
+    manager = _manager(tmp_path, FakeNetwork(), version="0.9.28")
+    attempt = "a" * 32
+    manager.state.update(install={"attempt": attempt, "version": "0.9.28", "started_at": time.time()})
+    manager.consume_runner_result()
+    # A check answered in between, which lets go of an outcome already said.
+    manager.state.update(last_result=None)
+    _runner_result(manager, attempt, restart_requested=False, loader_incident=INCIDENT)
+    manager.consume_runner_result()
+    result = manager.state.load()["last_result"]
+    assert result["ok"] is True and result["version"] == "0.9.28" and result["loader_incident"] == INCIDENT
+
+    # With nothing to warn about, a line already let go of is not said again.
+    quiet = _manager(tmp_path / "quiet", FakeNetwork(), version="0.9.28")
+    quiet.state.update(install={"attempt": attempt, "version": "0.9.28", "started_at": time.time()})
+    quiet.consume_runner_result()
+    quiet.state.update(last_result=None)
+    _runner_result(quiet, attempt, restart_requested=True)
+    quiet.consume_runner_result()
+    assert quiet.state.load()["last_result"] is None
+    assert not quiet.result_path.exists()
+
+
+def test_a_late_report_that_kept_an_archive_leaves_no_installer_for_the_past(tmp_path: Path):
+    # The runner gave up on the inventory and kept the release for a manual
+    # install, after this backend had settled the attempt on running it.
+    manager = _manager(tmp_path, FakeNetwork(), version="0.9.28")
+    attempt = "a" * 32
+    manager.state.update(install={"attempt": attempt, "version": "0.9.28", "started_at": time.time()})
+    manager.consume_runner_result()
+    _kept(manager)
+    _runner_result(
+        manager, attempt, ok=False, error="Decky did not report this plugin at the new version",
+        archive_kept_at=str(manager.kept_archive_path),
+    )
+    manager.consume_runner_result()
+    result = manager.state.load()["last_result"]
+    # Still the success the running version proved.
+    assert result["ok"] is True and result["error"] is None
+    assert not manager.kept_archive_path.exists()
+    assert manager.snapshot()["recovery"] is None
+
+
+def test_a_late_report_of_another_attempt_is_still_an_orphan(tmp_path: Path, caplog):
+    manager = _manager(tmp_path, FakeNetwork(), version="0.9.28")
+    manager.state.update(install={"attempt": "a" * 32, "version": "0.9.28", "started_at": time.time()})
+    manager.consume_runner_result()
+    _runner_result(manager, "b" * 32, loader_incident=INCIDENT)
+    with caplog.at_level(logging.INFO):
+        manager.consume_runner_result()
+    record = manager.state.load()
+    assert record["last_result"]["attempt"] == "a" * 32 and record["last_result"]["loader_incident"] is None
+    assert "event=update.result_discarded" in caplog.text
+    assert not manager.result_path.exists()
+
+
 def _kept(manager: PluginUpdateManager, body: bytes = b"a verified release") -> str:
     """Put a recovery archive on this device and return its digest."""
     path = manager.kept_archive_path

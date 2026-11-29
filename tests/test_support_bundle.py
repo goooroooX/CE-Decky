@@ -673,3 +673,25 @@ def test_bundle_carries_what_an_update_did_while_the_plugin_was_being_replaced(t
     assert isinstance(state["active_at"], float)
     assert "update_runner.started" in runner
     assert preferences["mascot_visible"] is False
+
+
+def test_bundle_carries_the_loader_warning_an_update_left_and_the_attempt_it_settled(tmp_path: Path):
+    service, paths = _service(tmp_path)
+    updates = service.plugin_updates
+    updates.state.update(install={"attempt": "a" * 32, "version": updates.current_version, "started_at": 2.0})
+    # Settled by the version running, then the runner's report with what it saw.
+    updates.consume_runner_result()
+    with _archive(service.create_support_bundle([], 0)) as archive:
+        settled = json.loads(archive.read("state/plugin-update.json"))
+    assert settled["settled_attempt"] == "a" * 32
+    assert settled["last_result"]["restart_requested"] is None
+
+    updates.result_path.write_text(json.dumps({
+        "schema": 1, "attempt": "a" * 32, "version": updates.current_version, "ok": True, "error": None,
+        "archive_kept_at": None, "finished_at": 5.0, "restart_requested": False,
+        "loader_incident": "Decky's loader exited while CE Decky was being updated",
+    }), encoding="utf-8")
+    updates.consume_runner_result()
+    with _archive(service.create_support_bundle([], 0)) as archive:
+        folded = json.loads(archive.read("state/plugin-update.json"))
+    assert folded["last_result"]["loader_incident"].startswith("Decky's loader exited")

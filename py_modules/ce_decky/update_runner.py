@@ -99,6 +99,13 @@ class LoaderIncident(Exception):
         super().__init__(reading.describe())
         self.reading = reading
 
+    def warning(self) -> str:
+        """What the user is told, whether or not the install itself landed."""
+        return (
+            f"{self} while CE Decky was being updated, so CE Decky stopped asking it anything."
+            " If the device slows down or stops responding, restart it."
+        )[:400]
+
 
 def _check_loader(guard: LoaderMemoryGuard, log: _Log, phase: str, *, quiet: bool = False) -> None:
     """Read the loader before asking it for anything, and stop on an incident.
@@ -217,6 +224,12 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         "error": None,
         "restart_requested": False,
         "archive_kept_at": None,
+        # What was seen of Decky's loader when it was the reason this stopped
+        # asking it anything, in the user's terms. Its own field, because an
+        # install that had already landed is still a success the user has to
+        # be told something about: the restart was not asked for, and the
+        # loader it was not asked of may be about to take the device down.
+        "loader_incident": None,
     }
     log("update_runner.started", attempt=args.attempt, version=args.version, archive=archive.name, pid=os.getpid())
     verified = False
@@ -283,13 +296,11 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         # because the new version is what is on disk; one that had not keeps its
         # verified archive for a manual install, like any other failure.
         log("update_runner.loader_incident", **incident.reading.as_fields())
+        result["loader_incident"] = incident.warning()
         if result["ok"]:
             archive.unlink(missing_ok=True)
         else:
-            result["error"] = (
-                f"{incident} while CE Decky was being updated, so CE Decky stopped asking it anything."
-                " If the device slows down or stops responding, restart it."
-            )[:400]
+            result["error"] = incident.warning()
             result["archive_kept_at"] = _preserve_for_manual_install(archive, keep, log, verified=verified)
     except Exception as exc:  # noqa: BLE001 - every outcome is reported, never raised at a dead parent
         # A failure after Decky was asked is not proof that nothing was
@@ -301,21 +312,32 @@ def run(args: argparse.Namespace) -> dict[str, object]:
         # that has exited or run away since is asked none of them. Caught here
         # rather than let out, because escaping this handler writes no result.
         overtaken = False
+        stopped: LoaderIncident | None = None
         if requested:
             try:
                 overtaken = _await_installed_version(args.decky_url, args.version, log, attempts=4, guard=guard)
             except LoaderIncident as incident:
                 log("update_runner.loader_incident", **incident.reading.as_fields())
+                stopped = incident
         if overtaken:
             log("update_runner.failure_overtaken_by_install", detail=str(exc)[:200])
             result["ok"] = True
             result["error"] = None
             archive.unlink(missing_ok=True)
+        elif stopped is not None:
+            # The loader is the reason nothing more was asked, and what the
+            # install first failed with stays beside it as the detail.
+            result["loader_incident"] = stopped.warning()
+            result["error"] = f"{stopped.warning()} The install had already failed: {str(exc)[:200]}"[:600]
+            result["archive_kept_at"] = _preserve_for_manual_install(archive, keep, log, verified=verified)
         else:
             result["error"] = str(exc)[:400]
             result["archive_kept_at"] = _preserve_for_manual_install(archive, keep, log, verified=verified)
     result["finished_at"] = time.time()
-    log("update_runner.finished", ok=result["ok"], error=result["error"], restart=result["restart_requested"])
+    log(
+        "update_runner.finished", ok=result["ok"], error=result["error"], restart=result["restart_requested"],
+        loader_incident=result["loader_incident"] is not None,
+    )
     _write_result(Path(args.result), result, log)
     return result
 

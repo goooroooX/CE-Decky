@@ -611,7 +611,10 @@ export interface PluginUpdateResult {
   /** Where the verified archive was left for a manual install, when one failed. */
   archive_kept_at: string | null;
   at: number | null;
-  restart_requested: boolean;
+  /** Null when the attempt was settled by the version running and its runner has not said. */
+  restart_requested: boolean | null;
+  /** What was seen of Decky's loader when it was the reason the updater stopped asking it anything. */
+  loader_incident?: string | null;
 }
 
 /**

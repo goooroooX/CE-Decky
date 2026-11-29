@@ -264,6 +264,7 @@ def test_a_loader_that_runs_away_before_the_install_settles_is_asked_nothing_mor
     assert result["ok"] is False
     assert "grew by 3.0 GiB of memory while CE Decky was being updated" in result["error"]
     assert "restart it" in result["error"]
+    assert result["loader_incident"] == result["error"]
     # One connection for the install itself, none for the inventory, none to
     # double check the failure, and no restart.
     assert connects == [1] and loader["restarts"] == 0
@@ -279,6 +280,12 @@ def test_a_loader_that_exits_after_the_install_settled_keeps_the_success_and_ski
     result = update_runner.run(_args(tmp_path, archive, digest))
     assert result["ok"] is True and result["error"] is None
     assert result["restart_requested"] is False and loader["restarts"] == 0
+    # A success, and still one the user has to be told something about.
+    assert result["loader_incident"] == (
+        "Decky's loader exited while CE Decky was being updated, so CE Decky stopped asking it anything."
+        " If the device slows down or stops responding, restart it."
+    )
+    assert json.loads((tmp_path / "plugin-update-result.json").read_text())["loader_incident"] == result["loader_incident"]
     assert not archive.exists() and result["archive_kept_at"] is None
     phases = [event.get("phase") for event in _events(tmp_path) if event["event"] == "update_runner.loader_memory"]
     assert phases == ["before_install", "after_install", "before_restart"]
@@ -316,7 +323,12 @@ def test_the_double_check_after_a_failure_asks_nothing_of_a_loader_that_ran_away
     monkeypatch.setattr(update_runner, "install_and_confirm", broken)
     archive, digest = _archive(tmp_path)
     result = update_runner.run(_args(tmp_path, archive, digest))
-    assert result["ok"] is False and result["error"] == "the reply could not be read"
+    # The loader is why nothing more was asked, and that is what the user is
+    # told first; what the install failed with stays as the detail.
+    assert result["ok"] is False
+    assert result["error"].startswith("Decky's loader grew by 3.0 GiB of memory while CE Decky was being updated")
+    assert result["error"].endswith("The install had already failed: the reply could not be read")
+    assert result["loader_incident"] is not None and "restart it" in result["loader_incident"]
     assert connects == [1]
     assert result["archive_kept_at"] == str(tmp_path / "home" / "CE-Decky-v0.9.28.zip")
     assert [event["event"] for event in _events(tmp_path)].count("update_runner.loader_incident") == 1

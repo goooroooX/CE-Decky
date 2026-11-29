@@ -146,6 +146,34 @@ describe("Advanced, Plugin updates", () => {
     expect(openExternalWeb).toHaveBeenCalledWith("https://github.com/x/y/releases/tag/v0.9.28");
   });
 
+  it("says what was seen of Decky's loader beside an update that worked", () => {
+    // The install landed, so this is a success; the loader the restart was not
+    // asked of may still take the device down, which is what the user is told.
+    const warning = "Decky's loader exited while CE Decky was being updated, so CE Decky stopped asking it anything."
+      + " If the device slows down or stops responding, restart it.";
+    render(<AdvancedModal {...props({
+      update: updateState({
+        update_available: false, latest_version: "0.9.28",
+        last_result: { attempt: "a", version: "0.9.28", ok: true, error: null, archive_kept_at: null, at: 2, restart_requested: false, loader_incident: warning },
+      }),
+    })} />);
+    const row = screen.getByTestId("update-last-result");
+    expect(row.textContent).toContain("Updated to v0.9.28");
+    expect(row.textContent).toContain("restart it.");
+    expect(row.textContent).not.toContain("this is the version that came back");
+    expect(screen.queryByTestId("update-manual-route")).toBeNull();
+  });
+
+  it("keeps the ordinary line for an update that worked with nothing to report", () => {
+    render(<AdvancedModal {...props({
+      update: updateState({
+        update_available: false, latest_version: "0.9.28",
+        last_result: { attempt: "a", version: "0.9.28", ok: true, error: null, archive_kept_at: null, at: 2, restart_requested: null },
+      }),
+    })} />);
+    expect(screen.getByTestId("update-last-result").textContent).toContain("this is the version that came back");
+  });
+
   it("keeps offering a saved release when a later attempt failed before it verified anything", () => {
     // Two facts with two lifetimes. The newer failure is what the last update
     // did; the file from before it is still the only thing to install by hand.

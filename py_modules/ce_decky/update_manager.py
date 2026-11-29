@@ -331,7 +331,13 @@ class PluginUpdateManager:
                     claimed = raw.get("version") == pending.get("version")
                 else:
                     claimed = False
-                if not claimed:
+                late = (
+                    not claimed and pending is None and isinstance(raw.get("attempt"), str)
+                    and raw.get("attempt") == record.get("settled_attempt")
+                )
+                if late:
+                    self._fold_late_report(raw, record)
+                elif not claimed:
                     log_activity(
                         self.logger, "info", "update.result_discarded",
                         reported=raw.get("attempt"), pending=attempt, waiting=isinstance(pending, dict),
@@ -346,17 +352,27 @@ class PluginUpdateManager:
                         "archive_kept_at": raw.get("archive_kept_at"),
                         "at": raw.get("finished_at"),
                         "restart_requested": bool(raw.get("restart_requested")),
+                        "loader_incident": _bounded_text(raw.get("loader_incident")),
                     }
         except (OSError, ValueError) as exc:
             log_failure(self.logger, "update.result_unreadable", exc, expected=True)
+        settled_by_version = False
         if result is None and isinstance(pending, dict):
             started = self._observed_start(pending, persist=True)
             target = pending.get("version")
             if target == self.current_version:
+                # The version running is the proof the install landed, and the
+                # only thing proved: whether the interface restart was asked
+                # for, and what was seen of the loader, are the runner's to
+                # say, and it may still be saying them. So neither is invented
+                # here, and the attempt is remembered so that its report is
+                # folded in when it arrives rather than discarded as an orphan.
                 result = {
                     "attempt": attempt, "version": target, "ok": True, "error": None,
-                    "archive_kept_at": None, "at": time.time(), "restart_requested": True,
+                    "archive_kept_at": None, "at": time.time(), "restart_requested": None,
+                    "loader_incident": None,
                 }
+                settled_by_version = True
             elif started is None or time.time() - started > INSTALL_PENDING_LIMIT_SECONDS:
                 # Or it says nothing about when it started, which is a record
                 # that can never be aged out and would otherwise refuse every
@@ -378,7 +394,10 @@ class PluginUpdateManager:
             # write, so the origin this works out is written down.
             self._adopt_pending_install(pending, persist=True)
             return
-        fields: dict[str, object] = {"last_result": result, "install": None}
+        fields: dict[str, object] = {
+            "last_result": result, "install": None,
+            "settled_attempt": attempt if settled_by_version and isinstance(attempt, str) else None,
+        }
         if result["ok"]:
             # A completed update makes every earlier finding stale, and what
             # replaces it is nothing rather than this version: the record
@@ -416,6 +435,51 @@ class PluginUpdateManager:
         log_activity(
             self.logger, "info", "update.result_consumed",
             ok=result["ok"], version=result.get("version"), error=result.get("error"),
+        )
+
+    def _fold_late_report(self, raw: dict[str, object], record: dict[str, object]) -> None:
+        """Add what the runner said to an attempt this backend settled by version.
+
+        A new backend loads while its installer is still reading Decky's
+        inventory and asking for the interface restart, sees itself running the
+        new version and settles the attempt on that. The runner's report then
+        arrives for an attempt that is no longer pending. What it adds is what
+        only it knows: whether the restart was asked for, and whether Decky's
+        loader was seen exiting or running away, which is a warning the user
+        still has to see even though the install worked. The outcome itself
+        stays what the running version proved.
+        """
+        previous = record.get("last_result")
+        incident = _bounded_text(raw.get("loader_incident"))
+        restart = raw.get("restart_requested") is True
+        folded: dict[str, object] | None = None
+        if isinstance(previous, dict) and previous.get("attempt") == raw.get("attempt"):
+            folded = {**previous, "restart_requested": restart, "loader_incident": incident}
+        elif previous is None and incident is not None:
+            # The line that update worked was already said and let go of; the
+            # warning was not, and it is said once on its own.
+            version = raw.get("version")
+            folded = {
+                "attempt": raw.get("attempt"), "version": version if isinstance(version, str) else None,
+                "ok": True, "error": None, "archive_kept_at": None, "at": raw.get("finished_at"),
+                "restart_requested": restart, "loader_incident": incident,
+            }
+        fields: dict[str, object] = {"settled_attempt": None}
+        if folded is not None:
+            fields["last_result"] = folded
+        # A runner that gave up before seeing the version it installed keeps
+        # the archive for a manual install, after this backend had already
+        # removed the last one on the strength of running that version. It is
+        # an installer for the past, which a successful update removes.
+        kept = isinstance(raw.get("archive_kept_at"), str)
+        if kept:
+            self.discard_kept_archive()
+        if self._record(**fields):
+            self.result_path.unlink(missing_ok=True)
+        log_activity(
+            self.logger, "info", "update.result_folded_late", attempt=raw.get("attempt"),
+            restart=restart, loader_incident=incident is not None, folded=folded is not None,
+            archive_discarded=kept,
         )
 
     def _settled_by_record(self, operation_id: str) -> bool:
@@ -1552,3 +1616,8 @@ def _reason(exc: BaseException) -> str:
     """What a screen can show about a failure, bounded and never a traceback."""
     text = str(exc).strip() or exc.__class__.__name__
     return text[:400]
+
+
+def _bounded_text(value: object, limit: int = 600) -> str | None:
+    """A runner-written sentence for a screen: text, bounded, or nothing."""
+    return value[:limit] if isinstance(value, str) and value.strip() else None

@@ -1529,9 +1529,12 @@ export function AdvancedModal(props: Props) {
           {updateView?.last_result?.ok && (
             <PanelRow
               truncate
+              scroll
               testId="update-last-result"
               label={`Updated to v${updateView.last_result.version}`}
-              description="The last update installed and this is the version that came back."
+              description={updateView.last_result.loader_incident
+                ? sentence(updateView.last_result.loader_incident)
+                : "The last update installed and this is the version that came back."}
             />
           )}
           {updateView && !updateView.install_supported && (
