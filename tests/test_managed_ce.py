@@ -202,6 +202,133 @@ def test_proton_discovery_returns_exact_script_identity(tmp_path: Path):
         raise AssertionError("changed Proton script retained its old trusted identity")
 
 
+def _user_build(paths: PluginPaths, name: str, script: str = "#!/usr/bin/env python3\n") -> Path:
+    """One Proton build in the user's compatibility tool directory, with a wineserver."""
+    root = paths.user_home / ".local/share/Steam/compatibilitytools.d" / name
+    (root / "files/bin").mkdir(parents=True)
+    (root / "proton").write_text(script, encoding="utf-8")
+    os.chmod(root / "proton", 0o755)
+    (root / "files/bin/wineserver").write_bytes(b"#!/bin/sh\n")
+    os.chmod(root / "files/bin/wineserver", 0o755)
+    return root
+
+
+def _rolling_slot(paths: PluginPaths, name: str, build: Path) -> Path:
+    """A real directory whose entries are links into one build, as a "latest" slot is made."""
+    slot = paths.user_home / ".local/share/Steam/compatibilitytools.d" / name
+    slot.mkdir()
+    for child in build.iterdir():
+        (slot / child.name).symlink_to(child.resolve())
+    return slot
+
+
+def test_a_rolling_slot_of_links_is_its_own_tool_with_its_builds_identity(tmp_path: Path):
+    """Steam reports the slot's own path for a game running under it.
+
+    Proton finds its `files` from the directory it was started from, so the
+    slot runs exactly the build its links lead to: its identity is that
+    build's script, under the slot's own path. The script used to be read
+    without following its link, and the slot was dropped without a word.
+    """
+    paths = PluginPaths.for_tests(tmp_path)
+    paths.ensure()
+    build = _user_build(paths, "GE-Proton11-12")
+    slot = _rolling_slot(paths, "Proton-GE-Latest", build)
+
+    tools = {tool.name: tool for tool in discover_proton_tools(paths.user_home)}
+
+    assert set(tools) == {"GE-Proton11-12", "Proton-GE-Latest"}
+    assert tools["Proton-GE-Latest"].path == str(slot.resolve())
+    assert tools["Proton-GE-Latest"].proton_sha256 == tools["GE-Proton11-12"].proton_sha256
+    assert tools["Proton-GE-Latest"].tool_id != tools["GE-Proton11-12"].tool_id
+    # An ordinary build keeps the identity it always had, which is what owned
+    # launch records on a device were written with.
+    script_sha = sha256((build / "proton").read_bytes()).hexdigest()
+    assert tools["GE-Proton11-12"].tool_id == sha256((str(build.resolve()) + "\0" + script_sha).encode()).hexdigest()
+    _verify_proton_tool(tools["Proton-GE-Latest"])
+
+    # The slot moved on to another build: what was trusted is no longer it.
+    newer = _user_build(paths, "GE-Proton11-13", "#!/usr/bin/env python3\n# newer\n")
+    (slot / "proton").unlink()
+    (slot / "proton").symlink_to(newer / "proton")
+    with pytest.raises(ValueError, match="identity changed"):
+        _verify_proton_tool(tools["Proton-GE-Latest"])
+
+
+def test_a_directory_linked_whole_answers_as_the_build_it_leads_to(tmp_path: Path):
+    paths = PluginPaths.for_tests(tmp_path)
+    paths.ensure()
+    tools_root = paths.user_home / ".local/share/Steam/compatibilitytools.d"
+    build = _user_build(paths, "GE-Proton11-12")
+    (tools_root / "Proton-GE").symlink_to(build, target_is_directory=True)
+    # A build outside every Steam root, as a NixOS store path is.
+    store = tmp_path / "nix/store/0abc-proton-ge-bin-11"
+    (store / "files/bin").mkdir(parents=True)
+    (store / "proton").write_text("#!/usr/bin/env python3\n# store\n", encoding="utf-8")
+    os.chmod(store / "proton", 0o755)
+    (tools_root / "Proton-GE-Store").symlink_to(store, target_is_directory=True)
+
+    tools = discover_proton_tools(paths.user_home)
+
+    # The link to a build that is offered under its own name is that build;
+    # the link to one that is not keeps the name it was given.
+    assert [(tool.name, tool.path) for tool in tools] == [
+        ("GE-Proton11-12", str(build.resolve())),
+        ("Proton-GE-Store", str(store.resolve())),
+    ]
+
+
+def test_tool_directories_that_cannot_be_used_are_reported_with_the_reason(tmp_path: Path):
+    paths = PluginPaths.for_tests(tmp_path)
+    paths.ensure()
+    tools_root = paths.user_home / ".local/share/Steam/compatibilitytools.d"
+    _user_build(paths, "GE-Proton11-12")
+    (tools_root / "Dangling").mkdir()
+    (tools_root / "Dangling/proton").symlink_to(tmp_path / "removed/proton")
+    (tools_root / "Plain").mkdir()
+    (tools_root / "Plain/proton").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    os.chmod(tools_root / "Plain/proton", 0o644)
+    (tools_root / "Folder").mkdir()
+    (tools_root / "Folder/proton").mkdir()
+    # A directory with no `proton` at all is not a Proton build, and is not
+    # reported as a refused one.
+    (tools_root / "LegacyRuntime").mkdir()
+
+    survey = managed_ce.survey_proton_tools(paths.user_home)
+
+    assert [tool.name for tool in survey.tools] == ["GE-Proton11-12"]
+    assert [(item.name, item.source, item.reason) for item in survey.refused] == [
+        ("Dangling", "compatibilitytools.d", "its proton script is missing or a symlink to nothing"),
+        ("Folder", "compatibilitytools.d", "its proton script is not a readable regular file of at most 16 MiB"),
+        ("Plain", "compatibilitytools.d", "its proton script is not executable"),
+    ]
+    assert survey.refused[0].path == str(tools_root / "Dangling")
+
+
+def test_a_rolling_slot_retires_a_prefix_through_the_wineserver_of_its_build(tmp_path: Path, monkeypatch):
+    paths = PluginPaths.for_tests(tmp_path)
+    paths.ensure()
+    build = _user_build(paths, "GE-Proton11-12")
+    slot = _rolling_slot(paths, "Proton-GE-Latest", build)
+    tool = next(item for item in discover_proton_tools(paths.user_home) if item.name == "Proton-GE-Latest")
+    prefix = paths.ce_root / "installer-prefixes" / "release" / tool.tool_id
+    (prefix / "pfx").mkdir(parents=True)
+
+    command = managed_ce._wineserver_stop_command(tool, prefix, paths.ce_root)
+    assert command is not None and command[0] == (build / "files/bin/wineserver").resolve()
+
+    # A slot whose `files` leads to another build than its `proton` runs a
+    # wineserver nobody verified, and is refused.
+    other = tmp_path / "other-build"
+    (other / "bin").mkdir(parents=True)
+    (other / "bin/wineserver").write_bytes(b"#!/bin/sh\n")
+    os.chmod(other / "bin/wineserver", 0o755)
+    (slot / "files").unlink()
+    (slot / "files").symlink_to(other, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="wineserver is unavailable or unsafe"):
+        managed_ce._wineserver_stop_command(tool, prefix, paths.ce_root)
+
+
 def test_managed_install_downloads_verifies_promotes_and_recovers_completed_state(tmp_path: Path, monkeypatch, caplog):
     paths = PluginPaths.for_tests(tmp_path)
     paths.ensure()

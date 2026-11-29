@@ -52,7 +52,7 @@ from ce_decky.ce_launch import (
     steam_declares_game,
 )
 from ce_decky import managed_ce
-from ce_decky.managed_ce import ProtonTool, _steam_root_for_tool, discover_proton_tools
+from ce_decky.managed_ce import ProtonTool, RefusedProtonTool, _steam_root_for_tool, discover_proton_tools
 from ce_decky.paths import PluginPaths
 from ce_decky.session_protocol import RuntimeStatus, parse_descriptor, render_status
 
@@ -630,7 +630,165 @@ def test_an_unresolvable_proton_is_still_reported_as_one(tmp_path: Path):
     matched, reason = match_observed_proton(observation, [_tool(tmp_path / "Proton 10")])
 
     assert matched is None
-    assert reason == "no installed Proton tool matches the running game's compatibility tool paths"
+    # The refusal names the tool the game runs under, which is the directory
+    # the user has to go and look at.
+    assert reason == (
+        "no installed Proton tool matches the running game's compatibility tool paths; "
+        "it runs under Proton Unregistered"
+    )
+
+
+def _game_under(tool_paths: str) -> GameContainerObservation:
+    return GameContainerObservation(
+        220, True, (42,), "/steam/compatdata/220", "/steam", "/steam/compatdata/220/pfx", ":1", None,
+        tuple(tool_paths.split(":")), ("game.exe",), (), (), (), (), 1, None,
+    )
+
+
+def test_an_unmatched_tool_is_named_with_the_reason_discovery_refused_it(tmp_path: Path):
+    slot = tmp_path / "compatibilitytools.d/Proton-GE-Latest"
+    slot.mkdir(parents=True)
+    refused = [RefusedProtonTool("Proton-GE-Latest", str(slot), "compatibilitytools.d", "its proton script is not executable")]
+
+    matched, reason = match_observed_proton(
+        _game_under(f"{slot}:/steam/steamapps/common/SteamLinuxRuntime_4"), [_tool(tmp_path / "Proton 10")], refused,
+    )
+
+    assert matched is None
+    assert reason == (
+        "no installed Proton tool matches the running game's compatibility tool paths; "
+        "it runs under Proton-GE-Latest, SteamLinuxRuntime_4, "
+        "and Proton-GE-Latest cannot be used because its proton script is not executable"
+    )
+
+
+def test_an_unmatched_attached_launch_records_what_it_turned_on(tmp_path: Path, monkeypatch, caplog):
+    supervisor, executable = _supervisor(tmp_path)
+    tool = _tool(tmp_path / "Proton 10")
+    refused = [RefusedProtonTool("Proton-GE-Latest", "/tools/Proton-GE-Latest", "compatibilitytools.d", "its proton script is not executable")]
+    monkeypatch.setattr(
+        "ce_decky.ce_launch.observe_game_container", lambda app_id: _game_under("/tools/Proton-GE-Latest"),
+    )
+
+    async def exercise():
+        await supervisor.start_attached(
+            [tool], executable, app_id=220, tool_id=None,
+            session_id="123e4567-e89b-42d3-a456-426614174000",
+            descriptor_path=tmp_path / "descriptor.txt", descriptor_sha256="d" * 64,
+            descriptor_md5="e" * 32, descriptor_windows_path="Z:\\descriptor.txt",
+            table_windows_path="Z:\\table.ct", table_sha256="b" * 64,
+            ce_sha256="c" * 64, status_path=tmp_path / "status.txt", refused_tools=refused,
+        )
+
+    with caplog.at_level(logging.WARNING, logger="ce-launch"):
+        with pytest.raises(ValueError, match="Proton-GE-Latest cannot be used because its proton script is not executable"):
+            asyncio.run(exercise())
+    record = next(item.getMessage() for item in caplog.records if "event=ce_launch.proton_unmatched" in item.getMessage())
+    assert "observed=Proton-GE-Latest" in record
+    assert "offered=1" in record
+    assert "refused=Proton-GE-Latest: its proton script is not executable" in record
+
+
+def test_a_game_under_a_rolling_slot_is_matched_to_the_slot_rather_than_its_build(tmp_path: Path):
+    home = _steam_home(tmp_path, app_id=220)
+    tools_root = home / ".local/share/Steam/compatibilitytools.d"
+    build = tools_root / "GE-Proton11-12"
+    build.mkdir(parents=True)
+    (build / "proton").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    os.chmod(build / "proton", 0o755)
+    slot = tools_root / "Proton-GE-Latest"
+    slot.mkdir()
+    (slot / "proton").symlink_to(build / "proton")
+    proc = tmp_path / "proc"
+    _proc(proc, 50, {"SteamAppId": "220", "STEAM_COMPAT_TOOL_PATHS": str(slot)})
+
+    matched, reason = match_observed_proton(observe_game_container(220, proc_root=proc), discover_proton_tools(home))
+
+    assert reason is None
+    assert matched is not None and matched.name == "Proton-GE-Latest" and matched.path == str(slot.resolve())
+
+
+def test_a_home_behind_a_symlinked_parent_resolves_and_matches_the_game(tmp_path: Path, monkeypatch):
+    """Fedora Atomic systems such as Bazzite link `/home` to `/var/home`.
+
+    Decky's `DECKY_USER_HOME` is resolved once, and a game may report its paths
+    through the link: every comparison has to land on the same directories.
+    """
+    real_homes = tmp_path / "var/home"
+    _steam_home(real_homes, app_id=220)
+    (tmp_path / "home").symlink_to(real_homes, target_is_directory=True)
+    linked = tmp_path / "home/home"
+    tool = linked / ".local/share/Steam/steamapps/common/Proton 10"
+    tool.mkdir(parents=True)
+    (tool / "proton").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    os.chmod(tool / "proton", 0o755)
+    monkeypatch.setenv("DECKY_USER_HOME", str(linked))
+    for name in ("DECKY_PLUGIN_SETTINGS_DIR", "DECKY_PLUGIN_RUNTIME_DIR", "DECKY_PLUGIN_LOG_DIR", "DECKY_PLUGIN_DIR"):
+        monkeypatch.setenv(name, str(tmp_path / name.lower()))
+    user_home = PluginPaths.from_environment().user_home
+    assert user_home == (real_homes / "home").resolve()
+
+    resolution = resolve_compat_data(220, user_home)
+    proc = tmp_path / "proc"
+    _proc(proc, 50, {
+        "SteamAppId": "220",
+        "STEAM_COMPAT_DATA_PATH": str(linked / ".local/share/Steam/steamapps/compatdata/220"),
+        "STEAM_COMPAT_TOOL_PATHS": str(tool),
+    })
+    observation = observe_game_container(220, proc_root=proc)
+    matched, reason = match_observed_proton(observation, discover_proton_tools(user_home))
+
+    assert resolution.state == "resolved"
+    assert _ce_launch._real_path(observation.compat_data_path) == _ce_launch._real_path(resolution.compat_data_path)
+    assert reason is None and matched is not None and matched.name == "Proton 10"
+
+
+def test_a_library_whose_compatdata_links_to_a_linux_disk_resolves_to_one_prefix(tmp_path: Path):
+    """The Proton wiki's guide for an NTFS library links its `compatdata` away.
+
+    A prefix cannot live on NTFS, so the library's `compatdata` is a link to
+    the main library's. That link used to make every AppID unsafe, on every
+    library, which refused each game on such a machine.
+    """
+    ntfs = tmp_path / "media/gamedisk/Steam"
+    (ntfs / "steamapps").mkdir(parents=True)
+    home = _steam_home(tmp_path, app_id=220, libraries=[ntfs])
+    main = home / ".local/share/Steam/steamapps/compatdata"
+    (ntfs / "steamapps/compatdata").symlink_to(main, target_is_directory=True)
+
+    resolution = resolve_compat_data(220, home)
+
+    assert resolution.state == "resolved"
+    assert resolution.candidates == (str((main / "220").resolve()),)
+
+
+def test_a_library_link_is_held_to_ownership_and_the_prefix_itself_stays_exact(tmp_path: Path):
+    from ce_decky.ce_launch import _unsafe_library_directory
+
+    elsewhere = tmp_path / "linux-disk/compatdata"
+    elsewhere.mkdir(parents=True)
+    link = tmp_path / "compatdata"
+    link.symlink_to(elsewhere, target_is_directory=True)
+    assert _unsafe_library_directory(link, os.getuid()) is False
+    # Led to a directory another user owns, a link is not one this user made.
+    assert _unsafe_library_directory(link, os.getuid() + 1) is True
+    # A link to a disk that is not mounted holds nothing to find.
+    dangling = tmp_path / "unmounted"
+    dangling.symlink_to(tmp_path / "missing", target_is_directory=True)
+    assert _unsafe_library_directory(dangling, os.getuid()) is False
+    # A link to a file is no library directory.
+    (tmp_path / "file").write_text("", encoding="utf-8")
+    (tmp_path / "to-file").symlink_to(tmp_path / "file")
+    assert _unsafe_library_directory(tmp_path / "to-file", os.getuid()) is True
+
+    # The AppID's own directory stays exact: a link there is still unsafe.
+    home = _steam_home(tmp_path / "second", app_id=999)
+    compatdata = home / ".local/share/Steam/steamapps/compatdata"
+    (elsewhere / "220/pfx").mkdir(parents=True)
+    (compatdata / "220").symlink_to(elsewhere / "220", target_is_directory=True)
+    resolution = resolve_compat_data(220, home)
+    assert resolution.state == "unsafe"
+    assert resolution.unsafe_paths == (str(compatdata.resolve() / "220"),)
 
 
 def test_attached_launch_cannot_use_a_selected_tool_when_the_game_tool_is_unobservable(tmp_path: Path, monkeypatch):

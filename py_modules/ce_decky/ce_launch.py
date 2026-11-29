@@ -75,6 +75,7 @@ from .atomic import (
 )
 from .managed_ce import (
     ProtonTool,
+    RefusedProtonTool,
     _ensure_managed_directory,
     _reset_owned_directory,
     _retire_owned_proton_prefix,
@@ -1064,6 +1065,10 @@ def resolve_compat_data(app_id: int, user_home: Path) -> CompatDataResolution:
     """
     app_id = _app_id(app_id)
     _, libraries = discover_steam_library_roots(user_home)
+    try:
+        owner_uid: int | None = user_home.stat().st_uid
+    except OSError:
+        owner_uid = None
     candidates: list[str] = []
     unsafe: list[str] = []
     seen: set[str] = set()
@@ -1075,9 +1080,12 @@ def resolve_compat_data(app_id: int, user_home: Path) -> CompatDataResolution:
         unsafe_component = next(
             (
                 component
-                for component in (steamapps, compatdata, app_root, prefix)
-                if _unsafe_exact_directory(component)
+                for component in (steamapps, compatdata)
+                if _unsafe_library_directory(component, owner_uid)
             ),
+            None,
+        ) or next(
+            (component for component in (app_root, prefix) if _unsafe_exact_directory(component)),
             None,
         )
         if unsafe_component is not None:
@@ -1112,13 +1120,15 @@ def resolve_compat_data(app_id: int, user_home: Path) -> CompatDataResolution:
 
 
 def match_observed_proton(
-    observation: GameContainerObservation, tools: list[ProtonTool]
+    observation: GameContainerObservation, tools: list[ProtonTool],
+    refused: Sequence[RefusedProtonTool] = (),
 ) -> tuple[ProtonTool | None, str | None]:
     """Identify the exact installed Proton tool the running game is using.
 
     Steam exports ``STEAM_COMPAT_TOOL_PATHS`` into the game environment, so the
     running tool can be *observed* instead of guessed. Anything other than one
-    unambiguous match returns a reason and no tool.
+    unambiguous match returns a reason and no tool. `refused` is what discovery
+    turned away; it never matches, and only says why the game's tool did not.
     """
     if not observation.running:
         return None, observation.reason or "the selected game is not running"
@@ -1143,8 +1153,32 @@ def match_observed_proton(
                 "Windows process to attach to. Force a Proton compatibility tool for it in Steam, which "
                 "installs the game's Windows build, and start it again"
             )
-        return None, "no installed Proton tool matches the running game's compatibility tool paths"
+        return None, _unmatched_proton_reason(observation, refused)
     return None, "more than one installed Proton tool matches the running game's compatibility tool paths"
+
+
+def _unmatched_proton_reason(
+    observation: GameContainerObservation, refused: Sequence[RefusedProtonTool]
+) -> str:
+    """Name the tool the game runs under, and why it was not usable if that is known.
+
+    Only directory names are repeated, and only ones that are bounded printable
+    text: these come from the game's own environment.
+    """
+    reason = "no installed Proton tool matches the running game's compatibility tool paths"
+    names: list[str] = []
+    for item in observation.compat_tool_paths:
+        name = PurePosixPath(item).name
+        if name and not _unsafe_text(name, 128) and name not in names:
+            names.append(name)
+    if names:
+        reason += f"; it runs under {', '.join(names[:4])}"
+    by_path = {_real_path(entry.path): entry for entry in refused}
+    for item in observation.compat_tool_paths:
+        entry = by_path.get(_real_path(item))
+        if entry is not None and not _unsafe_text(entry.name, 128):
+            return f"{reason}, and {entry.name} cannot be used because {entry.reason}"
+    return reason
 
 
 def prepare_self_test_session(
@@ -2803,11 +2837,13 @@ class CELaunchSupervisor:
         bridge_sha256: str = "",
         target_process: str = "",
         spawn_gate: SpawnGate | None = None,
+        refused_tools: Sequence[RefusedProtonTool] = (),
     ) -> dict[str, object]:
         """Start Cheat Engine in the running game.
 
         `spawn_gate`, where given, is asked again at the fork itself, after the
         operation is published and everything before the spawn has run.
+        `refused_tools` only names why the game's own tool was not offered.
         """
         app_id = _app_id(app_id)
         async with self._launch_exclusion:
@@ -2817,7 +2853,7 @@ class CELaunchSupervisor:
                 descriptor_md5=descriptor_md5, descriptor_windows_path=descriptor_windows_path,
                 table_windows_path=table_windows_path, table_sha256=table_sha256,
                 ce_sha256=ce_sha256, status_path=status_path, bridge_sha256=bridge_sha256,
-                target_process=target_process, spawn_gate=spawn_gate,
+                target_process=target_process, spawn_gate=spawn_gate, refused_tools=refused_tools,
             )
 
     async def _start_attached_locked(
@@ -2839,6 +2875,7 @@ class CELaunchSupervisor:
         bridge_sha256: str = "",
         target_process: str = "",
         spawn_gate: SpawnGate | None = None,
+        refused_tools: Sequence[RefusedProtonTool] = (),
     ) -> dict[str, object]:
         if self.current_for_app(app_id) is not None or self.recover_owned_launch(app_id) is not None:
             # Also covers a launch that outlived a plugin reload: two Cheat
@@ -2865,8 +2902,19 @@ class CELaunchSupervisor:
                 f"the running game is using {anti_cheat}, a known anti-cheat; "
                 "CE Decky is for offline and single-player use and will not attach to it"
             )
-        observed_tool, tool_reason = match_observed_proton(observation, tools)
+        observed_tool, tool_reason = match_observed_proton(observation, tools, refused_tools)
         if observed_tool is None:
+            # What the refusal turned on, which the next person has to see: the
+            # tools the game reported, and what discovery made of the ones it
+            # turned away. Directory names, because a field holds 192
+            # characters; the launch capability in the support bundle carries
+            # the full paths.
+            log_activity(
+                self.logger, "warning", "ce_launch.proton_unmatched", app_id=app_id,
+                observed=",".join(PurePosixPath(item).name for item in observation.compat_tool_paths) or None,
+                offered=len(tools),
+                refused=";".join(f"{item.name}: {item.reason}" for item in refused_tools) or None,
+            )
             raise ValueError(tool_reason or "the running game's Proton identity could not be observed")
         if tool_id is not None:
             selected = next((item for item in tools if item.tool_id == tool_id), None)
@@ -2879,7 +2927,14 @@ class CELaunchSupervisor:
         tool = observed_tool
         resolution = resolve_compat_data(app_id, self.user_home)
         if resolution.state != "resolved" or resolution.compat_data_path is None:
-            raise ValueError(f"exact Steam compatibility prefix is not resolvable ({resolution.state})")
+            detail = resolution.state
+            if resolution.state == "unsafe" and resolution.unsafe_paths:
+                # The component is what the user has to go and look at.
+                detail = (
+                    f"unsafe: {resolution.unsafe_paths[0]} is a symbolic link, not a directory, "
+                    "or not owned by the Steam user"
+                )
+            raise ValueError(f"exact Steam compatibility prefix is not resolvable ({detail})")
         if observation.compat_data_path is None:
             raise ValueError(observation.reason or "the running game does not expose a compatibility data path")
         if _real_path(observation.compat_data_path) != _real_path(resolution.compat_data_path):
@@ -4577,6 +4632,34 @@ async def _drain_output(process: asyncio.subprocess.Process, retained: bytearray
         retained.extend(chunk)
         if len(retained) > MAX_LAUNCH_LOG_BYTES:
             del retained[:-MAX_LAUNCH_LOG_BYTES]
+
+
+def _unsafe_library_directory(path: Path, owner_uid: int | None) -> bool:
+    """A library's `steamapps` or `compatdata`, which may be a link Steam follows.
+
+    The guide on the Proton project's wiki for a library on an NTFS disk makes
+    `compatdata` a symlink to a directory on a Linux filesystem, because a
+    prefix cannot live on NTFS; refusing that link refused every game on such a
+    machine, including those in other libraries. A link is
+    accepted only when it leads to a directory the Steam user owns. The AppID's
+    own directory and its `pfx` stay exact, and the prefix found is still
+    compared by its real path with the one the running game reports.
+    """
+    if not path.is_symlink():
+        return _unsafe_exact_directory(path)
+    try:
+        resolved = path.resolve(strict=True)
+    except FileNotFoundError:
+        # A link to a disk that is not mounted holds no prefix to find.
+        return False
+    except (OSError, RuntimeError):
+        return True
+    if _unsafe_exact_directory(resolved):
+        return True
+    try:
+        return owner_uid is None or resolved.stat().st_uid != owner_uid
+    except OSError:
+        return True
 
 
 def _unsafe_exact_directory(path: Path) -> bool:

@@ -63,7 +63,7 @@ from .table_code import list_table_code as read_code_index, read_table_code as r
 from .game_files import game_executables, program_in_tree, programs_in_tree
 from .steam_library import local_library, shortcut_program
 from .game_identity import Candidate, aliases as game_aliases, decide_match, query_plan
-from .managed_ce import discover_steam_library_roots, ManagedCEManager, discover_proton_tools, read_managed_provenance, validate_managed_installation
+from .managed_ce import discover_steam_library_roots, ManagedCEManager, discover_proton_tools, read_managed_provenance, survey_proton_tools, validate_managed_installation
 from .network_tls import build_verified_ssl_context
 from .network import NetworkClient
 from .operations import drained_to_thread
@@ -4901,19 +4901,24 @@ class PluginService:
             raise ValueError("AppID must be an integer or null")
         capability = self.ce_launch.capability(app_id)
         try:
-            tools = discover_proton_tools(self.paths.user_home)
+            survey = survey_proton_tools(self.paths.user_home)
+            tools, refused = survey.tools, survey.refused
             reason: str | None = None
         except (OSError, RuntimeError, ValueError) as exc:
-            tools, reason = [], f"installed Proton tools could not be enumerated: {exc}"
+            tools, refused, reason = [], [], f"installed Proton tools could not be enumerated: {exc}"
         capability["recovered_bridge_mismatch"] = self._recovered_bridge_mismatch(capability.get("recovered"))
         capability["proton_tools"] = [tool.public() for tool in tools]
+        # Tool directories that hold a `proton` and were turned away, each with
+        # its reason, so a game running under one is diagnosable from the
+        # support bundle rather than from the device.
+        capability["refused_proton_tools"] = [item.public() for item in refused]
         capability["reason"] = reason
         observed_tool = None
         observed_reason: str | None = None
         game = capability.get("game")
-        if isinstance(game, dict) and game.get("running") and tools:
+        if isinstance(game, dict) and game.get("running") and (tools or refused):
             observation = observe_game_container(int(game["app_id"]))
-            observed_tool, observed_reason = match_observed_proton(observation, tools)
+            observed_tool, observed_reason = match_observed_proton(observation, tools, refused)
         capability["observed_proton_tool"] = observed_tool.public() if observed_tool else None
         capability["observed_proton_reason"] = observed_reason
         try:
@@ -5339,10 +5344,10 @@ class PluginService:
             prepared, executable, bridge_sha256, target_process = await drained_to_thread(
                 self._attached_launch_inputs, app_id, automatic
             )
-            tools = await asyncio.to_thread(discover_proton_tools, self.paths.user_home)
+            survey = await asyncio.to_thread(survey_proton_tools, self.paths.user_home)
             await asyncio.to_thread(self._revalidate_launch_reservation, prepared)
             started = await self.ce_launch.start_attached(
-                tools,
+                survey.tools,
                 executable,
                 app_id=prepared.app_id,
                 tool_id=proton_tool_id,
@@ -5362,6 +5367,7 @@ class PluginService:
                 # prove the game itself is gone.
                 target_process=target_process,
                 spawn_gate=self._spawn_gate(prepared, automatic),
+                refused_tools=survey.refused,
             )
         finally:
             await drained_to_thread(self._release_launch_reservation, app_id)

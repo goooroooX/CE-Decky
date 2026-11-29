@@ -182,3 +182,24 @@ def test_cli_requires_explicit_decky_user_home():
     args = parser.parse_args(["--appid", "123", "--home", "/home/deck"])
     assert args.appid == 123
     assert args.home == Path("/home/deck")
+
+
+def test_a_library_compatdata_linked_to_a_linux_disk_resolves_as_the_launcher_does(tmp_path: Path):
+    # The Proton wiki's guide for an NTFS library replaces its `compatdata` with
+    # a link to the main library's. The plugin's launcher accepts that, and a
+    # probe that refused it would answer a different question.
+    home = tmp_path / "home"
+    primary = home / ".local" / "share" / "Steam"
+    secondary = tmp_path / "ntfs-library"
+    prefix = _prefix(primary, 792)
+    (secondary / "steamapps").mkdir(parents=True)
+    try:
+        (secondary / "steamapps" / "compatdata").symlink_to(primary / "steamapps" / "compatdata", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    _library_vdf(primary, secondary)
+
+    report = target_prefix_probe.resolve_prefix(792, home)
+    assert report["ok"] is True
+    assert report["selected_prefix"] == str(prefix.resolve())
+    assert report["unsafe_exact_paths"] == []

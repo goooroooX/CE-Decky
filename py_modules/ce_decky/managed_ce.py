@@ -111,6 +111,68 @@ class ProtonTool:
         return asdict(self)
 
 
+@dataclass(frozen=True)
+class RefusedProtonTool:
+    """A compatibility tool directory that holds a `proton` and was not offered.
+
+    Discovery used to drop these without a word, so a game running under one
+    could only be refused as matching nothing, and the reason had to be dug out
+    of the device by hand. Each one now says why it was refused.
+    """
+
+    name: str
+    path: str
+    source: str
+    reason: str
+
+    def public(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ProtonToolSurvey:
+    tools: list[ProtonTool]
+    refused: list[RefusedProtonTool]
+
+
+# How many refused tool directories one survey reports. A compatibility tool
+# directory holds a handful of entries; this bounds a pathological one.
+MAX_REFUSED_PROTON_TOOLS = 32
+MAX_PROTON_SCRIPT_BYTES = 16 * 1024 * 1024
+
+
+class ProtonToolRefusal(ValueError):
+    """One installed compatibility tool cannot be used, and why, in user terms."""
+
+
+def read_proton_script(tool_root: Path) -> tuple[Path, bytes]:
+    """The exact `proton` script one tool runs, through any symlink, and its bytes.
+
+    Steam starts a game as `<tool>/proton` and follows a symlink there, and
+    Proton finds its own `files/` from `dirname(argv[0])` rather than from the
+    script's real path. So a tool directory whose entries are symlinks into
+    another build, which is how a rolling "latest" slot is made, runs exactly
+    that build, and its identity is the bytes the script resolves to. The
+    resolved script must still be a bounded, executable regular file, which is
+    what it always had to be.
+    """
+    try:
+        script = (tool_root / "proton").resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ProtonToolRefusal("its proton script is missing or a symlink to nothing") from exc
+    if _unsafe_text(str(script), 4096):
+        raise ProtonToolRefusal("its proton script's path is not bounded printable text")
+    try:
+        data = read_regular_bytes(script, max_bytes=MAX_PROTON_SCRIPT_BYTES)
+    except (OSError, ValueError) as exc:
+        raise ProtonToolRefusal("its proton script is not a readable regular file of at most 16 MiB") from exc
+    if data is None:
+        raise ProtonToolRefusal("its proton script is missing or a symlink to nothing")
+    if not os.access(script, os.X_OK):
+        raise ProtonToolRefusal("its proton script is not executable")
+    return script, data
+
+
 def load_release_manifest(path: Path = MANIFEST_PATH) -> ManagedCERelease:
     raw = load_json(path, None, max_bytes=64 * 1024)
     required = {
@@ -258,6 +320,18 @@ SYSTEM_COMPAT_TOOL_ROOTS: tuple[Path, ...] = (
 
 def discover_proton_tools(user_home: Path) -> list[ProtonTool]:
     """Discover exact installed Proton scripts; the controller chooses one identity."""
+    return survey_proton_tools(user_home).tools
+
+
+def survey_proton_tools(user_home: Path) -> ProtonToolSurvey:
+    """Every installed Proton tool, and every tool directory that was refused.
+
+    A tool directory may be reached through a symlink, as Steam itself reaches
+    it: a directory linked whole to a build elsewhere (a NixOS store path, say)
+    is that build, and answers as it, while a real directory whose entries are
+    links into a build (a rolling "latest" slot) is its own tool, because its
+    own path is what Steam reports for a game running under it.
+    """
     steam_roots, libraries = discover_steam_library_roots(user_home)
 
     candidates: list[tuple[Path, str]] = []
@@ -265,7 +339,7 @@ def discover_proton_tools(user_home: Path) -> list[ProtonTool]:
         common = library / "steamapps/common"
         if common.is_dir():
             for item in _bounded_directories(common, 512):
-                if item.name.casefold().startswith("proton") and (item / "proton").is_file():
+                if item.name.casefold().startswith("proton") and os.path.lexists(item / "proton"):
                     candidates.append((item, "steam-library"))
     # System directories first: a tool reached from both answers under the
     # user's own directory, because the later candidate of one identity wins.
@@ -274,23 +348,42 @@ def discover_proton_tools(user_home: Path) -> list[ProtonTool]:
     for custom, source in custom_roots:
         if custom.is_dir():
             for item in _bounded_directories(custom, 256):
-                if (item / "proton").is_file():
+                if os.path.lexists(item / "proton"):
                     candidates.append((item, source))
 
     tools: dict[str, ProtonTool] = {}
+    aliases: dict[str, bool] = {}
+    refused: dict[str, RefusedProtonTool] = {}
     for root, source in candidates:
-        try:
-            resolved = root.resolve(strict=True)
-            script = read_regular_bytes(resolved / "proton", max_bytes=16 * 1024 * 1024)
-            assert script is not None
-        except (OSError, RuntimeError, ValueError):
+        if _unsafe_text(root.name, 256) or _unsafe_text(str(root), 4096):
+            # Not reported: a name that is not bounded printable text is not
+            # one this plugin repeats into a log or a panel.
             continue
-        if not os.access(resolved / "proton", os.X_OK) or _unsafe_text(root.name, 256) or _unsafe_text(str(resolved), 4096):
+        try:
+            try:
+                resolved = root.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise ProtonToolRefusal("its directory cannot be resolved") from exc
+            if _unsafe_text(str(resolved), 4096):
+                raise ProtonToolRefusal("its directory's path is not bounded printable text")
+            _, script = read_proton_script(resolved)
+        except ProtonToolRefusal as exc:
+            if len(refused) < MAX_REFUSED_PROTON_TOOLS:
+                refused.setdefault(str(root), RefusedProtonTool(root.name, str(root), source, str(exc)))
             continue
         script_sha = sha256(script).hexdigest()
         tool_id = sha256((str(resolved) + "\0" + script_sha).encode("utf-8")).hexdigest()
+        alias = root.is_symlink()
+        # A link to a build that is also offered under its own name keeps that
+        # name: the build is what runs, and both entries are one identity.
+        if tool_id in tools and alias and not aliases[tool_id]:
+            continue
         tools[tool_id] = ProtonTool(tool_id, root.name, str(resolved), script_sha, source)
-    return sorted(tools.values(), key=lambda item: (item.name.casefold(), item.path.casefold()))
+        aliases[tool_id] = alias
+    return ProtonToolSurvey(
+        tools=sorted(tools.values(), key=lambda item: (item.name.casefold(), item.path.casefold())),
+        refused=sorted(refused.values(), key=lambda item: (item.name.casefold(), item.path.casefold())),
+    )
 
 
 def managed_ce_capability(user_home: Path | None = None) -> dict[str, object]:
@@ -896,8 +989,13 @@ def _wineserver_stop_command(tool: ProtonTool, prefix: Path, ce_root: Path) -> t
     _ensure_managed_directory(wine_prefix, ce_root, create=False)
     tool_root = Path(tool.path).resolve(strict=True)
     try:
+        # The build the script resolves to is the one that must own the
+        # wineserver. For an ordinary tool that is the tool directory itself;
+        # for a slot of links into another build it is that build, and a slot
+        # whose `files` leads somewhere else than its `proton` is refused.
+        build_root = read_proton_script(tool_root)[0].parent
         wineserver = (tool_root / "files/bin/wineserver").resolve(strict=True)
-        wineserver.relative_to(tool_root)
+        wineserver.relative_to(build_root)
     except (OSError, ValueError) as exc:
         raise RuntimeError("selected Proton wineserver is unavailable or unsafe") from exc
     if not wineserver.is_file() or not os.access(wineserver, os.X_OK):
@@ -1327,17 +1425,12 @@ def _managed_setup_error(exc: Exception) -> str:
 def _verify_proton_tool(tool: ProtonTool) -> None:
     try:
         root = Path(tool.path).resolve(strict=True)
-        script_path = root / "proton"
-        script = read_regular_bytes(script_path, max_bytes=16 * 1024 * 1024)
-        assert script is not None
+        _, script = read_proton_script(root)
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError("selected Proton tool is unavailable or unsafe") from exc
     script_sha = sha256(script).hexdigest()
     expected_id = sha256((str(root) + "\0" + script_sha).encode("utf-8")).hexdigest()
-    if (
-        str(root) != tool.path or script_sha != tool.proton_sha256 or expected_id != tool.tool_id
-        or not os.access(script_path, os.X_OK)
-    ):
+    if str(root) != tool.path or script_sha != tool.proton_sha256 or expected_id != tool.tool_id:
         raise ValueError("selected Proton identity changed before installer execution")
 
 
@@ -1438,6 +1531,12 @@ def _cleanup_managed_operation_work(work: Path, temp_root: Path) -> None:
 
 
 def _bounded_directories(root: Path, limit: int) -> list[Path]:
+    """At most `limit` directories directly under `root`, links to one included.
+
+    A symlink whose target is a directory is how a compatibility tool installed
+    elsewhere is placed where Steam looks for one, and Steam follows it. A link
+    to nothing, or to a file, is never yielded.
+    """
     result: list[Path] = []
     try:
         iterator = os.scandir(root)
@@ -1448,7 +1547,7 @@ def _bounded_directories(root: Path, limit: int) -> list[Path]:
             if len(result) >= limit:
                 break
             try:
-                if entry.is_dir(follow_symlinks=False):
+                if entry.is_dir(follow_symlinks=True):
                     result.append(Path(entry.path))
             except OSError:
                 continue

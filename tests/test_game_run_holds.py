@@ -19,6 +19,7 @@ import pytest
 
 from ce_decky import service as service_module
 from ce_decky.ce_launch import TargetIdentity, run_identities_gone
+from ce_decky.managed_ce import ProtonToolSurvey
 from ce_decky.game_run_holds import GameRunHolds, new_hold
 from ce_decky.paths import PluginPaths
 from ce_decky.service import DIRTY_RUN_REFUSAL, PluginService
@@ -676,7 +677,7 @@ def test_auto_load_is_refused_by_the_users_stop_in_the_backend_itself(tmp_path: 
     monkeypatch.setattr(service, "_attached_launch_inputs", lambda app_id, automatic=False: (
         _prepared(), Path("cheatengine.exe"), "b" * 64, "game.exe"))
     monkeypatch.setattr(service, "_revalidate_launch_reservation", lambda prepared: None)
-    monkeypatch.setattr(service_module, "discover_proton_tools", lambda home: ())
+    monkeypatch.setattr(service_module, "survey_proton_tools", lambda home: ProtonToolSurvey([], []))
 
     async def start_attached(*_args, **_kwargs):
         return started
@@ -696,7 +697,7 @@ def test_a_start_by_hand_lifts_only_the_stop_hold_it_answered(tmp_path: Path, mo
     monkeypatch.setattr(service, "_attached_launch_inputs", lambda app_id, automatic=False: (
         _prepared(), Path("cheatengine.exe"), "b" * 64, "game.exe"))
     monkeypatch.setattr(service, "_revalidate_launch_reservation", lambda prepared: None)
-    monkeypatch.setattr(service_module, "discover_proton_tools", lambda home: ())
+    monkeypatch.setattr(service_module, "survey_proton_tools", lambda home: ProtonToolSurvey([], []))
 
     async def start_attached(*_args, **_kwargs):
         # The user's Stop, from another panel, while this start is under way.
@@ -757,7 +758,7 @@ def test_a_start_that_does_not_say_it_was_pressed_is_not_let_past_a_stop(tmp_pat
     monkeypatch.setattr(service, "_attached_launch_inputs", lambda app_id, automatic=None: (
         _prepared(), Path("cheatengine.exe"), "b" * 64, "game.exe"))
     monkeypatch.setattr(service, "_revalidate_launch_reservation", lambda prepared: None)
-    monkeypatch.setattr(service_module, "discover_proton_tools", lambda home: ())
+    monkeypatch.setattr(service_module, "survey_proton_tools", lambda home: ProtonToolSurvey([], []))
 
     async def start_attached(*_args, **_kwargs):
         return {"operation_id": "op", "app_id": 10, "state": "connected"}
@@ -803,7 +804,7 @@ def _launchable(service: PluginService, monkeypatch) -> None:
     monkeypatch.setattr(service, "_attached_launch_inputs", lambda app_id, automatic=None: (
         _prepared(), Path("cheatengine.exe"), "b" * 64, "game.exe"))
     monkeypatch.setattr(service, "_revalidate_launch_reservation", lambda prepared: None)
-    monkeypatch.setattr(service_module, "discover_proton_tools", lambda home: ())
+    monkeypatch.setattr(service_module, "survey_proton_tools", lambda home: ProtonToolSurvey([], []))
     # The session this start prepared is still the game's when it reaches the fork.
     monkeypatch.setattr(service.session_store, "load_current", lambda app_id: _prepared())
 

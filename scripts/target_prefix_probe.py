@@ -3,7 +3,10 @@
 
 The probe is read-only. It discovers current Steam library roots from standard roots
 plus libraryfolders.vdf, then considers only exact steamapps/compatdata/<AppID>/pfx
-paths. Incomplete/unsafe library metadata, unavailable declared libraries, or an
+paths. A library's own `steamapps` or `compatdata` may be a link to a directory the
+home's owner owns, as the Proton wiki's guide for an NTFS library makes `compatdata`,
+which is the rule the plugin's launcher applies; the AppID's directory and its `pfx`
+stay exact. Incomplete/unsafe library metadata, unavailable declared libraries, or an
 unsafe exact prefix blocks resolution; the probe never drops an ambiguous observation
 merely to produce one candidate.
 """
@@ -125,6 +128,28 @@ def discover_library_roots(home: Path) -> tuple[list[Path], list[str], list[str]
     return roots, sources, unavailable
 
 
+def _unsafe_library_component(path: Path, owner_uid: int) -> bool:
+    """Return True when a library's `steamapps` or `compatdata` is not usable.
+
+    A link is accepted when it leads to a directory `owner_uid` owns, and a link
+    to nothing holds no prefix to find; the plugin's launcher decides the same.
+    """
+    if not path.is_symlink():
+        return _unsafe_exact_component(path)
+    try:
+        resolved = path.resolve(strict=True)
+    except FileNotFoundError:
+        return False
+    except (OSError, RuntimeError):
+        return True
+    if _unsafe_exact_component(resolved):
+        return True
+    try:
+        return resolved.stat().st_uid != owner_uid
+    except OSError:
+        return True
+
+
 def _unsafe_exact_component(path: Path) -> bool:
     """Return True when an existing exact-prefix component is not a real directory."""
     if path.is_symlink():
@@ -148,6 +173,7 @@ def resolve_prefix(app_id: int, home: Path) -> dict[str, object]:
     if not home.is_dir():
         raise ValueError("home path must be a directory")
     libraries, sources, unavailable_libraries = discover_library_roots(home)
+    owner_uid = home.stat().st_uid
     candidates: list[str] = []
     unsafe_exact_paths: list[str] = []
     seen: set[str] = set()
@@ -157,9 +183,11 @@ def resolve_prefix(app_id: int, home: Path) -> dict[str, object]:
         compatdata = steamapps / "compatdata"
         app_root = compatdata / str(app_id)
         raw = app_root / "pfx"
-        exact_components = (steamapps, compatdata, app_root, raw)
         unsafe_component = next(
-            (component for component in exact_components if _unsafe_exact_component(component)),
+            (component for component in (steamapps, compatdata) if _unsafe_library_component(component, owner_uid)),
+            None,
+        ) or next(
+            (component for component in (app_root, raw) if _unsafe_exact_component(component)),
             None,
         )
         if unsafe_component is not None:

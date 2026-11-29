@@ -136,6 +136,27 @@ def test_bundle_lands_in_the_user_home_with_the_files_a_report_needs(tmp_path: P
         assert manifest["archive"] == written.name
 
 
+def test_bundle_names_the_proton_tools_discovery_refused_and_why(tmp_path: Path):
+    """A game under a tool CE Decky cannot use is refused as matching nothing.
+
+    Which tool that was, and why it was turned away, used to be visible only on
+    the device; the launch capability the archive carries now says both.
+    """
+    service, paths = _service(tmp_path)
+    broken = paths.user_home / ".local/share/Steam/compatibilitytools.d/Proton-GE-Latest"
+    broken.mkdir(parents=True)
+    (broken / "proton").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    os.chmod(broken / "proton", 0o644)
+
+    with _archive(service.create_support_bundle([], 0)) as archive:
+        launch = json.loads(archive.read("diagnostics/ce_launch.json"))
+    capability = launch[0]["capability"]
+    assert capability["refused_proton_tools"] == [{
+        "name": "Proton-GE-Latest", "path": str(broken), "source": "compatibilitytools.d",
+        "reason": "its proton script is not executable",
+    }]
+
+
 def test_bundle_carries_the_search_marker_the_background_pass_turns_on(tmp_path: Path):
     """Whether the listing refresh was armed is a question about one small file.
 
