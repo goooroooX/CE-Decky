@@ -262,3 +262,37 @@ def test_asking_for_crashes_alone_still_reads_the_kernel_s_segfaults():
     runner, calls = fake_journal({})
     timeline.timeline(timeline.select_boots(timeline.list_boots(runner), ["0"]), kinds=("memory",), runner=runner)
     assert not any("-k" in call for call in calls)
+
+
+def _rendered_boot(first: str, last: str, events: list[dict]) -> list[str]:
+    report = {"boots": [{
+        "index": 0, "boot_id": "b" * 32, "first": first, "last": last,
+        "counts": {"oom": len(events)}, "unreadable": {}, "events": events,
+    }]}
+    return timeline.render(report).splitlines()
+
+
+def test_a_boot_that_spans_days_says_which_day_each_event_is_on():
+    # A handheld that sleeps rather than reboots: the same time on two days is
+    # two moments, and a run that crossed midnight ends on another day.
+    lines = _rendered_boot("2026-11-27T08:00:00+01:00", "2026-11-29T09:00:00+01:00", [
+        {"at": "2026-11-27T20:15:21+01:00", "kind": "oom", "text": "earlyoom killed Decky Loader"},
+        {"at": "2026-11-28T20:15:21+01:00", "kind": "oom", "text": "earlyoom killed Decky Loader"},
+        {"at": "2026-11-28T23:59:50+01:00", "kind": "oom", "text": "low memory", "count": 12,
+         "until": "2026-11-29T00:00:40+01:00"},
+    ])
+    assert lines[1:] == [
+        "-- 2026-11-27",
+        "20:15:21  oom     earlyoom killed Decky Loader",
+        "-- 2026-11-28",
+        "20:15:21  oom     earlyoom killed Decky Loader",
+        "23:59:50  oom     low memory ×12 until 2026-11-29 00:00:40",
+    ]
+
+
+def test_a_boot_inside_one_day_reads_as_it_always_did():
+    lines = _rendered_boot("2026-11-29T08:00:00+01:00", "2026-11-29T09:00:00+01:00", [
+        {"at": "2026-11-29T08:15:21+01:00", "kind": "oom", "text": "low memory", "count": 3,
+         "until": "2026-11-29T08:16:00+01:00"},
+    ])
+    assert lines[1:] == ["08:15:21  oom     low memory ×3 until 08:16:00"]

@@ -581,9 +581,22 @@ def render(report: dict[str, Any]) -> str:
                      f" → {last} · {counts}")
         for name, problem in sorted(boot["unreadable"].items()):
             lines.append(f"   ! {name}: {problem}")
+        # A boot that spans days, which a handheld that sleeps rather than
+        # reboots routinely does, says which day each event is on: a line of
+        # its own whenever the day changes, so the same time on two days is
+        # never one moment. A boot inside one day reads as it always did.
+        day: str | None = None
         for event in boot["events"]:
+            if not same_day and event["at"][:10] != day:
+                day = event["at"][:10]
+                lines.append(f"-- {day}")
             moment = event["at"][11:19]
-            repeat = f" ×{event['count']} until {event['until'][11:19]}" if event.get("count") else ""
+            repeat = ""
+            if event.get("count"):
+                until = event["until"]
+                # The end of a run that crossed midnight carries its date.
+                end = until[11:19] if until[:10] == event["at"][:10] else until[:19].replace("T", " ")
+                repeat = f" ×{event['count']} until {end}"
             lines.append(f"{moment}  {event['kind']:<7} {event['text']}{repeat}")
     return "\n".join(lines)
 
