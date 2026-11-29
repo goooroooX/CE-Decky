@@ -760,7 +760,7 @@ class PluginUpdateManager:
         log_activity(self.logger, "info", "update.kept_archive_removed", path=str(path))
         return True
 
-    def _settled_result_fields(self) -> dict[str, object]:
+    def _settled_result_fields(self, *, forced: bool) -> dict[str, object]:
         """Whether what the last install did is still worth a row on a screen.
 
         Said once. An outcome with nothing left to act on - an update that
@@ -773,8 +773,20 @@ class PluginUpdateManager:
         names a path, and it goes only when the path does - when the file is
         gone, or when this device is already on that version and the file is
         an installer for the past.
+
+        A warning about Decky's loader is not let go of by a check nobody
+        pressed. The panel opening is what starts an automatic one, so it runs
+        before anybody has reached the row the warning is on, and GitHub
+        answering says nothing about whether the loader recovered. It goes with
+        Check now, which is pressed beside it, or with the next update's own
+        outcome.
         """
-        return {} if self._stored().get("last_result") is None else {"last_result": None}
+        result = self._stored().get("last_result")
+        if result is None:
+            return {}
+        if not forced and isinstance(result, dict) and result.get("loader_incident"):
+            return {}
+        return {"last_result": None}
 
     # --------------------------------------------------------------- checking
 
@@ -885,7 +897,7 @@ class PluginUpdateManager:
         # check report the previous answer either.
         # A check that answered is also the moment to let go of an outcome
         # nobody can act on any more.
-        self._record(**answer, **self._settled_result_fields())
+        self._record(**answer, **self._settled_result_fields(forced=forced))
         log_activity(
             self.logger, "info", "update.checked",
             forced=forced, trigger=trigger or ("forced" if forced else "timer"),

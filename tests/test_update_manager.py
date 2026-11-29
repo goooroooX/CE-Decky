@@ -1166,6 +1166,27 @@ def test_an_outcome_nobody_can_act_on_is_said_once_and_then_let_go(tmp_path: Pat
     assert asyncio.run(manager.check(forced=True))["last_result"] is None
 
 
+def test_a_loader_warning_outlasts_an_automatic_check_and_goes_with_check_now(tmp_path: Path):
+    """The panel opening starts the automatic check, before Advanced is reached.
+
+    So a check nobody pressed would let go of the warning before anybody could
+    have read it, and GitHub answering says nothing about Decky's loader.
+    """
+    manager = _manager(tmp_path, FakeNetwork())
+    warned = {
+        "attempt": "a" * 32, "version": "0.9.27", "ok": True, "error": None,
+        "archive_kept_at": None, "at": time.time(), "restart_requested": True, "loader_incident": INCIDENT,
+    }
+    manager.state.update(last_result=warned)
+    assert asyncio.run(manager.check(forced=False))["last_result"] == warned
+    # Check now is pressed beside the warning, and it goes the ordinary way.
+    assert asyncio.run(manager.check(forced=True))["last_result"] is None
+
+    # An ordinary success is still let go of by the automatic check.
+    manager.state.update(last_result={**warned, "loader_incident": None})
+    assert asyncio.run(manager.check(forced=False))["last_result"] is None
+
+
 def test_a_recovery_survives_a_later_attempt_that_verified_nothing(tmp_path: Path):
     """Two facts with two lifetimes, and the shorter one must not take the other.
 
