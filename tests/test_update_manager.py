@@ -519,6 +519,58 @@ def test_a_failed_report_for_the_version_running_settles_as_installed_whichever_
     assert not manager.result_path.exists()
 
 
+def test_a_report_published_while_the_version_settlement_is_written_is_still_read(tmp_path: Path, monkeypatch):
+    """The settlement reads no report, so it removes none.
+
+    The backend found no result file, settled the attempt on the version it
+    runs, and the runner published its report while that was being written.
+    Removing the file afterwards deleted a report nobody had read.
+    """
+    manager = _manager(tmp_path, FakeNetwork(), version="0.9.28")
+    attempt = "a" * 32
+    digest = _kept(manager)
+    manager.state.update(install={
+        "attempt": attempt, "version": "0.9.28", "digest": digest, "started_at": time.time(),
+        "archive_kept_at": str(manager.kept_archive_path),
+    })
+    write = manager.state.update
+    published: list[bool] = []
+
+    def update(**fields):
+        if fields.get("settled_attempt") == attempt and not published:
+            published.append(True)
+            _runner_result(
+                manager, attempt, ok=False, error=INCIDENT, archive_kept_at=str(manager.kept_archive_path),
+                restart_requested=False, loader_incident=INCIDENT,
+            )
+        return write(**fields)
+
+    monkeypatch.setattr(manager.state, "update", update)
+    manager.consume_runner_result()
+    assert published and manager.result_path.exists()
+    assert manager.state.load()["last_result"]["restart_requested"] is None
+
+    manager.consume_runner_result()
+    record = manager.state.load()
+    result = record["last_result"]
+    assert result["ok"] is True and result["loader_incident"] == INCIDENT
+    assert result["runner_error"] == INCIDENT and result["restart_requested"] is False
+    assert not manager.kept_archive_path.exists() and manager.snapshot()["recovery"] is None
+    assert not manager.result_path.exists()
+
+
+@pytest.mark.parametrize("body", ["{not json", json.dumps({"schema": 9}), json.dumps(["a list"])])
+def test_a_result_file_that_is_no_report_is_rejected_once_rather_than_read_at_every_tick(tmp_path: Path, body: str):
+    # A settlement no longer removes a file it did not read, so a file that
+    # cannot be a report is removed where it is rejected.
+    manager = _manager(tmp_path, FakeNetwork(), version="0.9.28")
+    manager.state.update(install={"attempt": "a" * 32, "version": "0.9.28", "started_at": time.time()})
+    manager.result_path.write_text(body, encoding="utf-8")
+    manager.consume_runner_result()
+    assert not manager.result_path.exists()
+    assert manager.state.load()["last_result"]["ok"] is True
+
+
 def test_a_failed_report_is_still_a_failure_on_the_version_it_failed_to_replace(tmp_path: Path):
     manager = _manager(tmp_path, FakeNetwork(), version="0.9.27")
     attempt = "a" * 32

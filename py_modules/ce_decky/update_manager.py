@@ -310,6 +310,11 @@ class PluginUpdateManager:
         pending = record.get("install")
         attempt = pending.get("attempt") if isinstance(pending, dict) else None
         result: dict[str, object] | None = None
+        # Whether `result` is the runner's own report. Only a report that was
+        # read is removed: settling by the version running reads nothing, and
+        # the runner can publish its file while that settlement is being
+        # written, which is the report `_fold_late_report` exists to take.
+        consumed = False
         try:
             raw = json.loads(self.result_path.read_text(encoding="utf-8")) if self.result_path.is_file() else None
             if isinstance(raw, dict) and raw.get("schema") == 1:
@@ -344,6 +349,7 @@ class PluginUpdateManager:
                     )
                     self.result_path.unlink(missing_ok=True)
                 else:
+                    consumed = True
                     result = {
                         "attempt": attempt,
                         "version": raw.get("version"),
@@ -368,8 +374,20 @@ class PluginUpdateManager:
                             attempt=attempt, version=result["version"], error=result.get("error"),
                         )
                         result.update(ok=True, error=None, archive_kept_at=None, runner_error=_bounded_text(raw.get("error")))
-        except (OSError, ValueError) as exc:
+            elif raw is not None:
+                # Not a report this reads. Rejected here, by name, rather than
+                # left to be read again at every tick now that a settlement no
+                # longer removes a file it did not read.
+                log_activity(self.logger, "info", "update.result_discarded", reason="malformed", pending=attempt)
+                self.result_path.unlink(missing_ok=True)
+        except OSError as exc:
+            # A read that failed may succeed next time, so the file stays.
             log_failure(self.logger, "update.result_unreadable", exc, expected=True)
+        except ValueError as exc:
+            # Not JSON, or not text. The runner publishes with a rename, so
+            # this is never half of a report still being written.
+            log_failure(self.logger, "update.result_unreadable", exc, expected=True)
+            self.result_path.unlink(missing_ok=True)
         settled_by_version = False
         if result is None and isinstance(pending, dict):
             started = self._observed_start(pending, persist=True)
@@ -444,7 +462,7 @@ class PluginUpdateManager:
         # get to keep this backend believing an install is still running. The
         # runner's file is left where it is when the write failed, because the
         # backend that loads next has nothing else to read it from.
-        if self._record(**fields):
+        if self._record(**fields) and consumed:
             self.result_path.unlink(missing_ok=True)
         log_activity(
             self.logger, "info", "update.result_consumed",
