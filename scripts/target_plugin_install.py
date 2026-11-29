@@ -1494,6 +1494,24 @@ def _summary(result: dict[str, object]) -> str:
         parts.append(f"loader +{growth}M at most")
     elif result.get("loader_memory") is not None:
         parts.append("loader memory unobserved")
+    # An incident is named, not left to a number: a loader that exited has no
+    # growth reading at all, so the healthy readings before it were all the
+    # line above could say. The install itself still landed, which is said
+    # separately, and nothing more is asked of that loader here.
+    incidents = [
+        reading for reading in result.get("loader_memory") or []
+        if reading.get("loader_state") in {"exited", "runaway"}
+    ]
+    if incidents:
+        last = incidents[-1]
+        if last.get("loader_state") == "exited":
+            seen = "exited"
+        else:
+            seen = f"grew by {int(last.get('loader_growth_kib') or 0) / (1024 * 1024):.1f} GiB"
+        parts.append(
+            f"LOADER INCIDENT: Decky's loader {seen} by {last.get('phase')};"
+            " the plugin is installed, but if the device slows down or stops responding, restart it"
+        )
     waited = reload_counts.get("spacing_waited_s") or 0
     if waited:
         parts.append(f"waited {waited}s for the webhelper window")

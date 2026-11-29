@@ -1709,3 +1709,33 @@ def test_the_summary_names_the_loader_growth_or_that_it_was_not_observed() -> No
     assert "loader +0M at most" in shrunk
     blind = target_plugin_install._summary({**base, "loader_memory": [{"phase": "before_install", "loader_growth_kib": None}]})
     assert "loader memory unobserved" in blind
+
+
+@pytest.mark.parametrize(
+    ("last", "said"),
+    [
+        ({"phase": "after_reload", "loader_state": "exited", "loader_growth_kib": None}, "Decky's loader exited by after_reload"),
+        (
+            {"phase": "after_reload", "loader_state": "runaway", "loader_growth_kib": 3 * 1024 * 1024},
+            "Decky's loader grew by 3.0 GiB by after_reload",
+        ),
+    ],
+)
+def test_the_summary_names_a_loader_incident_after_healthy_readings(last: dict, said: str) -> None:
+    # A healthy reading before the reload used to be all the line said: an
+    # exited loader has no growth to report, and a runaway was only a number.
+    base = {
+        "version": "0.9.36", "package_sha256": "a" * 64, "installed": {"checked_files": 316},
+        "frontend_reload": {"observed": True, "before_count": 9, "after_count": 7},
+        "running_apps": target_plugin_install._running_app_report(_apps([]), _apps([])),
+    }
+    line = target_plugin_install._summary({**base, "ok": True, "loader_memory": [
+        {"phase": "before_install", "loader_state": "ok", "loader_growth_kib": 0},
+        last,
+    ]})
+    assert "CE Decky 0.9.36 installed" in line
+    assert f"LOADER INCIDENT: {said}" in line and "restart it" in line
+    healthy = target_plugin_install._summary({**base, "loader_memory": [
+        {"phase": "after_reload", "loader_state": "ok", "loader_growth_kib": 1024},
+    ]})
+    assert "LOADER INCIDENT" not in healthy
