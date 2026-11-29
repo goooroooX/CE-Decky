@@ -176,7 +176,13 @@ def test_unload_does_what_it_must_before_its_first_await(monkeypatch):
     assert order.index("begin_close") < order.index("operations_close")
 
 
-def test_load_arms_the_loader_watch_and_unload_stops_it(monkeypatch, caplog):
+def test_load_arms_the_loader_watch_and_unload_leaves_it_running(monkeypatch, caplog):
+    """An unload is not the end of this process, so it does not end the watch.
+
+    Decky's stop leaves the process spinning at EOF until the loader sends
+    SIGKILL five seconds later; a loader that dies inside those seconds sends
+    nothing, and the watch is the only thing left that can end the orphan.
+    """
     module = _plugin_module(monkeypatch)
     plugin = module.Plugin()
     created: list[object] = []
@@ -199,7 +205,108 @@ def test_load_arms_the_loader_watch_and_unload_stops_it(monkeypatch, caplog):
     assert "event=backend.loader_watch_armed" in caplog.text and "grandparent_pid=1781" in caplog.text
     assert created and created[0].on_lost == plugin._leave_without_loader
     asyncio.run(plugin._unload())
-    assert created[0].stopped is True
+    assert created[0].stopped is False
+
+
+def _write_stat(root: Path, pid: int, *, ppid: int, start: int) -> None:
+    # Only state (field 3), ppid (4) and starttime (22) are read.
+    fields = ["S", str(ppid)] + ["0"] * 17 + [str(start)] + ["0"] * 10
+    (root / str(pid)).mkdir(parents=True, exist_ok=True)
+    (root / str(pid) / "stat").write_text(f"{pid} (proc) " + " ".join(fields) + "\n")
+
+
+class _Ancestry:
+    """The device's shape: plugin -> forkserver 2256 -> loader 1781 -> bootloader 1598."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.parent = 2256
+        _write_stat(root, 2256, ppid=1781, start=691)
+        _write_stat(root, 1781, ppid=1598, start=620)
+        _write_stat(root, 1598, ppid=1, start=587)
+
+    def getppid(self) -> int:
+        return self.parent
+
+    def forkserver_dies(self) -> None:
+        # Reparented to init, while the loader recorded as the grandparent lives.
+        self.parent = 1
+        (self.root / "2256" / "stat").unlink()
+
+    def loader_dies(self) -> None:
+        self.parent = 1
+        for pid in ("2256", "1781", "1598"):
+            (self.root / pid / "stat").unlink(missing_ok=True)
+
+
+class _Service:
+    def __init__(self) -> None:
+        self.prologues = 0
+
+    def begin_close(self) -> None:
+        self.prologues += 1
+
+    async def close(self) -> None:
+        return None
+
+
+def _watched_plugin(monkeypatch, tmp_path: Path):
+    module = _plugin_module(monkeypatch)
+    from ce_decky.loader_watch import LoaderWatch
+
+    ancestry = _Ancestry(tmp_path)
+    monkeypatch.setattr(
+        module, "LoaderWatch",
+        lambda on_lost: LoaderWatch(on_lost, getppid=ancestry.getppid, proc_root=tmp_path, poll_s=0.01),
+    )
+    exited = threading.Event()
+    monkeypatch.setattr(module, "_exit_process", exited.set)
+    plugin = module.Plugin()
+    plugin.service = _Service()
+    plugin._arm_loader_watch()
+    assert plugin._loader_watch is not None
+    return plugin, ancestry, exited
+
+
+def test_a_loader_that_dies_while_the_unload_hangs_still_ends_the_backend(monkeypatch, tmp_path: Path):
+    """The orphan this watch exists for, inside Decky's own stop.
+
+    The unload is held at its first real suspension, which is where a starved
+    loop leaves it, and the loader then dies before any SIGKILL could come.
+    """
+    plugin, ancestry, exited = _watched_plugin(monkeypatch, tmp_path)
+    held = asyncio.Event()
+    reached = asyncio.Event()
+
+    async def hang() -> None:
+        reached.set()
+        await held.wait()
+
+    plugin.operations.close = hang
+
+    async def scenario() -> None:
+        unload = asyncio.create_task(plugin._unload())
+        await asyncio.wait_for(reached.wait(), 5)
+        assert plugin.service.prologues == 1
+        ancestry.loader_dies()
+        assert await asyncio.to_thread(exited.wait, 5)
+        unload.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await unload
+
+    asyncio.run(scenario())
+    # The prologue ran again on the watch thread, which is what it does for any
+    # lost loader and costs nothing a second time.
+    assert plugin.service.prologues == 2
+
+
+def test_an_unload_under_a_living_loader_never_sets_the_watch_off(monkeypatch, tmp_path: Path):
+    plugin, ancestry, exited = _watched_plugin(monkeypatch, tmp_path)
+    asyncio.run(plugin._unload())
+    # The forkserver ending alone while the loader lives is not the loader
+    # going, before or after an unload.
+    ancestry.forkserver_dies()
+    assert not exited.wait(0.2)
 
 
 def test_an_unarmed_watch_is_logged_with_its_reason_and_stops_nothing(monkeypatch, caplog):

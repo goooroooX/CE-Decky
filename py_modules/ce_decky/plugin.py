@@ -159,10 +159,14 @@ class Plugin:
 
     async def _unload(self) -> None:
         log_activity(decky.logger, "info", "backend.unload_started", loop=_loop_identity())
-        # An unload is Decky ending this process while it lives; the watch is
-        # for the case where nothing is left to do that.
-        if self._loader_watch is not None:
-            self._loader_watch.stop()
+        # The loader watch is deliberately left running. An unload is not the
+        # end of this process: Decky's stop closes its socket, the loop spins
+        # at EOF, and it is the loader that sends SIGKILL five seconds later. A
+        # loader that dies inside those five seconds sends nothing, which is
+        # the orphan the watch exists for, and that window is a plugin
+        # replacement, the very moment a loader has been seen growing until it
+        # was killed. A living loader cannot set it off, because it fires only
+        # once the grandparent recorded at start is gone as well.
         # Stop accepting RPC work and drain tracked worker-thread mutations before
         # closing service-owned acquisition/network resources. Cancelling an
         # asyncio.to_thread awaiter does not stop its underlying mutation, so the
