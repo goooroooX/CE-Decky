@@ -354,6 +354,20 @@ class PluginUpdateManager:
                         "restart_requested": bool(raw.get("restart_requested")),
                         "loader_incident": _bounded_text(raw.get("loader_incident")),
                     }
+                    if not result["ok"] and result["version"] == self.current_version:
+                        # The runner could not confirm what this backend is
+                        # running: a loader incident stopped it asking before
+                        # Decky's inventory answered, say. The version running
+                        # is the proof the install landed, whichever of the two
+                        # finished first, so this is the success the version
+                        # settlement would have reported, with what the runner
+                        # saw kept beside it and its own failure kept for a
+                        # report rather than shown as the outcome.
+                        log_activity(
+                            self.logger, "info", "update.result_overtaken_by_version",
+                            attempt=attempt, version=result["version"], error=result.get("error"),
+                        )
+                        result.update(ok=True, error=None, archive_kept_at=None, runner_error=_bounded_text(raw.get("error")))
         except (OSError, ValueError) as exc:
             log_failure(self.logger, "update.result_unreadable", exc, expected=True)
         settled_by_version = False
@@ -452,9 +466,12 @@ class PluginUpdateManager:
         previous = record.get("last_result")
         incident = _bounded_text(raw.get("loader_incident"))
         restart = raw.get("restart_requested") is True
+        # What the runner failed with, if it did, kept for a report: the
+        # outcome is what the running version proved.
+        runner_error = None if raw.get("ok") else _bounded_text(raw.get("error"))
         folded: dict[str, object] | None = None
         if isinstance(previous, dict) and previous.get("attempt") == raw.get("attempt"):
-            folded = {**previous, "restart_requested": restart, "loader_incident": incident}
+            folded = {**previous, "restart_requested": restart, "loader_incident": incident, "runner_error": runner_error}
         elif previous is None and incident is not None:
             # The line that update worked was already said and let go of; the
             # warning was not, and it is said once on its own.
@@ -462,7 +479,7 @@ class PluginUpdateManager:
             folded = {
                 "attempt": raw.get("attempt"), "version": version if isinstance(version, str) else None,
                 "ok": True, "error": None, "archive_kept_at": None, "at": raw.get("finished_at"),
-                "restart_requested": restart, "loader_incident": incident,
+                "restart_requested": restart, "loader_incident": incident, "runner_error": runner_error,
             }
         fields: dict[str, object] = {"settled_attempt": None}
         if folded is not None:

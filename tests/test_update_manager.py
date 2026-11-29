@@ -477,6 +477,67 @@ def test_a_late_report_that_kept_an_archive_leaves_no_installer_for_the_past(tmp
     assert manager.snapshot()["recovery"] is None
 
 
+@pytest.mark.parametrize("runner_first", [True, False])
+def test_a_failed_report_for_the_version_running_settles_as_installed_whichever_finished_first(
+    tmp_path: Path, runner_first: bool,
+):
+    """The runner could not confirm the install, and the device is running it.
+
+    A loader incident stopped it before Decky's inventory answered, so it
+    reports a failure and keeps the verified release. Whether its file exists
+    when the new backend loads, or arrives afterwards, is an accident of
+    timing, and the outcome must not depend on it.
+    """
+    manager = _manager(tmp_path, FakeNetwork(), version="0.9.28")
+    attempt = "a" * 32
+    digest = _kept(manager)
+    manager.state.update(install={
+        "attempt": attempt, "version": "0.9.28", "digest": digest, "started_at": time.time(),
+        "archive_kept_at": str(manager.kept_archive_path),
+    })
+    failure = {
+        "ok": False, "error": INCIDENT, "archive_kept_at": str(manager.kept_archive_path),
+        "restart_requested": False, "loader_incident": INCIDENT,
+    }
+    if runner_first:
+        _runner_result(manager, attempt, **failure)
+        manager.consume_runner_result()
+    else:
+        manager.consume_runner_result()
+        _runner_result(manager, attempt, **failure)
+        manager.consume_runner_result()
+    record = manager.state.load()
+    result = record["last_result"]
+    assert result["ok"] is True and result["error"] is None and result["version"] == "0.9.28"
+    assert result["loader_incident"] == INCIDENT
+    # What the runner said about the restart, not a confirmation invented here.
+    assert result["restart_requested"] is False
+    # The failure is kept for a report, and is not the outcome.
+    assert result["runner_error"] == INCIDENT
+    assert not manager.kept_archive_path.exists() and record.get("recovery") is None
+    assert manager.snapshot()["recovery"] is None
+    assert not manager.result_path.exists()
+
+
+def test_a_failed_report_is_still_a_failure_on_the_version_it_failed_to_replace(tmp_path: Path):
+    manager = _manager(tmp_path, FakeNetwork(), version="0.9.27")
+    attempt = "a" * 32
+    digest = _kept(manager)
+    manager.state.update(install={
+        "attempt": attempt, "version": "0.9.28", "digest": digest, "started_at": time.time(),
+        "archive_kept_at": str(manager.kept_archive_path),
+    })
+    _runner_result(
+        manager, attempt, ok=False, error=INCIDENT, archive_kept_at=str(manager.kept_archive_path),
+        loader_incident=INCIDENT,
+    )
+    manager.consume_runner_result()
+    result = manager.state.load()["last_result"]
+    assert result["ok"] is False and result["error"] == INCIDENT
+    assert "runner_error" not in result
+    assert manager.snapshot()["recovery"]["path"] == str(manager.kept_archive_path)
+
+
 def test_a_late_report_of_another_attempt_is_still_an_orphan(tmp_path: Path, caplog):
     manager = _manager(tmp_path, FakeNetwork(), version="0.9.28")
     manager.state.update(install={"attempt": "a" * 32, "version": "0.9.28", "started_at": time.time()})
