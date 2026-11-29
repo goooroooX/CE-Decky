@@ -288,7 +288,11 @@ def run(args: argparse.Namespace) -> dict[str, object]:
             result["restart_requested"] = True
         except (OSError, RuntimeError) as exc:
             log("update_runner.restart_failed", detail=str(exc)[:200])
-        log("update_runner.loader_memory", phase="after_restart", **guard.read().as_fields())
+        # Read like every other phase, so a loader that exits or runs away
+        # while the restart is being performed is a warning beside the success
+        # rather than a line in this log alone. The restart already asked for
+        # stays asked for.
+        _check_loader(guard, log, "after_restart")
         archive.unlink(missing_ok=True)
     except LoaderIncident as incident:
         # Nothing more is asked of the loader: not the inventory once more, not

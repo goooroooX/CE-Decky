@@ -291,6 +291,23 @@ def test_a_loader_that_exits_after_the_install_settled_keeps_the_success_and_ski
     assert phases == ["before_install", "after_install", "before_restart"]
 
 
+@pytest.mark.parametrize("seen", [RUNAWAY, EXITED])
+def test_a_loader_that_goes_during_the_restart_is_a_warning_beside_the_success(tmp_path: Path, loader, monkeypatch, seen):
+    # Before, after the install, the readback poll and before the restart all
+    # read healthy; what the loader is once the restart was asked is not.
+    monkeypatch.setattr(update_runner, "LoaderMemoryGuard", _Guard(OK, OK, OK, OK, seen))
+    archive, digest = _archive(tmp_path)
+    result = update_runner.run(_args(tmp_path, archive, digest))
+    assert result["ok"] is True and result["error"] is None
+    # The restart that was asked for stays asked for.
+    assert result["restart_requested"] is True and loader["restarts"] == 1
+    assert result["loader_incident"] is not None and "restart it" in result["loader_incident"]
+    assert not archive.exists() and result["archive_kept_at"] is None
+    assert not (tmp_path / "home" / "CE-Decky-v0.9.28.zip").exists()
+    phases = [event.get("phase") for event in _events(tmp_path) if event["event"] == "update_runner.loader_memory"]
+    assert phases == ["before_install", "after_install", "before_restart", "after_restart"]
+
+
 def test_every_ordinary_install_records_the_loader_before_and_after(tmp_path: Path, loader):
     archive, digest = _archive(tmp_path)
     result = update_runner.run(_args(tmp_path, archive, digest))
