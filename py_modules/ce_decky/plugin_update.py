@@ -61,12 +61,15 @@ MAX_NOTES_BYTES = 4 * 1024
 # The newest Decky release known to carry the two defects in replacing an
 # installed plugin that `docs/FIELD_NOTES.md` records (upstream issues 982 and
 # 983): the plugin is loaded, stopped and loaded again in one install, and a
-# plugin socket at EOF is read in a loop that never suspends. v3.2.8 and
-# v3.3.1 were read for them and both have both; the releases between are taken
-# to as well. Raised when the daily Decky watch meets a newer release that
+# plugin socket at EOF is read in a loop that never suspends. v3.2.8, v3.3.1
+# and v4.0.0-pre1 were read for them and all three have both: in v4.0.0-pre1
+# (`24082fe6`) `browser.py` and `localplatform/localsocket.py` are byte for
+# byte those of v3.3.1. The releases between are taken to as well, and so is
+# v4.0.0 itself, because a prerelease suffix is not compared and its source has
+# not been read. Raised when the daily Decky watch meets a newer release that
 # still does; a release above it is assumed fixed only because nothing has been
 # read about it yet, which is why the watch is where this is kept current.
-DECKY_REPLACE_DEFECT_THROUGH = (3, 3, 1)
+DECKY_REPLACE_DEFECT_THROUGH = (4, 0, 0)
 _DECKY_VERSION_RE = re.compile(r"^v?(\d{1,4})\.(\d{1,4})\.(\d{1,6})(?:-[0-9A-Za-z.-]{1,32})?$")
 # Where the reviewed notes end in a release body. The release workflow writes
 # it between `docs/release-notes/v<version>.md` and the commit list GitHub

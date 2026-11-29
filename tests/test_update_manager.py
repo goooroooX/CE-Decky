@@ -1841,7 +1841,7 @@ def test_a_wait_for_a_game_asks_seldom_and_installs_on_the_first_answer_that_non
     assert len(spawned) == 1
 
 
-@pytest.mark.parametrize(("decky_version", "warned"), [("v3.3.1", True), ("v3.4.0", False)])
+@pytest.mark.parametrize(("decky_version", "warned"), [("v3.3.1", True), ("v4.0.0-pre1", True), ("v4.0.1", False)])
 def test_the_snapshot_says_whether_this_decky_replaces_plugins_badly(tmp_path: Path, monkeypatch, decky_version, warned):
     monkeypatch.setenv("DECKY_VERSION", decky_version)
     manager = _manager(tmp_path, FakeNetwork())

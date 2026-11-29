@@ -201,7 +201,9 @@ def test_the_release_workflow_writes_the_marker_the_notes_are_read_to():
     ("decky_version", "known"),
     [
         ("v3.3.1", True), ("v3.2.8", True), ("3.3.0", True), ("v3.3.1-pre1", True),
-        ("v3.3.2", False), ("v3.4.0-pre1", False), ("v4.0.0", False),
+        # Read for it, and carrying both: its socket and install code are v3.3.1's.
+        ("v4.0.0-pre1", True), ("v4.0.0", True),
+        ("v4.0.1", False), ("v4.1.0-pre1", False), ("v5.0.0", False),
         (None, True), ("", True), ("unknown", True), ("v3.3", True),
     ],
 )
