@@ -8,13 +8,15 @@ These are backend and package checks on Linux x86-64; the Quick Access Menu, con
 
 | CE Decky | Decky | Result | Checked | Detail | Key |
 |---|---|---|---|---|---|
-| 0.9.35 | [v3.3.1](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v3.3.1) (stable) | COMPATIBLE | [2026-11-12 16:04 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/43254488810/attempts/1) | CE Decky 0.9.35 passed in Decky v3.3.1. | `github/0.9.35/5ca190b4484e0a89+v3.3.1/7bb73b0502c49e71` |
-| 0.9.35 | [v4.0.0-pre1](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0-pre1) (prerelease) | COMPATIBLE | [2026-11-22 15:28 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/45038472925/attempts/1) | CE Decky 0.9.35 passed in Decky v4.0.0-pre1. | `github/0.9.35/5ca190b4484e0a89+v4.0.0-pre1/d4273f946d813bb5` |
+| 0.9.36 | [v3.3.1](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v3.3.1) (stable) | PENDING | waiting since 2026-11-30 20:23 UTC | Not tested yet. | `github/0.9.36/1ff593779785564f+v3.3.1/7bb73b0502c49e71` |
+| 0.9.36 | [v4.0.0-pre1](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0-pre1) (prerelease) | PENDING | waiting since 2026-11-30 20:23 UTC | Not tested yet. | `github/0.9.36/1ff593779785564f+v4.0.0-pre1/d4273f946d813bb5` |
 
 ## Earlier pairs
 
 | CE Decky | Decky | Result | Checked |
 |---|---|---|---|
+| 0.9.35 | v4.0.0-pre1 | COMPATIBLE | [2026-11-22 15:28 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/45038472925/attempts/1) |
+| 0.9.35 | v3.3.1 | COMPATIBLE | [2026-11-12 16:04 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/43254488810/attempts/1) |
 | 0.9.34 | v3.3.1 | COMPATIBLE | [2026-11-08 14:23 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/42489545639/attempts/1) |
 | 0.9.33 | v3.3.1 | COMPATIBLE | [2026-11-02 17:16 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/41489343012/attempts/1) |
 | 0.9.32 | v3.3.1 | COMPATIBLE | [2026-10-27 13:23 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/40511521297/attempts/1) |
