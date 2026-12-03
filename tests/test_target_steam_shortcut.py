@@ -235,8 +235,55 @@ def test_a_removal_that_waits_sees_a_late_write(tmp_path: Path):
         if clock.now >= 1.0 and store.exists():
             store.unlink()
 
-    assert shortcut.wait_removed(7, steam_roots=[tmp_path], deadline=5.0, clock=clock, sleep=sleep) is True
+    assert shortcut.wait_removed(7, steam_roots=[tmp_path], deadline=5.0, clock=clock, sleep=sleep) == "removed"
     assert 1.0 <= clock.now < 5.0
+
+
+def test_a_store_caught_mid_write_is_not_read_as_the_shortcut_gone(tmp_path: Path):
+    # Torn while Steam writes it, then written whole: the last shortcut gone,
+    # which leaves an empty list rather than no file.
+    _shortcuts(tmp_path / "after", [])
+    emptied = (tmp_path / "after" / "userdata" / "1" / "config" / "shortcuts.vdf").read_bytes()
+    _shortcuts(tmp_path, [{"appid": 7, "name": "A game", "exe": '"/g/a.exe"'}])
+    store = tmp_path / "userdata" / "1" / "config" / "shortcuts.vdf"
+    whole = store.read_bytes()
+    store.write_bytes(whole[: len(whole) // 2])
+    clock = Clock()
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        if clock.now >= 1.0:
+            store.write_bytes(emptied)
+
+    assert shortcut.wait_removed(7, steam_roots=[tmp_path], deadline=5.0, clock=clock, sleep=sleep) == "removed"
+    assert 1.0 <= clock.now < 5.0
+
+
+def test_a_store_that_stays_unreadable_is_neither_removal_nor_presence(tmp_path: Path, monkeypatch, capsys):
+    _shortcuts(tmp_path, [{"appid": 7, "name": "A game", "exe": '"/g/a.exe"'}])
+    store = tmp_path / "userdata" / "1" / "config" / "shortcuts.vdf"
+    whole = store.read_bytes()
+    clock = Clock()
+
+    def tear(seconds: float) -> None:
+        clock.sleep(seconds)
+        store.write_bytes(b"\x00shortcuts")
+
+    tear(0)
+    unreadable: list[str] = []
+    assert shortcut.shortcut_entries([tmp_path], unreadable) == []
+    assert unreadable == [str(store)]
+    assert shortcut.wait_removed(7, steam_roots=[tmp_path], deadline=3.0, clock=clock, sleep=tear) == "unreadable"
+    assert clock.now >= 3.0
+
+    store.write_bytes(whole)
+    monkeypatch.setattr(shortcut.host_platform, "require", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shortcut, "_user_home", lambda: tmp_path)
+    monkeypatch.setattr(shortcut, "_steam_roots", lambda home: [tmp_path])
+    monkeypatch.setattr(shortcut, "READBACK_SECONDS", 0.0)
+    monkeypatch.setattr(shortcut, "_evaluate", lambda expression, timeout: store.write_bytes(b"\x00shortcuts"))
+    assert shortcut.main(["remove", "--appid", "7"]) == shortcut.EXIT_FAILED
+    assert "whether 7 was removed is unknown" in capsys.readouterr().err
 
 
 def test_steam_not_answering_is_not_reported_as_a_change(tmp_path: Path, monkeypatch, capsys):

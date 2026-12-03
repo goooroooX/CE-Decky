@@ -180,8 +180,14 @@ def known_compat_tools(steam_roots: list[Path]) -> dict[str, str]:
     return known
 
 
-def shortcut_entries(steam_roots: list[Path]) -> list[dict[str, Any]]:
-    """Every shortcut in every Steam user's `shortcuts.vdf`: AppID, name, program text."""
+def shortcut_entries(steam_roots: list[Path], unreadable: list[str] | None = None) -> list[dict[str, Any]]:
+    """Every shortcut in every Steam user's `shortcuts.vdf`: AppID, name, program text.
+
+    A store that is there but cannot be read or parsed, which is what a read
+    in the middle of Steam's own write can meet, is skipped here and its path
+    added to `unreadable` where one is given: what it holds is unknown, which
+    is not the same as holding nothing. A store that is not there holds nothing.
+    """
     found: list[dict[str, Any]] = []
     for root in steam_roots:
         userdata = root / "userdata"
@@ -190,15 +196,20 @@ def shortcut_entries(steam_roots: list[Path]) -> list[dict[str, Any]]:
         except OSError:
             continue
         for user in users:
+            store = userdata / user / "config/shortcuts.vdf"
             try:
-                data = read_regular_bytes(userdata / user / "config/shortcuts.vdf", max_bytes=MAX_SHORTCUTS_BYTES, allow_missing=True)
+                data = read_regular_bytes(store, max_bytes=MAX_SHORTCUTS_BYTES, allow_missing=True)
             except (OSError, ValueError):
+                if unreadable is not None:
+                    unreadable.append(str(store))
                 continue
             if data is None:
                 continue
             try:
                 nodes = parse_binary(data)
             except (ValueError, RuntimeError):
+                if unreadable is not None:
+                    unreadable.append(str(store))
                 continue
             for top in nodes:
                 if top.key.casefold() != "shortcuts" or not isinstance(top.value, list):
@@ -302,13 +313,25 @@ def wait_removed(
     deadline: float,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
-) -> bool:
-    """Whether `shortcuts.vdf` stopped holding the AppID before the deadline."""
+) -> str:
+    """What `shortcuts.vdf` said about the AppID by the deadline.
+
+    `removed` only from a reading in which every store was read and none holds
+    it, so the last shortcut going still counts. Otherwise the reading at the
+    deadline: `present` where a store still holds it, `unreadable` where none
+    that could be read does but one could not be read at all.
+    """
     while True:
-        if not any(entry["app_id"] == app_id for entry in shortcut_entries(steam_roots)):
-            return True
+        unreadable: list[str] = []
+        entries = shortcut_entries(steam_roots, unreadable)
+        if any(entry["app_id"] == app_id for entry in entries):
+            outcome = "present"
+        elif unreadable:
+            outcome = "unreadable"
+        else:
+            return "removed"
         if clock() >= deadline:
-            return False
+            return outcome
         sleep(0.5)
 
 
@@ -431,9 +454,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"steam shortcut: asking Steam to remove shortcut {app_id}", file=sys.stderr)
             _evaluate(remove_expression(app_id), args.timeout)
             # Steam's answer is not the proof; the file it writes is.
-            if not wait_removed(app_id, steam_roots=steam_roots, deadline=time.monotonic() + READBACK_SECONDS):
+            outcome = wait_removed(app_id, steam_roots=steam_roots, deadline=time.monotonic() + READBACK_SECONDS)
+            if outcome == "present":
                 print(f"steam shortcut: Steam answered, but shortcuts.vdf still holds {app_id} after "
                       f"{READBACK_SECONDS:.0f} s", file=sys.stderr)
+                return EXIT_FAILED
+            if outcome != "removed":
+                print(f"steam shortcut: Steam answered, but shortcuts.vdf could not be read for {READBACK_SECONDS:.0f} s;"
+                      f" whether {app_id} was removed is unknown", file=sys.stderr)
                 return EXIT_FAILED
             answer = {"removed": app_id}
     except Refused as exc:
