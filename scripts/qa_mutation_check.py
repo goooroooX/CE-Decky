@@ -20,8 +20,13 @@ Exit codes are the verdict:
   test passes for a reason other than the code it is meant to guard.
 - 2: refused before anything was written: a path outside the repository or not
   a regular file, or a `--replace` text that is not there exactly once.
-- 4: no verdict. `qa.py` reported INCOMPLETE, or failed without a test stage
-  failing, so the break was never judged.
+- 4: no verdict. `qa.py` reported INCOMPLETE, its summary could not be read,
+  or it failed without naming a test case that ran and failed: a `--name`
+  nothing matched, a file that could not be collected or imported, a timeout,
+  or a stage other than the test. The break was never judged.
+
+The verdict is read from the run's own `qa-summary.json`, the stage's status,
+reason and `failed_tests`, never from a stage merely printed as FAILED.
 
 Only `--pytest` or `--vitest` selections are run, and an explicitly named test
 always runs rather than being reused, so the answer is about this mutant.
@@ -29,6 +34,7 @@ always runs rather than being reused, so the answer is about this mutant.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import subprocess
@@ -41,9 +47,10 @@ EXIT_KILLED = 0
 EXIT_SURVIVED = 1
 EXIT_REFUSED = 2
 EXIT_NO_VERDICT = 4
-# Stage names `qa.py` gives an explicit selection; a failure anywhere else
-# (the repository rules, say) is not the test judging the mutant.
-TEST_STAGES = ("backend-explicit", "frontend-explicit")
+# Stage names `qa.py` gives an explicit selection, the WSL one included; a
+# failure anywhere else (the repository rules, say) is not the test judging the
+# mutant.
+TEST_STAGES = ("backend-explicit", "backend-linux-explicit", "frontend-explicit")
 MAX_TEXT_BYTES = 64 * 1024
 
 
@@ -52,6 +59,7 @@ class Refused(Exception):
 
 
 Runner = Callable[[list[str]], tuple[int, str]]
+SummaryReader = Callable[[str], "dict[str, object] | None"]
 
 
 def _run_qa(command: list[str]) -> tuple[int, str]:
@@ -88,19 +96,57 @@ def mutate(original: bytes, replace: str, replacement: str) -> bytes:
     return original.replace(old, new, 1)
 
 
-def verdict(returncode: int, output: str) -> int:
+def read_summary(output: str) -> dict[str, object] | None:
+    """The `qa-summary.json` the run names on its `summary:` line, or None."""
+    line = next((line for line in output.splitlines() if line.strip().startswith("summary:")), None)
+    if line is None:
+        return None
+    try:
+        summary = json.loads((ROOT / line.split(":", 1)[1].strip()).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return summary if isinstance(summary, dict) else None
+
+
+def _a_case_that_ran(name: object) -> bool:
+    """Whether a failed name is one test case rather than a file or an error.
+
+    pytest names a case `path::test` and lists a collection or setup error as
+    `ERROR ...`; vitest names one `file > describe > test` and a file that
+    could not be imported by its path alone.
+    """
+    if not isinstance(name, str) or name.startswith("ERROR"):
+        return False
+    return "::" in name or " > " in name
+
+
+def verdict(returncode: int, output: str, summary_reader: SummaryReader = read_summary) -> int:
     """What `qa.py`'s answer says about the mutant."""
-    lines = output.splitlines()
-    if any("INCOMPLETE" in line for line in lines):
+    if any("INCOMPLETE" in line for line in output.splitlines()):
+        return EXIT_NO_VERDICT
+    summary = summary_reader(output)
+    stages = summary.get("stages") if summary else None
+    tests = [stage for stage in stages or [] if isinstance(stage, dict) and stage.get("key") in TEST_STAGES]
+    if not tests or any(stage.get("status") == "incomplete" for stage in tests):
         return EXIT_NO_VERDICT
     if returncode == 0:
-        return EXIT_SURVIVED
-    if any(stage in line and "FAILED" in line for line in lines for stage in TEST_STAGES):
-        return EXIT_KILLED
+        ran = all(stage.get("status") in {"passed", "reused"} for stage in tests)
+        counted = any(isinstance(stage.get("cases"), int) and stage["cases"] > 0 for stage in tests)
+        return EXIT_SURVIVED if ran and counted else EXIT_NO_VERDICT
+    for stage in tests:
+        # A test failing is the runner exiting non-zero; a timeout or a filter
+        # that matched nothing is `qa.py`'s own reason, and judged nothing.
+        if stage.get("status") != "failed" or not str(stage.get("reason") or "").startswith("exit "):
+            continue
+        if any(_a_case_that_ran(name) for name in stage.get("failed_tests") or []):
+            return EXIT_KILLED
     return EXIT_NO_VERDICT
 
 
-def run_mutation(path: Path, replace: str, replacement: str, command: list[str], runner: Runner = _run_qa) -> tuple[int, str]:
+def run_mutation(
+    path: Path, replace: str, replacement: str, command: list[str], runner: Runner = _run_qa,
+    summary_reader: SummaryReader = read_summary,
+) -> tuple[int, str]:
     """Break `path`, run `command`, put `path` back, and return the verdict and the output."""
     original = path.read_bytes()
     mutated = mutate(original, replace, replacement)
@@ -127,7 +173,7 @@ def run_mutation(path: Path, replace: str, replacement: str, command: list[str],
             signal.signal(signum, handler)
     if path.read_bytes() != original:
         raise RuntimeError(f"{path} could not be restored to its original bytes")
-    return verdict(returncode, output), output
+    return verdict(returncode, output, summary_reader), output
 
 
 def main(argv: list[str] | None = None) -> int:

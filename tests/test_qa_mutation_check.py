@@ -1,6 +1,7 @@
 """Breaking a guarded line on purpose, judging the test, and always putting it back."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 from pathlib import Path
@@ -13,6 +14,32 @@ KILLED = "  FAILED     backend-explicit (0.4s, 1 case) - exit 1\n  result: 3 pas
 SURVIVED = "  PASSED     backend-explicit (0.4s, 1 case)\n  result: 4 passed, 0 failed, 0 incomplete; exit 0\n"
 INCOMPLETE = "  INCOMPLETE frontend-explicit (0.0s) - node missing\n  result: 3 passed, 0 failed, 1 incomplete; exit 1\n"
 RULES_FAILED = "  FAILED     repository (1.0s) - exit 1\n  SKIPPED    backend-explicit (0.0s)\n"
+
+
+def _stage(key: str, status: str, reason: str | None = None, cases: int | None = None, failed: tuple[str, ...] = ()):
+    stage: dict[str, object] = {"key": key, "status": status, "reason": reason}
+    if cases is not None:
+        stage["cases"] = cases
+    if status != "passed":
+        stage["failed_tests"] = list(failed)
+    return {"stages": [{"key": "repository", "status": "passed", "reason": None}, stage]}
+
+
+#: What `qa.py` wrote for each outcome, as its summary carries it.
+SUMMARIES = {
+    "killed": _stage("backend-explicit", "failed", "exit 1", 1, ("tests/test_x.py::test_guard",)),
+    "killed-vitest": _stage("frontend-explicit", "failed", "exit 1", 1, ("tests/x.test.tsx > group > guards it",)),
+    "killed-wsl": _stage("backend-linux-explicit", "failed", "exit 1", 1, ("tests/test_x.py::test_guard",)),
+    "survived": _stage("backend-explicit", "passed", None, 1),
+    "unmatched-name": _stage("backend-explicit", "failed", "--name and --exclude left no test to run, so nothing ran", 0),
+    "collection-error": _stage("backend-explicit", "failed", "exit 2", 0, ("ERROR tests/test_x.py",)),
+    "vitest-import-error": _stage("frontend-explicit", "failed", "exit 1", 0, ("tests/x.test.tsx",)),
+    "timeout": _stage("backend-explicit", "failed", "timeout after 900s", None, ("tests/test_x.py::test_guard",)),
+    "rules-failed": {"stages": [
+        {"key": "repository", "status": "failed", "reason": "exit 1"},
+        {"key": "backend-explicit", "status": "skipped", "reason": "repository failed"},
+    ]},
+}
 
 
 def _source(tmp_path: Path, text: str = "keep = 1\nguard = check()\n") -> Path:
@@ -30,7 +57,9 @@ def test_the_test_runs_against_the_broken_file_and_the_file_comes_back(tmp_path:
         seen.append(path.read_text(encoding="utf-8"))
         return 1, KILLED
 
-    answer, _ = mutation.run_mutation(path, "guard = check()", "guard = True", ["qa"], runner)
+    answer, _ = mutation.run_mutation(
+        path, "guard = check()", "guard = True", ["qa"], runner, lambda output: SUMMARIES["killed"],
+    )
     assert answer == mutation.EXIT_KILLED
     assert seen == ["keep = 1\nguard = True\n"]
     assert path.read_text(encoding="utf-8") == "keep = 1\nguard = check()\n"
@@ -38,21 +67,44 @@ def test_the_test_runs_against_the_broken_file_and_the_file_comes_back(tmp_path:
 
 
 @pytest.mark.parametrize(
-    ("returncode", "output", "expected"),
+    ("returncode", "output", "summary", "expected"),
     [
-        (1, KILLED, mutation.EXIT_KILLED),
-        (0, SURVIVED, mutation.EXIT_SURVIVED),
+        (1, KILLED, "killed", mutation.EXIT_KILLED),
+        (1, KILLED, "killed-vitest", mutation.EXIT_KILLED),
+        (1, KILLED, "killed-wsl", mutation.EXIT_KILLED),
+        (0, SURVIVED, "survived", mutation.EXIT_SURVIVED),
         # Nothing judged the mutant: a dependency was missing, or the rules
         # ahead of the test refused the tree and the test never ran.
-        (1, INCOMPLETE, mutation.EXIT_NO_VERDICT),
-        (1, RULES_FAILED, mutation.EXIT_NO_VERDICT),
+        (1, INCOMPLETE, "survived", mutation.EXIT_NO_VERDICT),
+        (1, RULES_FAILED, "rules-failed", mutation.EXIT_NO_VERDICT),
+        # Each of these prints the test stage as FAILED without a case having
+        # run and failed, which is not the test rejecting the mutant.
+        (1, KILLED, "unmatched-name", mutation.EXIT_NO_VERDICT),
+        (1, KILLED, "collection-error", mutation.EXIT_NO_VERDICT),
+        (1, KILLED, "vitest-import-error", mutation.EXIT_NO_VERDICT),
+        (1, KILLED, "timeout", mutation.EXIT_NO_VERDICT),
+        # A summary that cannot be read says nothing either way.
+        (1, KILLED, None, mutation.EXIT_NO_VERDICT),
+        (0, SURVIVED, None, mutation.EXIT_NO_VERDICT),
     ],
 )
-def test_the_verdict_is_read_from_the_test_stage_only(tmp_path: Path, returncode: int, output: str, expected: int):
+def test_the_verdict_needs_a_test_case_that_ran(
+    tmp_path: Path, returncode: int, output: str, summary: str | None, expected: int
+):
     path = _source(tmp_path)
-    answer, _ = mutation.run_mutation(path, "check()", "True", ["qa"], lambda command: (returncode, output))
+    reader = lambda text: None if summary is None else SUMMARIES[summary]  # noqa: E731
+    answer, _ = mutation.run_mutation(path, "check()", "True", ["qa"], lambda command: (returncode, output), reader)
     assert answer == expected
     assert "check()" in path.read_text(encoding="utf-8")
+
+
+def test_the_summary_is_the_one_the_run_names(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(mutation, "ROOT", tmp_path)
+    (tmp_path / "build" / "qa" / "r1").mkdir(parents=True)
+    (tmp_path / "build" / "qa" / "r1" / "qa-summary.json").write_text(json.dumps(SUMMARIES["killed"]), encoding="utf-8")
+    assert mutation.read_summary(KILLED + "  summary: build/qa/r1/qa-summary.json\n") == SUMMARIES["killed"]
+    assert mutation.read_summary(KILLED) is None
+    assert mutation.read_summary("  summary: build/qa/missing/qa-summary.json\n") is None
 
 
 @pytest.mark.parametrize("raised", [KeyboardInterrupt(), RuntimeError("runner broke")])
