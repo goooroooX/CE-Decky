@@ -1,6 +1,10 @@
 {
   "name": "ce-decky",
-  "version": "0.9.36",
+  "version": "0.9.37",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/goooroooX/CE-Decky.git"
+  },
   "description": "Decky Loader plugin for managing Cheat Engine tables on SteamOS",
   "type": "module",
   "private": true,

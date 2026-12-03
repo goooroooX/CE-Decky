@@ -1201,6 +1201,16 @@ def main() -> None:
     expected = (package["version"], agent_version.group(2))
     if (agent_version.group(1), agent_version.group(2)) != expected or changelog_version.groups() != expected:
         raise SystemExit("package.json, AGENTS.md, and newest CHANGELOG.md version/date are not synchronized")
+    # A third-party plugin listing matches an installed copy to its releases by
+    # this field, so it names the repository the updater publishes from, and the
+    # two cannot drift apart in an edit to either.
+    updater = (ROOT / "py_modules/ce_decky/plugin_update.py").read_text(encoding="utf-8")
+    published = re.search(r'^REPOSITORY = "([^"]+)"$', updater, re.MULTILINE)
+    if published is None:
+        raise SystemExit("py_modules/ce_decky/plugin_update.py no longer declares REPOSITORY")
+    expected_repository = {"type": "git", "url": f"git+https://github.com/{published.group(1)}.git"}
+    if package.get("repository") != expected_repository:
+        raise SystemExit(f"package.json repository must be {expected_repository}, the repository the updater publishes from")
     assert plugin["api_version"] == 1
     assert "root" not in plugin.get("flags", [])
 

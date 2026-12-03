@@ -2,6 +2,10 @@
 
 Versions are listed newest first. Entries are concise summaries of notable outcomes; the version-session rules and allowed labels are defined in `AGENTS.md`.
 
+## 0.9.37 — 2026-12-03
+
+- [Changed] The package names the repository it is published from, so a third-party plugin listing can match an installed copy to its releases and offer its updates.
+
 ## 0.9.36 — 2026-11-29
 
 - [Fixed] An update that installed is reported as installed even when the updater could not confirm it in time, for example because Decky's loader failed during the update, instead of saying the update did not install while the new version is running; the release it had kept for a manual install is removed, and any warning about the loader is still shown beside the update.
