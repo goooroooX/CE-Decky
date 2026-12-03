@@ -735,8 +735,13 @@ function describeMutationFailure(
  */
 export const DIFFERENT_BUILD_EXPLANATION = "A cheat table finds the game's code by scanning for patterns, so this normally means this table was written for a different build of the game.";
 
-/** What replaces `DIFFERENT_BUILD_EXPLANATION` for a table that scans for no pattern at all. */
-export const NO_PATTERNS_SCANNED = "This table does not scan for patterns, so this is not a pattern this build lacks.";
+/**
+ * What replaces `DIFFERENT_BUILD_EXPLANATION` where the table's Auto Assembler
+ * scripts declare no pattern CE Decky can read. Limited to that on purpose: a
+ * table can still scan from its Lua, which nothing here reads, so this says
+ * what was not found rather than that the table scans for nothing.
+ */
+export const NO_PATTERNS_SCANNED = "CE Decky found no byte pattern declared in this table's scripts, so it cannot point to one this build lacks.";
 
 /** What replaces `DIFFERENT_BUILD_EXPLANATION` when every pattern was found. */
 export const EVERY_PATTERN_FOUND = "Every byte pattern this table looks for was found in this game's main program, so this is not a pattern this build lacks.";

@@ -9197,8 +9197,13 @@ function describeMutationFailure(failed, desiredById) {
  * the table was written for another build and wrote that into the mark.
  */
 const DIFFERENT_BUILD_EXPLANATION = "A cheat table finds the game's code by scanning for patterns, so this normally means this table was written for a different build of the game.";
-/** What replaces `DIFFERENT_BUILD_EXPLANATION` for a table that scans for no pattern at all. */
-const NO_PATTERNS_SCANNED = "This table does not scan for patterns, so this is not a pattern this build lacks.";
+/**
+ * What replaces `DIFFERENT_BUILD_EXPLANATION` where the table's Auto Assembler
+ * scripts declare no pattern CE Decky can read. Limited to that on purpose: a
+ * table can still scan from its Lua, which nothing here reads, so this says
+ * what was not found rather than that the table scans for nothing.
+ */
+const NO_PATTERNS_SCANNED = "CE Decky found no byte pattern declared in this table's scripts, so it cannot point to one this build lacks.";
 /** What replaces `DIFFERENT_BUILD_EXPLANATION` when every pattern was found. */
 const EVERY_PATTERN_FOUND = "Every byte pattern this table looks for was found in this game's main program, so this is not a pattern this build lacks.";
 /**
@@ -17652,8 +17657,9 @@ function Content() {
             // in the dialog speaks when nothing is missing, so the guess used to
             // stand alone, already disproved.
             const everyPatternFound = scan !== null && scanned > 0 && scan.missing.length === 0 && scan.not_checked.length === 0;
-            // A table that scans for nothing cannot have been refused for a pattern,
-            // so the same guess is answered the other way.
+            // Where the table's scripts declare no pattern the check can read, the
+            // guess has nothing behind it, and is answered by saying exactly that -
+            // never that the table scans for nothing, since its Lua may.
             const noPatterns = scan !== null && scan.patterns === 0;
             const replacement = everyPatternFound ? EVERY_PATTERN_FOUND : noPatterns ? NO_PATTERNS_SCANNED : null;
             const stated = replacement !== null && reason.includes(DIFFERENT_BUILD_EXPLANATION)

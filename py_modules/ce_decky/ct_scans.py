@@ -460,7 +460,7 @@ def check_executable(
     """
     started = time.monotonic()
     if not scans:
-        return ScanCheck(source=source, reason="this table scans for nothing", elapsed_ms=0)
+        return ScanCheck(source=source, reason="no pattern declaration was found in this table's scripts", elapsed_ms=0)
     packer = executable_is_packed(path)
     if packer is not None:
         return ScanCheck(

@@ -168,7 +168,11 @@ export interface TableScanCheck {
   not_checked: Array<{ name: string; reason: string }>;
   elapsed_ms: number;
   reason: string | null;
-  /** How many patterns the table holds, read from the table rather than the program. */
+  /**
+   * How many byte patterns the table's Auto Assembler scripts declare where the
+   * static reader can read them. A scan a script builds in Lua is not counted,
+   * so zero is not a table that scans for nothing.
+   */
   patterns?: number;
   /**
    * Whether a copy without the hooks of what is missing is one the backend can

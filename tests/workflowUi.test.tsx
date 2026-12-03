@@ -1196,13 +1196,13 @@ describe("Home panel and managed setup", () => {
     await waitFor(() => expect(api.blockTable).toHaveBeenCalledWith(SHA, stated, 10));
   });
 
-  it("answers the different-build guess for a table that scans for no pattern at all", async () => {
-    // Plain memory records and nothing to scan for, as in the report that led
-    // here: the dialog said the table was written for a different build.
+  it("answers the different-build guess where the scripts declare no pattern, without saying none is scanned", async () => {
+    // Plain memory records, or scans a script builds in Lua that the static
+    // reader does not count: either way zero declarations is all that is known.
     const { DIFFERENT_BUILD_EXPLANATION, NO_PATTERNS_SCANNED } = await import("../src/runtimeClient");
     api.checkTableScans.mockResolvedValueOnce({
       source: "file", present: [], missing: [], not_checked: [], patterns: 0,
-      elapsed_ms: 0, reason: "this table scans for nothing", repairable: null, ambiguous: [],
+      elapsed_ms: 0, reason: "no pattern declaration was found in this table's scripts", repairable: null, ambiguous: [],
     });
     api.blockTable.mockResolvedValue({});
     renderContent();
@@ -1217,6 +1217,7 @@ describe("Home panel and managed setup", () => {
     const stated = `“Lives” did not switch on: Cheat Engine ran it and it went straight back off. ${NO_PATTERNS_SCANNED}`;
     expect(confirm.props.strDescription).toContain(stated);
     expect(confirm.props.strDescription).not.toContain("different build");
+    expect(confirm.props.strDescription).not.toMatch(/does not scan|scans for nothing/);
     await act(async () => { confirm.props.onOK(); });
     await waitFor(() => expect(api.blockTable).toHaveBeenCalledWith(SHA, stated, 10));
   });

@@ -2899,8 +2899,9 @@ function Content() {
       // in the dialog speaks when nothing is missing, so the guess used to
       // stand alone, already disproved.
       const everyPatternFound = scan !== null && scanned > 0 && scan.missing.length === 0 && scan.not_checked.length === 0;
-      // A table that scans for nothing cannot have been refused for a pattern,
-      // so the same guess is answered the other way.
+      // Where the table's scripts declare no pattern the check can read, the
+      // guess has nothing behind it, and is answered by saying exactly that -
+      // never that the table scans for nothing, since its Lua may.
       const noPatterns = scan !== null && scan.patterns === 0;
       const replacement = everyPatternFound ? EVERY_PATTERN_FOUND : noPatterns ? NO_PATTERNS_SCANNED : null;
       const stated = replacement !== null && reason.includes(DIFFERENT_BUILD_EXPLANATION)

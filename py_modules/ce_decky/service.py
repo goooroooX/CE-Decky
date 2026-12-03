@@ -2155,9 +2155,11 @@ class PluginService:
             repairable=answer.repairable,
             elapsed_ms=answer.elapsed_ms, reason=answer.reason,
         )
-        # How many patterns the table holds, whatever the check could read: a
-        # table that holds none cannot have been refused for one, and an empty
-        # answer from a program that could not be read is not that.
+        # How many pattern declarations the static reader found in the table,
+        # whatever the check could read in the program: it tells a table whose
+        # scripts declare none from an empty answer about a program that could
+        # not be read. Zero is not "scans for nothing": a scan built in Lua is
+        # not counted.
         return {**answer.as_dict(), "patterns": len(inspection.scans)}
 
     def _scan_answer(self, inspection, app_id: int | None, target_process: str | None) -> tuple[ScanCheck, str | None]:

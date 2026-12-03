@@ -2292,8 +2292,8 @@ def test_the_scan_check_names_the_pattern_this_copy_of_the_game_does_not_hold(tm
     assert answer["present"] == ["aobPresent"]
     assert answer["not_checked"] == [] and answer["reason"] is None
     assert answer["source"] == "file"
-    # The table's own count, which is what tells a table that scans for nothing
-    # from a program that could not be read.
+    # The table's own count of declared patterns, which is what tells a table
+    # whose scripts declare none from a program that could not be read.
     assert answer["patterns"] == 2
     # And the count the sentence is built from reached the panel with it.
     assert service.inspect_table_sha(str(table["sha256"]))["scan_count"] == 2
