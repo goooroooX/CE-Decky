@@ -252,6 +252,9 @@ class RuntimeStatus:
     # resolve. Zero filled with a whole own list is a Proton that needs nothing.
     modules_from_ce: int | None = None
     modules_filled: int | None = None
+    # How many names Cheat Engine resolved itself to a base other than Wine's
+    # 32-bit list gives; Cheat Engine's answer stood. Absent when none did.
+    modules_differing: int | None = None
     # Why the last fill stopped, in the bridge's own words; absent when it did not.
     module_fill_error: str | None = None
 
@@ -1174,7 +1177,7 @@ def parse_status(data: bytes) -> RuntimeStatus:
         else:
             raise ValueError("invalid status line")
     required = {"session_id", "app_id", "ce_sha256", "table_sha256", "descriptor_sha256", "heartbeat_ms", "attached", "target_process", "opened_process_id"}
-    optional = {"focus_capability", "focus_error", "focus_discovery_attempts", "focus_candidates", "focus_attempts", "focus_successes", "focus_reason", "address_list_count", "table_load_state", "table_load_error", "table_load_route", "bridge_phase", "window_suppressions", "unsuppressed_sweeps", "window_over_game", "dialogs_dismissed", "last_dialog", "game_restores", "game_activations", "minimized_query", "restore_capability", "restore_error", "startup_state", "startup_completed", "startup_total", "target_bits", "modules_from_ce", "modules_filled", "module_fill_error"}
+    optional = {"focus_capability", "focus_error", "focus_discovery_attempts", "focus_candidates", "focus_attempts", "focus_successes", "focus_reason", "address_list_count", "table_load_state", "table_load_error", "table_load_route", "bridge_phase", "window_suppressions", "unsuppressed_sweeps", "window_over_game", "dialogs_dismissed", "last_dialog", "game_restores", "game_activations", "minimized_query", "restore_capability", "restore_error", "startup_state", "startup_completed", "startup_total", "target_bits", "modules_from_ce", "modules_filled", "modules_differing", "module_fill_error"}
     if not required.issubset(fields) or set(fields) - required - optional - LEGACY_STATUS_FIELDS:
         raise ValueError("status fields are incomplete or unknown")
     attached = _parse_bool(fields["attached"], "attached")
@@ -1257,6 +1260,9 @@ def parse_status(data: bytes) -> RuntimeStatus:
         ),
         modules_filled=None if "modules_filled" not in fields else _parse_int(
             fields["modules_filled"], "filled module count", allow_zero=True, max_value=MAX_STATUS_MODULES,
+        ),
+        modules_differing=None if "modules_differing" not in fields else _parse_int(
+            fields["modules_differing"], "differing module count", allow_zero=True, max_value=MAX_STATUS_MODULES,
         ),
         module_fill_error=None if "module_fill_error" not in fields else _bounded_decoded(
             fields["module_fill_error"], "module fill error", MAX_STATUS_TEXT_BYTES
@@ -1478,7 +1484,10 @@ def render_status(status: RuntimeStatus) -> bytes:
         lines.append(_field("startup_total", str(_positive_int(status.startup_total + 1, "startup action count") - 1)))
     if status.target_bits is not None:
         lines.append(_field("target_bits", str(_target_bits(str(status.target_bits)))))
-    for name, label in (("modules_from_ce", "Cheat Engine module count"), ("modules_filled", "filled module count")):
+    for name, label in (
+        ("modules_from_ce", "Cheat Engine module count"), ("modules_filled", "filled module count"),
+        ("modules_differing", "differing module count"),
+    ):
         value = getattr(status, name)
         if value is not None:
             if value > MAX_STATUS_MODULES:

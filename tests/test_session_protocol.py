@@ -320,11 +320,12 @@ def test_what_was_established_about_a_games_modules_survives_the_round_trip():
     """
     status = RuntimeStatus(
         SESSION, 42, CE_SHA, "b" * 64, "d" * 64, 1234, True, "game.exe", 555, (), (), 0,
-        window_suppressions=0, target_bits=32, modules_from_ce=0, modules_filled=46,
+        window_suppressions=0, target_bits=32, modules_from_ce=0, modules_filled=46, modules_differing=2,
         module_fill_error="EnumProcessModulesEx refused",
     )
     parsed = parse_status(render_status(status))
     assert (parsed.target_bits, parsed.modules_from_ce, parsed.modules_filled) == (32, 0, 46)
+    assert parsed.modules_differing == 2
     assert parsed.module_fill_error == "EnumProcessModulesEx refused"
 
     quiet = render_status(RuntimeStatus(

@@ -730,6 +730,9 @@ local state = {
   -- resolve, and why the last attempt to add them stopped, if it did.
   modules_from_ce = nil,
   modules_filled = nil,
+  -- How many of the names Cheat Engine resolved itself it placed somewhere
+  -- other than Wine's 32-bit list does. Kept, never acted on.
+  modules_differing = nil,
   module_fill_error = nil,
   -- The symbol list registered with Cheat Engine for those modules, kept so the
   -- next attach or refill can take it back out before registering another.
@@ -2493,8 +2496,8 @@ do
       if needed > MODULE_FILL_HANDLE_BYTES then return nil, "the game has more modules than this reads" end
       local modules = {}
       -- Integers throughout: Cheat Engine guesses a local call's parameter types,
-    -- and a fractional-typed number is passed as a floating-point one.
-    for index = 0, math.floor(needed / 8) - 1 do
+      -- and a fractional-typed number is passed as a floating-point one.
+      for index = 0, math.floor(needed / 8) - 1 do
         local handleOfModule = readLocalLow32(buffer + MODULE_FILL_HANDLES + 8 * index)
         if handleOfModule == nil or handleOfModule == 0 then return nil, "an unreadable module handle" end
         local nameLength = localCallU32(calls["kernelbase.K32GetModuleBaseNameW"], handle, handleOfModule,
@@ -2558,9 +2561,12 @@ do
   end
 
   -- Whether Cheat Engine resolves this module name for the game by itself.
+  -- Where Cheat Engine resolves this module name for the game by itself, or
+  -- false where it does not.
   local function cheatEngineResolvesModule(name)
     local ok, address = pcall(getAddressSafe, '"' .. name .. '"')
-    return ok and type(address) == "number" and address ~= 0
+    if ok and type(address) == "number" and address ~= 0 then return address end
+    return false
   end
 
   -- Fill in what Cheat Engine cannot resolve for a 32-bit game, once per attach
@@ -2572,6 +2578,7 @@ do
       state.target_bits = nil
       state.modules_from_ce = nil
       state.modules_filled = nil
+      state.modules_differing = nil
       state.module_fill_error = nil
       state.module_refills = 0
     end
@@ -2612,12 +2619,22 @@ do
     local previous = state.module_symbols
     local ours = previous and previous.names or {}
     local missing = {}
+    local differing = 0
     for _, module in ipairs(modules) do
       local key = string.lower(module.name)
       -- A name this session added earlier resolves because of that, which says
       -- nothing about Cheat Engine, so it is still one of the gaps.
-      if ours[key] or not cheatEngineResolvesModule(module.name) then missing[#missing + 1] = module end
+      local resolved = not ours[key] and cheatEngineResolvesModule(module.name)
+      if resolved then
+        -- Cheat Engine's answer stands even where it is not the 32-bit module
+        -- Wine lists under that name, as a WoW64 game's `ntdll.dll` can be;
+        -- what is kept is that it differed, so a report can see it.
+        if resolved ~= module.base then differing = differing + 1 end
+      else
+        missing[#missing + 1] = module
+      end
     end
+    state.modules_differing = differing
     state.module_fill_error = nil
     -- The same list as the one registered already is not registered again.
     local signature = {}
@@ -2642,15 +2659,16 @@ do
       state.module_fill_error = boundedStatusText("symbol list: " .. tostring(list))
       return
     end
-    -- Out with the old and in with the new in one step, so no tick ever sees a
-    -- game with neither list registered.
-    takeBackModuleSymbols()
+    -- The new list in before the old one out: Cheat Engine asks registered
+    -- lists newest first, so the new one answers from the moment it is in, and
+    -- one it refuses leaves the list that was already working where it was.
     local registered, registerWhy = pcall(function() list.register() end)
     if not registered then
-      state.modules_filled = 0
+      if previous == nil then state.modules_filled = 0 end
       state.module_fill_error = boundedStatusText("register: " .. tostring(registerWhy))
       return
     end
+    takeBackModuleSymbols()
     local names = {}
     for _, module in ipairs(missing) do names[string.lower(module.name)] = true end
     state.module_symbols = {list = list, names = names, signature = signature}
@@ -3490,6 +3508,9 @@ local function writeStatus()
     end
     if state.modules_filled ~= nil then
       lines[#lines + 1] = statusField("modules_filled", tostring(state.modules_filled))
+    end
+    if state.modules_differing ~= nil and state.modules_differing > 0 then
+      lines[#lines + 1] = statusField("modules_differing", tostring(state.modules_differing))
     end
     if state.module_fill_error ~= nil then
       lines[#lines + 1] = statusField("module_fill_error", state.module_fill_error)

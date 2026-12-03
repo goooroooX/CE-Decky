@@ -388,6 +388,10 @@ function stub.install(scenario)
       end
       list.register = function()
         if scenario.symbol_register_error then error("register refused", 0) end
+        -- A Cheat Engine that took the first lists and refuses after that.
+        if scenario.symbol_register_refuses_after and state.register_calls >= scenario.symbol_register_refuses_after then
+          error("register refused", 0)
+        end
         state.registered_lists[list] = true
         state.register_calls = state.register_calls + 1
         state.events[#state.events + 1] = "register"

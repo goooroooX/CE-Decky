@@ -4184,3 +4184,47 @@ def test_a_game_that_closed_still_outranks_an_unresolved_address(tmp_path: Path)
         controls={"control.txt": _control(RuntimeCommand(1, "set_active", 5, "1"))},
     )
     assert _refused(run, 5).error_code == "target_exited"
+
+
+def test_a_refill_cheat_engine_will_not_register_keeps_the_list_that_already_worked(tmp_path: Path):
+    late = {"name": "late.dll", "base": 0x20000000, "size": 0x10000}
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(
+            symbol_register_refuses_after=1,
+            records={1: {"address": "late.dll+10"}, 2: {"address": "game.exe+10"}},
+            record_order=[1, 2],
+            steps=[{"ticks": 2}, {"psapi_modules": [*WOW64_MODULES, late], "ticks": 60}],
+        ),
+    )
+    fill = _module_fill(run)
+    # Never a moment with nothing registered, and the old list still answers.
+    assert fill["registered"] == "engine.dll,game.exe,kernel32.dll"
+    assert fill["unregisters"] == 0
+    status = run.status()
+    assert status.modules_filled == 3
+    assert "register refused" in (status.module_fill_error or "")
+
+
+def test_a_name_cheat_engine_places_elsewhere_is_left_to_it_and_counted(tmp_path: Path):
+    # The new WoW64 shape can hand a 32-bit table the 64-bit `kernel32.dll`.
+    # Cheat Engine's answer stands; that it differed is what a report needs.
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(ce_module_bases={"game.exe": 0x400000, "kernel32.dll": 0x6FFFFFEB0000}, steps=[{"ticks": 3}]),
+    )
+    status = run.status()
+    assert (status.modules_filled, status.modules_differing) == (1, 1)
+    assert _module_fill(run)["registered"] == "engine.dll"
+
+
+def test_a_list_that_agrees_with_cheat_engine_says_nothing_about_differing(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(ce_module_bases={"game.exe": 0x400000}, steps=[{"ticks": 3}]),
+    )
+    assert run.status().modules_differing is None
+    assert b"modules_differing" not in (run.status_bytes or b"")

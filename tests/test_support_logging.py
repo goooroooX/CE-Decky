@@ -211,7 +211,7 @@ def test_focus_outcomes_are_logged_once_with_attempts_and_candidates(tmp_path, c
 def test_a_32_bit_games_module_fill_is_logged_when_it_changes(tmp_path, caplog, monkeypatch):
     """Whether a 32-bit game's modules had to be filled in, and why a fill stopped."""
     service = _service(tmp_path)
-    status = {"target_bits": 32, "modules_from_ce": 0, "modules_filled": 46, "module_fill_error": None}
+    status = {"target_bits": 32, "modules_from_ce": 0, "modules_filled": 46, "modules_differing": 1, "module_fill_error": None}
     envelope = {"connected": True, "session_current": True, "prepared": {"session_id": "session"}, "status": status}
     monkeypatch.setattr(service, "_read_runtime_status", lambda app_id: envelope)
     with caplog.at_level(logging.INFO, logger="support-logging"):
@@ -221,7 +221,7 @@ def test_a_32_bit_games_module_fill_is_logged_when_it_changes(tmp_path, caplog, 
         service.get_runtime_status(10)
     changes = [line for line in _messages(caplog) if "event=runtime.state_changed" in line]
     assert len(changes) == 2
-    assert all(value in changes[0] for value in ["target_bits=32", "modules_from_ce=0", "modules_filled=46"])
+    assert all(value in changes[0] for value in ["target_bits=32", "modules_from_ce=0", "modules_filled=46", "modules_differing=1"])
     assert "module_fill_error=EnumProcessModulesEx refused" in changes[1]
 
 

@@ -4398,6 +4398,7 @@ class PluginService:
             "target_bits": status.get("target_bits"),
             "modules_from_ce": status.get("modules_from_ce"),
             "modules_filled": status.get("modules_filled"),
+            "modules_differing": status.get("modules_differing"),
             "module_fill_error": status.get("module_fill_error"),
             "stale_reason": envelope.get("session_stale_reason"),
             "state_reason": envelope.get("session_state_reason"),
@@ -4417,7 +4418,7 @@ class PluginService:
                 "dialogs_dismissed", "last_dialog", "minimized_query", "game_restores", "game_activations",
                 "focus_capability", "focus_error", "startup_active_ids", "focus_discovery_attempts", "focus_candidates", "focus_attempts", "focus_successes", "focus_reason",
                 "restore_capability", "restore_error",
-                "target_bits", "modules_from_ce", "modules_filled", "module_fill_error", "stale_reason",
+                "target_bits", "modules_from_ce", "modules_filled", "modules_differing", "module_fill_error", "stale_reason",
                 "state_reason", "terminal_reason", "status_unreadable",
                 "last_failure_record", "last_failure", "last_failure_code",
             )
