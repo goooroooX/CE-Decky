@@ -133,6 +133,8 @@ REQUIREMENTS = {
     # Asks the same page to add or remove a shortcut, and reads back the files
     # Steam writes, so it needs no process table either.
     "target_steam_shortcut.py": {"needs_procfs": False},
+    # Picks its target and its own Cheat Engine by argv[0] and environment.
+    "target_ce_lua_probe.py": {},
     # Reads what the plugin is drawing through that same endpoint.
     "target_panel_read.py": {"needs_procfs": False},
 }
