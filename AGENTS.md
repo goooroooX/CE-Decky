@@ -164,6 +164,7 @@ The rows are the questions, because that is what an agent is holding when it nee
 | Will this exact Cheat Engine open this exact table at all, without a game, a profile or a consent | `scripts/target_ce_launch_probe.py --table`; the load runs what the table carries, so it is execution rather than inspection |
 | Which exact compatibility prefix does this AppID have here | `scripts/target_prefix_probe.py`; read only, and it refuses an ambiguous answer rather than choosing |
 | What does Steam's own JavaScript say this device's library holds, and does it agree with the device's own files | `scripts/target_steam_library_probe.py` |
+| Put a non-Steam game a device check needs into the library, with its Proton, or take one out | `scripts/target_steam_shortcut.py add`/`remove`; through Steam's own API, read back from disk, and a write to the maintainer's library that is named in the report |
 | Can this device's own 7-Zip open what the production adapter hands it | `scripts/target_archive_probe.py` |
 | Does the device reach a provider over TLS through the production transport | `scripts/target_tls_probe.py` |
 | Which Proton, compatdata and prefix the backend observes for a running game, which is what Advanced's Proton and prefix section draws | `scripts/target_plugin_rpc.py get_ce_launch_capability '[<AppID>]'`; read only, in `observed_proton_tool`, `compat_data` and `game` |

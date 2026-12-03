@@ -130,6 +130,9 @@ REQUIREMENTS = {
     # Asks Steam's own JavaScript what the library holds, through the same CEF
     # endpoint as the two above, so a process table is not what it needs either.
     "target_steam_library_probe.py": {"needs_procfs": False},
+    # Asks the same page to add or remove a shortcut, and reads back the files
+    # Steam writes, so it needs no process table either.
+    "target_steam_shortcut.py": {"needs_procfs": False},
     # Reads what the plugin is drawing through that same endpoint.
     "target_panel_read.py": {"needs_procfs": False},
 }

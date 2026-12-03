@@ -189,6 +189,18 @@ It asks one of those named questions, read only, through Steam's own CEF endpoin
 
 What it is for is comparing Steam's answer with the device's own files: `steamapps/appmanifest_*.acf` is what an install is, and `userdata/*/config/shortcuts.vdf` is what a local non-Steam shortcut is. A disagreement between the two is the finding. One run of this established that a Steam Deck's library offered 39 non-Steam shortcuts while the device's own store held 6, which is Steam syncing a library rather than installs.
 
+### Adding a non-Steam game for a device check
+
+A game that is not a Steam app reaches CE Decky only as a shortcut, because the plugin finds a running game by what Steam says it started. The running client owns `shortcuts.vdf` and overwrites an edit made beside it, so a shortcut is added by asking the client:
+
+```bash
+python3 scripts/target_steam_shortcut.py list-tools
+python3 scripts/target_steam_shortcut.py add --name '<name>' --exe "$HOME/Games/<dir>/<program>.exe" --compat-tool proton_11
+python3 scripts/target_steam_shortcut.py remove --appid <AppID>
+```
+
+`add` calls `SteamClient.Apps.AddShortcut` and the setters after it in the `SharedJSContext` page, through the same DevTools client as the probe above, with every value passed as a JSON literal. It refuses before writing anything: a program that is not an absolute regular file, a start directory that is not a directory, a program some shortcut already starts, and a compatibility tool name this device does not declare. The tool name is Steam's internal one, which `list-tools` prints from each `compatibilitytool.vdf` and from the names Steam has already mapped in `config.vdf`, which can include a tool since removed; a Valve Proton nobody has chosen for anything yet is chosen once in Steam's own Properties first. It then reads back what Steam wrote to disk, bounded at 20 seconds: the program through the plugin's own `shortcut_program`, the `Exe` field quoted exactly once, the start directory and the tool mapping, and exits 1 naming whichever did not arrive. A shortcut Steam created but then refused to finish is reported with its AppID, so `remove` can take it out. The program path goes in unquoted because `AddShortcut` quotes it itself: a quoted one was stored as `""<path>""`, which the read-back now refuses. `remove` removes only an AppID that `shortcuts.vdf` holds as a shortcut and leaves the game's files and its `compatdata` prefix in place. Both are writes to the maintainer's library and are named in the report like any other device mutation. Start the game afterwards with `target_game_launch.py launch --appid <AppID> --shortcut`, which needs `--through-launcher` until a CE Decky profile names the game's target process.
+
 ### What the gate's suites spend their time on
 
 `qa.py` says what each stage cost and nothing about why. This says which tests those seconds are in:
