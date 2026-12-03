@@ -201,6 +201,31 @@ python3 scripts/target_steam_shortcut.py remove --appid <AppID>
 
 `add` calls `SteamClient.Apps.AddShortcut` and the setters after it in the `SharedJSContext` page, through the same DevTools client as the probe above, with every value passed as a JSON literal. It refuses before writing anything: a program that is not an absolute regular file, a start directory that is not a directory, a program some shortcut already starts, and a compatibility tool name this device does not declare. The tool name is Steam's internal one, which `list-tools` prints from each `compatibilitytool.vdf` and from the names Steam has already mapped in `config.vdf`, which can include a tool since removed; a Valve Proton nobody has chosen for anything yet is chosen once in Steam's own Properties first. It then reads back what Steam wrote to disk, bounded at 20 seconds: the program through the plugin's own `shortcut_program`, the `Exe` field quoted exactly once, the start directory and the tool mapping, and exits 1 naming whichever did not arrive. A shortcut Steam created but then refused to finish is reported with its AppID, so `remove` can take it out. The program path goes in unquoted because `AddShortcut` quotes it itself: a quoted one was stored as `""<path>""`, which the read-back now refuses. `remove` removes only an AppID that `shortcuts.vdf` holds as a shortcut and leaves the game's files and its `compatdata` prefix in place. Both are writes to the maintainer's library and are named in the report like any other device mutation. Start the game afterwards with `target_game_launch.py launch --appid <AppID> --shortcut`, which needs `--through-launcher` until a CE Decky profile names the game's target process.
 
+### A test game and a test table, and taking them away again
+
+A check that needs Cheat Engine attached to a program with a table of its own, rather than to one of the maintainer's games, sets that up through production RPCs in this order. Each step is refused until the one before it has happened, and the order was otherwise rediscovered from the code:
+
+```bash
+python3 scripts/target_steam_shortcut.py add --name '<name>' --exe "$HOME/Games/<dir>/<program>.exe" --compat-tool proton_11
+python3 scripts/target_plugin_rpc.py save_profile '[<AppID>, "<name>", true, null, "<program>.exe"]'
+python3 scripts/target_plugin_rpc.py import_table '["<absolute path of the .CT>", null, null, <AppID>]'
+python3 scripts/target_game_launch.py launch --appid <AppID> --wait-target
+python3 scripts/target_table_switch.py --appid <AppID> --table-sha <SHA-256 of the .CT> --consent
+```
+
+`target_table_switch.py` refuses a game with no profile, so the profile comes first, with its target process; `import_table` puts the file in the store but not in the game's library, and the switch selects it by its exact SHA, which is what adds it. Reads and switches then go through `target_runtime_query.py` and `target_runtime_control.py`. Taking it away runs the other way, and again in this order:
+
+```bash
+python3 scripts/target_plugin_rpc.py stop_ce_for_game '[<AppID>, "<table SHA>", true]'
+python3 scripts/target_game_launch.py stop --appid <AppID>
+python3 scripts/target_plugin_rpc.py retire_session '[<AppID>, "<session ID>"]'
+python3 scripts/target_plugin_rpc.py delete_profile '[<AppID>]'
+python3 scripts/target_plugin_rpc.py delete_table '["<table SHA>"]'
+python3 scripts/target_steam_shortcut.py remove --appid <AppID>
+```
+
+`delete_profile` refuses while a prepared session is current, and `get_runtime_status '[<AppID>]'` names that session in `prepared.session_id`; `delete_table` refuses a table some profile still selects. A test game with its own table is what keeps a check off the maintainer's games: selecting another table there replaces their exact-SHA consent, which a check is not authorized to do.
+
 ### What the gate's suites spend their time on
 
 `qa.py` says what each stage cost and nothing about why. This says which tests those seconds are in:
