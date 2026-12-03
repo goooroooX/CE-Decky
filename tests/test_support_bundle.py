@@ -136,6 +136,24 @@ def test_bundle_lands_in_the_user_home_with_the_files_a_report_needs(tmp_path: P
         assert manifest["archive"] == written.name
 
 
+def test_bundle_carries_what_the_bridge_established_about_a_games_modules(tmp_path: Path):
+    """A 32-bit game's module fill is read from the session's own status file.
+
+    The report that led to it carried a bundle in which nothing said whether
+    Cheat Engine had found the game's modules at all, so the cause could not be
+    read from it. The fields live in `status.txt`, which is what has to arrive.
+    """
+    service, paths = _service(tmp_path)
+    session = paths.state_root / "sessions" / "10" / "00000000-0000-4000-8000-000000000001"
+    session.mkdir(parents=True)
+    (session / "status.txt").write_bytes(
+        b"CEDECKY-STATUS-1\nF\ttarget_bits\t32\nF\tmodules_from_ce\t0\nF\tmodules_filled\t46\n"
+    )
+    with _archive(service.create_support_bundle([], 0)) as archive:
+        carried = archive.read("state/sessions/10/00000000-0000-4000-8000-000000000001/status.txt")
+    assert b"F\ttarget_bits\t32" in carried and b"F\tmodules_filled\t46" in carried
+
+
 def test_bundle_names_the_proton_tools_discovery_refused_and_why(tmp_path: Path):
     """A game under a tool CE Decky cannot use is refused as matching nothing.
 

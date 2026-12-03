@@ -722,6 +722,20 @@ local state = {
   -- Until it has, the timer publishes liveness and keeps Cheat Engine's windows
   -- off the game, and does nothing the bootstrap is in the middle of doing.
   bootstrap_complete = false,
+  -- The attached game's word size, 32 or 64, once Cheat Engine has said; nil
+  -- before an attach and where it cannot say.
+  target_bits = nil,
+  -- How many modules Cheat Engine's own list held for the attached game, how
+  -- many this session added from Wine's psapi for names Cheat Engine could not
+  -- resolve, and why the last attempt to add them stopped, if it did.
+  modules_from_ce = nil,
+  modules_filled = nil,
+  module_fill_error = nil,
+  -- The symbol list registered with Cheat Engine for those modules, kept so the
+  -- next attach or refill can take it back out before registering another.
+  module_symbols = nil,
+  module_refills = 0,
+  last_module_refill_tick = 0,
   last_generation = -1,
   last_attach_tick = 0,
   last_status_tick = 0,
@@ -761,6 +775,11 @@ local function matchingPids(target)
   return matches
 end
 
+-- Filled in below, once the readers it needs exist: every attach, the first and
+-- every one after it, fills in a 32-bit game's modules before anything reads a
+-- record or starts one.
+local fillModulesAfterAttach = nil
+
 local function tryAttach(expectedPid)
   local matches = matchingPids(state.target_process)
   local pid = expectedPid
@@ -789,6 +808,12 @@ local function tryAttach(expectedPid)
   if not openedOk then opened = 0 end
   state.attached = opened == pid
   state.opened_process_id = state.attached and opened or 0
+  if state.attached and fillModulesAfterAttach ~= nil then
+    -- Never allowed to cost the attach: whatever the fill meets, the game stays
+    -- attached and the reason is what the status carries.
+    local filled, why = pcall(fillModulesAfterAttach)
+    if not filled then state.module_fill_error = boundedStatusText("module fill: " .. tostring(why)) end
+  end
   if state.attached then
     -- The game is minimized by Cheat Engine starting up and taking the
     -- foreground, which happens before the first window sweep and often without
@@ -2054,6 +2079,16 @@ local IMAGE_EXPORTS = {
   ["user32.IsIconic"] = {module = "user32.dll", name = "IsIconic"},
   ["PostMessageW"] = {module = "user32.dll", name = "PostMessageW"},
   ["user32.PostMessageW"] = {module = "user32.dll", name = "PostMessageW"},
+  -- Wine's psapi and the memory it writes into, for a 32-bit game's modules.
+  -- Read out of `kernelbase.dll`, which is where Wine implements them; the
+  -- `kernel32` names forward there, and a forwarder is refused rather than
+  -- followed.
+  ["kernelbase.VirtualAlloc"] = {module = "kernelbase.dll", name = "VirtualAlloc"},
+  ["kernelbase.VirtualFree"] = {module = "kernelbase.dll", name = "VirtualFree"},
+  ["kernelbase.K32EnumProcessModulesEx"] = {module = "kernelbase.dll", name = "K32EnumProcessModulesEx"},
+  ["kernelbase.K32GetModuleBaseNameW"] = {module = "kernelbase.dll", name = "K32GetModuleBaseNameW"},
+  ["kernelbase.K32GetModuleFileNameExW"] = {module = "kernelbase.dll", name = "K32GetModuleFileNameExW"},
+  ["kernelbase.K32GetModuleInformation"] = {module = "kernelbase.dll", name = "K32GetModuleInformation"},
 }
 
 local function readLocalU32(address)
@@ -2260,6 +2295,374 @@ local function localAddress(symbol)
   if fromImage ~= nil then return fromImage end
   if imageWhy == nil then return nil, why end
   return nil, (why and (why .. "; " .. imageWhy)) or imageWhy
+end
+
+-- Declared out here; the block below is the only thing that assigns it.
+local maybeRefillModules = nil
+
+do
+  -- A 32-bit game's modules, where Cheat Engine cannot list them itself.
+  --
+  -- Cheat Engine lists a process's modules with one Toolhelp snapshot that asks
+  -- for both halves of a WoW64 process at once. Windows answers it; the Wine in
+  -- Proton 10 and 11 answers it with nothing for a 32-bit process, so every
+  -- `game.exe+offset`, every `aobscanmodule` and every module symbol of a 32-bit
+  -- game is dead there while absolute addresses work. Wine's psapi answers the
+  -- same question for the same handle, and Cheat Engine accepts a module list
+  -- registered from Lua. So Cheat Engine is asked first and its answer stands;
+  -- psapi is asked only for a 32-bit game, and what it adds is only the names
+  -- Cheat Engine could not resolve. A Cheat Engine whose own list is whole adds
+  -- nothing here at all, which is what a later Proton built on a Wine that
+  -- implements that snapshot is expected to be. `docs/FIELD_NOTES.md` names the
+  -- upstream behaviour and the commits that change it.
+
+  -- Every number below bounds psapi's answer or the memory it is read from.
+  -- `LIST_MODULES_32BIT`: a 32-bit game's own modules. The other half repeats
+  -- names (`ntdll.dll` is in both) and is not what a 32-bit table means by them.
+  local PSAPI_LIST_MODULES_32BIT = 1
+  -- One allocation in Cheat Engine's own memory, laid out as: the module handle
+  -- array, the count psapi says it needs, one name, one path, one MODULEINFO.
+  local MODULE_FILL_BUFFER_BYTES = 0x4000
+  local MODULE_FILL_HANDLES = 0
+  local MODULE_FILL_HANDLE_BYTES = 8 * MAX_ENUMERATED_MODULES
+  local MODULE_FILL_NEEDED = 0x2000
+  local MODULE_FILL_NAME = 0x2100
+  local MODULE_FILL_PATH = 0x2400
+  local MODULE_FILL_INFO = 0x2700
+  -- `MAX_PATH`, in UTF-16 characters, for both the name and the path buffers.
+  local MODULE_FILL_TEXT_CHARS = 260
+  -- `MEM_COMMIT | MEM_RESERVE`, `PAGE_READWRITE`, `MEM_RELEASE`.
+  local MEM_COMMIT_RESERVE = 0x3000
+  local PAGE_READWRITE = 0x04
+  local MEM_RELEASE = 0x8000
+  -- A 32-bit image lives below 4 GiB, and its header says it is one.
+  local IMAGE_FILE_MACHINE_I386 = 0x14C
+  -- How often a session may look again for modules a game loaded after the
+  -- attach, and how many times in all. Asked only while a record that names a
+  -- module still cannot be resolved, so a session where everything resolves
+  -- never asks again at all.
+  local MODULE_REFILL_MS = 10000
+  local MAX_MODULE_REFILLS = 12
+
+  -- A BOOL or a DWORD out of the return register, whose upper half is not part of it.
+  local function localCallU32(address, ...)
+    if type(executeCodeLocalEx) ~= "function" then return nil, "executeCodeLocalEx is not available" end
+    local ok, value = pcall(executeCodeLocalEx, address, ...)
+    if not ok then return nil, tostring(value) end
+    if type(value) ~= "number" or value ~= value or value == math.huge or value == -math.huge then
+      return nil, "returned " .. type(value)
+    end
+    return math.floor(value) % IMAGE_U32
+  end
+
+  -- A 64-bit value of Cheat Engine's own whose upper half has to be zero, which
+  -- is every handle and base a 32-bit game has.
+  local function readLocalLow32(address)
+    local low, high = readLocalU32(address), readLocalU32(address + 4)
+    if low == nil or high == nil or high ~= 0 then return nil end
+    return low
+  end
+
+  -- UTF-16 out of Cheat Engine's own memory, `count` code units long, as UTF-8.
+  -- A name psapi wrote is the length it said it wrote, so nothing here looks for
+  -- a terminator; an unpaired surrogate is not a name.
+  local function readLocalUtf16(address, count)
+    local out = {}
+    local index = 0
+    while index < count do
+      local unit = readLocalU16(address + 2 * index)
+      if unit == nil or unit == 0 then return nil end
+      local code = unit
+      if unit >= 0xD800 and unit <= 0xDBFF then
+        local low = index + 1 < count and readLocalU16(address + 2 * (index + 1)) or nil
+        if low == nil or low < 0xDC00 or low > 0xDFFF then return nil end
+        code = 0x10000 + (unit - 0xD800) * 0x400 + (low - 0xDC00)
+        index = index + 1
+      elseif unit >= 0xDC00 and unit <= 0xDFFF then
+        return nil
+      end
+      if code < 0x80 then
+        out[#out + 1] = string.char(code)
+      elseif code < 0x800 then
+        out[#out + 1] = string.char(0xC0 + math.floor(code / 0x40), 0x80 + code % 0x40)
+      elseif code < 0x10000 then
+        out[#out + 1] = string.char(0xE0 + math.floor(code / 0x1000), 0x80 + math.floor(code / 0x40) % 0x40, 0x80 + code % 0x40)
+      else
+        out[#out + 1] = string.char(0xF0 + math.floor(code / 0x40000), 0x80 + math.floor(code / 0x1000) % 0x40,
+          0x80 + math.floor(code / 0x40) % 0x40, 0x80 + code % 0x40)
+      end
+      index = index + 1
+    end
+    return table.concat(out)
+  end
+
+  -- One integer of the attached game's memory, unsigned.
+  local function readTargetU32(address)
+    if type(readInteger) ~= "function" then return nil end
+    local ok, value = pcall(readInteger, address)
+    if not ok or type(value) ~= "number" then return nil end
+    value = math.floor(value)
+    if value < 0 then value = value + IMAGE_U32 end
+    if value < 0 or value >= IMAGE_U32 then return nil end
+    return value
+  end
+
+  local function readTargetU16(address)
+    if type(readSmallInteger) ~= "function" then return nil end
+    local ok, value = pcall(readSmallInteger, address)
+    if not ok or type(value) ~= "number" then return nil end
+    return math.floor(value) % IMAGE_U16
+  end
+
+  -- Whether the game's own main image is at `base` and is `size` long, read
+  -- through Cheat Engine from the game rather than taken from psapi's word.
+  local function mainImageAgrees(base, size)
+    if readTargetU16(base) ~= IMAGE_DOS_SIGNATURE then return false, "no image at the main module's base" end
+    local lfanew = readTargetU32(base + IMAGE_LFANEW_OFFSET)
+    if lfanew == nil or lfanew < IMAGE_LFANEW_OFFSET or lfanew > MAX_IMAGE_LFANEW then
+      return false, "the main module has no PE header"
+    end
+    local header = base + lfanew
+    if readTargetU32(header) ~= IMAGE_NT_SIGNATURE then return false, "the main module's PE header is not one" end
+    if readTargetU16(header + 4) ~= IMAGE_FILE_MACHINE_I386 then return false, "the main module is not a 32-bit image" end
+    local optional = header + IMAGE_OPTIONAL_HEADER_OFFSET
+    if readTargetU16(optional) ~= IMAGE_PE32_MAGIC then return false, "the main module is not a PE32 image" end
+    if readTargetU32(optional + IMAGE_SIZE_OF_IMAGE_OFFSET) ~= size then
+      return false, "the main module's size disagrees with its header"
+    end
+    return true
+  end
+
+  -- Every 32-bit module of the attached game, from Wine's psapi, or nil and why.
+  --
+  -- Read whole or refused whole: a list that ran past what this reads, a module
+  -- whose name or extent could not be read, or a first module that is not the
+  -- program this session attached to is not a list of this game's modules.
+  local function psapiModules(handle)
+    local calls = {}
+    for _, symbol in ipairs({
+      "kernelbase.VirtualAlloc", "kernelbase.VirtualFree", "kernelbase.K32EnumProcessModulesEx",
+      "kernelbase.K32GetModuleBaseNameW", "kernelbase.K32GetModuleFileNameExW", "kernelbase.K32GetModuleInformation",
+    }) do
+      -- The image route only. Cheat Engine's symbol table for its own process is
+      -- empty inside a game's Wine session, so it could only ever add a second,
+      -- unproven way of reaching the same address.
+      local address, why = imageExportAddress(symbol)
+      if address == nil then return nil, why or ("image " .. symbol .. ": unresolved") end
+      calls[symbol] = address
+    end
+    local ok, buffer = pcall(executeCodeLocalEx, calls["kernelbase.VirtualAlloc"], 0,
+      MODULE_FILL_BUFFER_BYTES, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    if not ok then return nil, "VirtualAlloc: " .. tostring(buffer) end
+    if type(buffer) ~= "number" or buffer <= 0 or buffer ~= math.floor(buffer) then
+      return nil, "VirtualAlloc returned no memory"
+    end
+    local listed, why = (function()
+      local enumerated, enumerateWhy = localCallU32(calls["kernelbase.K32EnumProcessModulesEx"], handle,
+        buffer + MODULE_FILL_HANDLES, MODULE_FILL_HANDLE_BYTES, buffer + MODULE_FILL_NEEDED, PSAPI_LIST_MODULES_32BIT)
+      if enumerated == nil then return nil, "EnumProcessModulesEx: " .. enumerateWhy end
+      if enumerated == 0 then return nil, "EnumProcessModulesEx refused" end
+      local needed = readLocalU32(buffer + MODULE_FILL_NEEDED)
+      if needed == nil or needed == 0 or needed % 8 ~= 0 then return nil, "EnumProcessModulesEx listed nothing" end
+      if needed > MODULE_FILL_HANDLE_BYTES then return nil, "the game has more modules than this reads" end
+      local modules = {}
+      -- Integers throughout: Cheat Engine guesses a local call's parameter types,
+    -- and a fractional-typed number is passed as a floating-point one.
+    for index = 0, math.floor(needed / 8) - 1 do
+        local handleOfModule = readLocalLow32(buffer + MODULE_FILL_HANDLES + 8 * index)
+        if handleOfModule == nil or handleOfModule == 0 then return nil, "an unreadable module handle" end
+        local nameLength = localCallU32(calls["kernelbase.K32GetModuleBaseNameW"], handle, handleOfModule,
+          buffer + MODULE_FILL_NAME, MODULE_FILL_TEXT_CHARS)
+        if nameLength == nil or nameLength == 0 or nameLength >= MODULE_FILL_TEXT_CHARS then
+          return nil, "an unreadable module name"
+        end
+        local name = readLocalUtf16(buffer + MODULE_FILL_NAME, nameLength)
+        if name == nil or name:find("[%c\"\\/]") then return nil, "an unreadable module name" end
+        local pathLength = localCallU32(calls["kernelbase.K32GetModuleFileNameExW"], handle, handleOfModule,
+          buffer + MODULE_FILL_PATH, MODULE_FILL_TEXT_CHARS)
+        local path = nil
+        if pathLength ~= nil and pathLength > 0 and pathLength < MODULE_FILL_TEXT_CHARS then
+          path = readLocalUtf16(buffer + MODULE_FILL_PATH, pathLength)
+        end
+        local described = localCallU32(calls["kernelbase.K32GetModuleInformation"], handle, handleOfModule,
+          buffer + MODULE_FILL_INFO, 24)
+        if described == nil or described == 0 then return nil, "an undescribed module" end
+        local base = readLocalLow32(buffer + MODULE_FILL_INFO)
+        local size = readLocalU32(buffer + MODULE_FILL_INFO + 8)
+        if base == nil or base == 0 or size == nil or size == 0 or base + size > IMAGE_U32 then
+          return nil, "a module outside a 32-bit address space"
+        end
+        modules[#modules + 1] = {name = name, path = path or name, base = base, size = size}
+      end
+      if string.lower(modules[1].name) ~= string.lower(state.target_process or "") then
+        return nil, "the first module is not " .. tostring(state.target_process)
+      end
+      local agrees, disagreement = mainImageAgrees(modules[1].base, modules[1].size)
+      if not agrees then return nil, disagreement end
+      return modules
+    end)()
+    -- Freed on every path, including a refusal from anywhere above.
+    pcall(executeCodeLocalEx, calls["kernelbase.VirtualFree"], buffer, 0, MEM_RELEASE)
+    return listed, why
+  end
+
+  -- Take this session's module list back out of Cheat Engine.
+  local function takeBackModuleSymbols()
+    local registered = state.module_symbols
+    state.module_symbols = nil
+    if registered == nil then return end
+    pcall(function() registered.list.unregister() end)
+  end
+
+  -- Ask every record at the top of the table to read its address again. Cheat
+  -- Engine does this itself when its own symbols finish loading; a module list
+  -- registered from Lua does not set that off, and a table is loaded before the
+  -- attach, so its records would go on reading `??`. Children follow their
+  -- parent (`TAddresslist.ReinterpretAddresses`).
+  local function reinterpretRecords()
+    local count = addressListCount()
+    if not count then return end
+    for index = 0, math.min(count, MAX_QUIESCE_RECORDS) - 1 do
+      local ok, record = pcall(function() return AddressList.getMemoryRecord(index) end)
+      if ok and record ~= nil then
+        local parentOk, parent = pcall(function() return record.Parent end)
+        if parentOk and parent == nil then pcall(function() record.reinterpret() end) end
+      end
+    end
+  end
+
+  -- Whether Cheat Engine resolves this module name for the game by itself.
+  local function cheatEngineResolvesModule(name)
+    local ok, address = pcall(getAddressSafe, '"' .. name .. '"')
+    return ok and type(address) == "number" and address ~= 0
+  end
+
+  -- Fill in what Cheat Engine cannot resolve for a 32-bit game, once per attach
+  -- and again when a refill asks. `reattached` takes the last game's list out
+  -- first, because its names would otherwise resolve to the last game's bases.
+  local function fillModules(reattached)
+    if reattached then
+      takeBackModuleSymbols()
+      state.target_bits = nil
+      state.modules_from_ce = nil
+      state.modules_filled = nil
+      state.module_fill_error = nil
+      state.module_refills = 0
+    end
+    if type(targetIs64Bit) ~= "function" then return end
+    local bitsOk, is64 = pcall(targetIs64Bit)
+    if not bitsOk or type(is64) ~= "boolean" then return end
+    state.target_bits = is64 and 64 or 32
+    -- The game's list now that it is attached, and only ever counted: no
+    -- address in it is called or read here. The calls below go to the
+    -- `kernelbase.dll` base taken before the attach, when the list was Cheat
+    -- Engine's own.
+    if type(enumModules) == "function" then
+      local listOk, own = pcall(enumModules)
+      if listOk and type(own) == "table" then state.modules_from_ce = math.min(#own, MAX_ENUMERATED_MODULES) end
+    end
+    -- A 64-bit game is listed by Cheat Engine itself on every Proton seen, so
+    -- nothing below is ever asked for one: no local call, no registration.
+    if is64 then return end
+    if type(getAddressSafe) ~= "function" then
+      state.module_fill_error = "getAddressSafe is not available"
+      return
+    end
+    if type(createSymbolList) ~= "function" then
+      state.module_fill_error = "createSymbolList is not available"
+      return
+    end
+    local handleOk, handle = pcall(getOpenedProcessHandle)
+    if not handleOk or type(handle) ~= "number" or handle == 0 then
+      state.module_fill_error = "no handle for the attached game"
+      return
+    end
+    local modules, why = psapiModules(handle)
+    if modules == nil then
+      -- A refill that fails keeps the list it already has.
+      state.module_fill_error = boundedStatusText(why)
+      return
+    end
+    local previous = state.module_symbols
+    local ours = previous and previous.names or {}
+    local missing = {}
+    for _, module in ipairs(modules) do
+      local key = string.lower(module.name)
+      -- A name this session added earlier resolves because of that, which says
+      -- nothing about Cheat Engine, so it is still one of the gaps.
+      if ours[key] or not cheatEngineResolvesModule(module.name) then missing[#missing + 1] = module end
+    end
+    state.module_fill_error = nil
+    -- The same list as the one registered already is not registered again.
+    local signature = {}
+    for _, module in ipairs(missing) do
+      signature[#signature + 1] = string.lower(module.name) .. "@" .. tostring(module.base) .. "+" .. tostring(module.size)
+    end
+    signature = table.concat(signature, ";")
+    if previous ~= nil and previous.signature == signature then return end
+    if #missing == 0 then
+      takeBackModuleSymbols()
+      state.modules_filled = 0
+      return
+    end
+    local built, list = pcall(function()
+      local created = createSymbolList()
+      for _, module in ipairs(missing) do
+        created.addModule(module.name, module.path, module.base, module.size, false)
+      end
+      return created
+    end)
+    if not built or list == nil then
+      state.module_fill_error = boundedStatusText("symbol list: " .. tostring(list))
+      return
+    end
+    -- Out with the old and in with the new in one step, so no tick ever sees a
+    -- game with neither list registered.
+    takeBackModuleSymbols()
+    local registered, registerWhy = pcall(function() list.register() end)
+    if not registered then
+      state.modules_filled = 0
+      state.module_fill_error = boundedStatusText("register: " .. tostring(registerWhy))
+      return
+    end
+    local names = {}
+    for _, module in ipairs(missing) do names[string.lower(module.name)] = true end
+    state.module_symbols = {list = list, names = names, signature = signature}
+    state.modules_filled = #missing
+    reinterpretRecords()
+  end
+
+  -- Whether a record that names a module still cannot be resolved, which is the
+  -- only thing that asks for a refill. A game can load a DLL after the attach;
+  -- one that never loads it, or a table written for another program, stops
+  -- asking once the refills run out.
+  local function moduleRecordUnresolved()
+    local count = addressListCount()
+    if not count then return false end
+    for index = 0, math.min(count, MAX_QUIESCE_RECORDS) - 1 do
+      local ok, record = pcall(function() return AddressList.getMemoryRecord(index) end)
+      if ok and record ~= nil then
+        local readOk, current, address = pcall(function() return record.CurrentAddress, record.Address end)
+        if readOk and current == 0 and type(address) == "string" then
+          local module = address:match("([%w_%.%-]+%.[dDeE][lLxX][lLeE])")
+          if module ~= nil and not cheatEngineResolvesModule(module) then return true end
+        end
+      end
+    end
+    return false
+  end
+
+  fillModulesAfterAttach = function() fillModules(true) end
+
+  maybeRefillModules = function(now)
+    if not state.attached or state.target_bits ~= 32 then return end
+    if state.module_refills >= MAX_MODULE_REFILLS then return end
+    if now - state.last_module_refill_tick < MODULE_REFILL_MS then return end
+    state.last_module_refill_tick = now
+    if not moduleRecordUnresolved() then return end
+    state.module_refills = state.module_refills + 1
+    fillModules(false)
+  end
 end
 
 local function askIsIconic(call, symbol, address, handle)
@@ -3050,6 +3453,22 @@ local function writeStatus()
   -- may not be open, nothing is attached, and startup has not begun. It exists
   -- so that a Cheat Engine stopped by one of its own modal forms is a reported
   -- state rather than five minutes of silence.
+  -- What this session established about the attached game's modules: its
+  -- word size, how many Cheat Engine listed itself, how many were filled in
+  -- from Wine's psapi, and why the last fill stopped. Published once an attach
+  -- has said something, so a session that never attached writes what it did.
+  if state.target_bits ~= nil then
+    lines[#lines + 1] = statusField("target_bits", tostring(state.target_bits))
+    if state.modules_from_ce ~= nil then
+      lines[#lines + 1] = statusField("modules_from_ce", tostring(state.modules_from_ce))
+    end
+    if state.modules_filled ~= nil then
+      lines[#lines + 1] = statusField("modules_filled", tostring(state.modules_filled))
+    end
+    if state.module_fill_error ~= nil then
+      lines[#lines + 1] = statusField("module_fill_error", state.module_fill_error)
+    end
+  end
   lines[#lines + 1] = statusField("bridge_phase", state.bootstrap_complete and "ready" or "starting")
   lines[#lines + 1] = statusField("table_load_state", state.table_load_state)
   -- Which route opened the table, and so whether the table's own Lua script was
@@ -3186,6 +3605,10 @@ timer.OnTimer = function()
   -- ever called on the attach transition, which left a pending startup with
   -- nothing to advance it until the process was re-attached.
   if state.attached then applyStartup() end
+  -- Only for a 32-bit game, and only while a record naming a module still
+  -- cannot be resolved; bounded in both time and count.
+  local refilled, refillWhy = pcall(maybeRefillModules, now)
+  if not refilled then state.module_fill_error = boundedStatusText("module refill: " .. tostring(refillWhy)) end
   settlePendingCommand()
   -- A quiesce puts one record down per tick and waits for Cheat Engine between
   -- them, exactly as startup does, so the timer is what advances it.

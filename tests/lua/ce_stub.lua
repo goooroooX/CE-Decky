@@ -99,6 +99,7 @@ local function record_proxy(definition)
       local other = state.records[definition.activates_on_disable]
       if other then other.Active = true end
     end
+    if backing.Active then state.events[#state.events + 1] = "activate " .. tostring(definition.id) end
     -- Switching on a script is what creates the records inside it.
     if backing.Active then
       for id, pending in pairs(state.pending_records) do
@@ -131,6 +132,21 @@ local function record_proxy(definition)
       end
       if key == "Type" then
         return definition.script and _G.vtAutoAssembler or 2
+      end
+      -- What Cheat Engine resolves the record's address text to, which is 0
+      -- while a module it names cannot be found: `game.exe+10` on a 32-bit game
+      -- whose modules Cheat Engine could not list.
+      if key == "Address" then return definition.address or "" end
+      if key == "CurrentAddress" then
+        local module = definition.address and definition.address:match("([%w_%.%-]+%.[dDeE][lLxX][lLeE])")
+        if module then return state.resolve_module(module) or 0 end
+        return definition.current_address or 0x1000
+      end
+      if key == "reinterpret" then
+        return function()
+          state.events[#state.events + 1] = "reinterpret " .. tostring(definition.id)
+          state.reinterpreted = state.reinterpreted + 1
+        end
       end
       -- Cheat Engine's address list is flat and a record knows its own parent,
       -- which is how the tree is recovered without walking it twice.
@@ -244,6 +260,31 @@ function stub.install(scenario)
   state.write_failures = scenario.write_failures or {}
   state.rename_failures = scenario.rename_failures or {}
   state.records = {}
+  state.events = {}
+  state.reinterpreted = 0
+  state.registered_lists = {}
+  state.register_calls = 0
+  state.unregister_calls = 0
+  state.allocations = 0
+  state.frees = 0
+  state.psapi_calls = 0
+  state.psapi_filter = nil
+  state.heap = {}
+  state.heap_live = false
+  state.psapi_modules = scenario.psapi_modules
+  -- A module name the way the bridge asks for one, `"name"`: what a registered
+  -- list says, then what Cheat Engine's own list resolves for the game.
+  state.resolve_module = function(name)
+    local key = string.lower((tostring(name):gsub('^"(.*)"$', "%1")))
+    for list in pairs(state.registered_lists) do
+      for _, module in ipairs(list.modules) do
+        if string.lower(module.name) == key then return module.base end
+      end
+    end
+    local own = scenario.ce_module_bases and scenario.ce_module_bases[key]
+    if own and (state.opened_pid or 0) ~= 0 then return own end
+    return nil
+  end
   state.deactivations = {}
   state.pending_records = {}
   state.async_records = {}
@@ -327,6 +368,37 @@ function stub.install(scenario)
   end
 
   _G.getOpenedProcessID = function() return state.opened_pid end
+
+  -- The attached game's word size, and the handle Cheat Engine holds for it.
+  -- Absent unless a scenario names the word size, which is every Cheat Engine
+  -- this stub modelled before a 32-bit game was.
+  _G.targetIs64Bit = nil
+  if scenario.target_bits ~= nil then
+    _G.targetIs64Bit = function() return scenario.target_bits == 64 end
+  end
+  _G.getOpenedProcessHandle = function() return (state.opened_pid or 0) ~= 0 and 0x1F0 or 0 end
+
+  -- Cheat Engine's own symbol list class, as far as a module list goes.
+  _G.createSymbolList = nil
+  if scenario.target_bits ~= nil and not scenario.no_symbol_list then
+    _G.createSymbolList = function()
+      local list = {modules = {}}
+      list.addModule = function(name, path, base, size, is64)
+        list.modules[#list.modules + 1] = {name = name, path = path, base = base, size = size, is64 = is64}
+      end
+      list.register = function()
+        if scenario.symbol_register_error then error("register refused", 0) end
+        state.registered_lists[list] = true
+        state.register_calls = state.register_calls + 1
+        state.events[#state.events + 1] = "register"
+      end
+      list.unregister = function()
+        state.registered_lists[list] = nil
+        state.unregister_calls = state.unregister_calls + 1
+      end
+      return list
+    end
+  end
 
   _G.getProcesslist = function()
     if scenario.processlist_error or state.processlist_error then error("getProcesslist failed", 0) end
@@ -586,8 +658,146 @@ function stub.install(scenario)
     end
   end
 
+  -- `kernelbase.dll` as Cheat Engine's own process has it, carrying the psapi
+  -- exports the bridge reads a 32-bit game's modules through, and the memory
+  -- `VirtualAlloc` hands it. Present only where a scenario asks for psapi.
+  local KERNELBASE_BASE = 0xC0000000
+  local KERNELBASE_SIZE = 0x10000
+  local HEAP_BASE = 0xD0000000
+  local HEAP_SIZE = 0x10000
+  local PSAPI_EXPORTS = {
+    {"K32EnumProcessModulesEx", 0x5200}, {"K32GetModuleBaseNameW", 0x5300},
+    {"K32GetModuleFileNameExW", 0x5400}, {"K32GetModuleInformation", 0x5500},
+    {"VirtualAlloc", 0x5000}, {"VirtualFree", 0x5100},
+  }
+  local kernelbaseImage = {}
+  if scenario.psapi then
+    local function k8(offset, value) kernelbaseImage[offset] = value % 0x100 end
+    local function k16(offset, value) k8(offset, value); k8(offset + 1, math.floor(value / 0x100)) end
+    local function k32(offset, value)
+      for index = 0, 3 do k8(offset + index, math.floor(value / (0x100 ^ index))) end
+    end
+    local exports = {}
+    for _, entry in ipairs(PSAPI_EXPORTS) do
+      if entry[1] ~= scenario.psapi_missing_export then exports[#exports + 1] = entry end
+    end
+    k16(0x00, 0x5A4D)
+    k32(0x3C, 0x80)
+    k32(0x80, 0x00004550)
+    k16(0x98, 0x20B)
+    k16(0x80 + 0x14, 0xF0)
+    k32(0x98 + 0x6C, 16)
+    k32(0x98 + 0x38, KERNELBASE_SIZE)
+    k32(0x98 + 0x70, 0x1000)
+    k32(0x98 + 0x74, 0x200)
+    k32(0x1000 + 0x14, #exports)
+    k32(0x1000 + 0x18, #exports)
+    k32(0x1000 + 0x1C, 0x1300)
+    k32(0x1000 + 0x20, 0x1100)
+    k32(0x1000 + 0x24, 0x1200)
+    for index, entry in ipairs(exports) do
+      local nameAt = 0x1400 + 0x40 * (index - 1)
+      k32(0x1100 + 4 * (index - 1), nameAt)
+      for char = 1, #entry[1] do k8(nameAt + char - 1, string.byte(entry[1], char)) end
+      k8(nameAt + #entry[1], 0)
+      k16(0x1200 + 2 * (index - 1), index - 1)
+      -- A forwarder's slot points back into the export directory, at text.
+      k32(0x1300 + 4 * (index - 1), entry[1] == scenario.psapi_forwarded and 0x1010 or entry[2])
+    end
+  end
+
+  local function heap8(address, value) state.heap[address - HEAP_BASE] = value % 0x100 end
+  local function heap32(address, value)
+    for index = 0, 3 do heap8(address + index, math.floor(value / (0x100 ^ index))) end
+  end
+  local function heap64(address, value)
+    heap32(address, value % 0x100000000)
+    heap32(address + 4, math.floor(value / 0x100000000))
+  end
+  local function heapUtf16(address, text)
+    for index = 1, #text do
+      heap8(address + 2 * (index - 1), string.byte(text, index))
+      heap8(address + 2 * (index - 1) + 1, 0)
+    end
+  end
+  local function psapiModule(handleOfModule)
+    for _, module in ipairs(state.psapi_modules or {}) do
+      if module.base == handleOfModule then return module end
+    end
+  end
+  -- Wine's psapi, writing into what `VirtualAlloc` returned, keyed by the
+  -- export slots above; anything else is not a psapi call.
+  state.psapi_call = function(address, ...)
+    if not scenario.psapi then return false end
+    local offset = address - KERNELBASE_BASE
+    local args = {...}
+    if offset == 0x5000 then
+      state.allocations = state.allocations + 1
+      if scenario.psapi_alloc_fails then return true, 0 end
+      state.heap = {}
+      state.heap_live = true
+      return true, HEAP_BASE
+    elseif offset == 0x5100 then
+      state.frees = state.frees + 1
+      state.heap_live = false
+      return true, 1
+    elseif offset == 0x5200 then
+      state.psapi_calls = state.psapi_calls + 1
+      state.psapi_filter = args[5]
+      if scenario.psapi_enum_refused then return true, 0 end
+      local modules = state.psapi_modules or {}
+      heap32(args[4], scenario.psapi_needed or 8 * #modules)
+      for index, module in ipairs(modules) do
+        if 8 * index <= args[3] then heap64(args[2] + 8 * (index - 1), module.base) end
+      end
+      return true, 1
+    elseif offset == 0x5300 or offset == 0x5400 then
+      local module = psapiModule(args[2])
+      if not module then return true, 0 end
+      local text = offset == 0x5300 and module.name or (module.path or ("C:\\windows\\system32\\" .. module.name))
+      heapUtf16(args[3], text)
+      return true, #text
+    elseif offset == 0x5500 then
+      local module = psapiModule(args[2])
+      if not module then return true, 0 end
+      heap64(args[3], module.base)
+      heap32(args[3] + 8, module.size)
+      return true, 1
+    end
+    return false
+  end
+
+  -- The 32-bit game's own main image as Cheat Engine reads it from the game.
+  local function targetByte(address)
+    local main = (state.psapi_modules or {})[1]
+    if not main then return nil end
+    local offset = address - main.base
+    local header = {[0] = 0x4D, [1] = 0x5A, [0x3C] = 0x80, [0x80] = 0x50, [0x81] = 0x45,
+      [0x84] = scenario.target_machine or 0x4C, [0x85] = 0x01, [0x98] = 0x0B, [0x99] = 0x01}
+    local size = scenario.target_image_size or main.size
+    if offset >= 0x98 + 0x38 and offset < 0x98 + 0x3C then
+      return math.floor(size / (0x100 ^ (offset - 0x98 - 0x38))) % 0x100
+    end
+    return header[offset] or 0
+  end
+  if scenario.psapi then
+    _G.readInteger = function(address)
+      local value = 0
+      for index = 0, 3 do value = value + targetByte(address + index) * (0x100 ^ index) end
+      return value
+    end
+    _G.readSmallInteger = function(address) return targetByte(address) + targetByte(address + 1) * 0x100 end
+  end
+
   local function imageByte(address)
     if type(address) ~= "number" then return nil end
+    if scenario.psapi and address >= KERNELBASE_BASE and address < KERNELBASE_BASE + KERNELBASE_SIZE then
+      return kernelbaseImage[address - KERNELBASE_BASE] or 0
+    end
+    if address >= HEAP_BASE and address < HEAP_BASE + HEAP_SIZE then
+      if not state.heap_live then return nil end
+      return state.heap[address - HEAP_BASE] or 0
+    end
     local offset = address - USER32_BASE
     if offset < 0 or offset >= USER32_SIZE then return nil end
     if scenario.focus_exports_after_tick and state.tick_count < scenario.focus_exports_after_tick
@@ -641,7 +851,12 @@ function stub.install(scenario)
   -- that reaches for it instead of `getAddress` finds an empty table.
   _G.getAddressSafe = nil
   if not scenario.no_get_address_safe then
-    _G.getAddressSafe = scenario.safe_lookup_blind and function() return nil end or lookup
+    _G.getAddressSafe = function(symbol)
+      local module = state.resolve_module(symbol)
+      if module then return module end
+      if scenario.safe_lookup_blind then return nil end
+      return lookup(symbol)
+    end
   end
 
   -- Cheat Engine's own module list, and reads of its own memory. On the device
@@ -653,6 +868,12 @@ function stub.install(scenario)
     _G.enumModules = function(processId)
       if processId ~= nil then return {} end
       if (state.opened_pid or 0) ~= 0 then
+        if scenario.ce_module_bases then
+          local own = {}
+          for name, base in pairs(scenario.ce_module_bases) do own[#own + 1] = {Name = name, Address = base} end
+          return own
+        end
+        if scenario.target_bits == 32 then return {} end
         return {{Name = "game.dll", Address = 0x10000000}}
       end
       if scenario.self_module_list_empty_until_tick
@@ -663,6 +884,7 @@ function stub.install(scenario)
         {Name = "cheatengine-x86_64.exe", Address = 0x400000},
         {Name = "user32.dll", Address = USER32_BASE},
       }
+      if scenario.psapi then modules[#modules + 1] = {Name = "kernelbase.dll", Address = KERNELBASE_BASE} end
       if scenario.self_module_list_oversized then
         -- Longer than the bridge walks, and with the module it wants past the
         -- end of that walk: a list it cannot read whole says nothing about
@@ -756,6 +978,8 @@ function stub.install(scenario)
   if not scenario.no_execute_code_local then
     if not scenario.no_execute_code_local_ex then
       _G.executeCodeLocalEx = function(symbol, ...)
+        local handled, value = state.psapi_call(symbol, ...)
+        if handled then return value end
         if symbol == 0x76540001 and scenario.focus_ex_refused then return 0 end
         if symbol == 0x76540001 or symbol == 0x76540002 then
           if scenario.focus_ex_error then error("Ex focus invocation failed", 0) end
@@ -1008,6 +1232,20 @@ function stub.report()
     -- Whether a heartbeat was already published when the table was opened.
     "#LOADORDER#\t" .. tostring(state.status_before_load),
   }
+  -- What the bridge did about a 32-bit game's modules: the names registered
+  -- now, sorted, then how often it registered, unregistered, allocated,
+  -- freed, enumerated, the psapi filter it asked with, and the reinterprets.
+  local registered = {}
+  for list in pairs(state.registered_lists or {}) do
+    for _, module in ipairs(list.modules) do registered[#registered + 1] = string.lower(module.name) end
+  end
+  table.sort(registered)
+  lines[#lines + 1] = "#MODULEFILL#\t" .. table.concat(registered, ",") .. "\t" ..
+    tostring(state.register_calls) .. "\t" .. tostring(state.unregister_calls) .. "\t" ..
+    tostring(state.allocations) .. "\t" .. tostring(state.frees) .. "\t" ..
+    tostring(state.psapi_calls) .. "\t" .. tostring(state.psapi_filter) .. "\t" ..
+    tostring(state.reinterpreted)
+  for _, event in ipairs(state.events or {}) do lines[#lines + 1] = "#EVENT#\t" .. event end
   for _, id in ipairs(state.deactivations or {}) do
     lines[#lines + 1] = "deactivated " .. tostring(id)
   end

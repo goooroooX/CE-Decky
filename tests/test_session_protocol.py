@@ -311,6 +311,43 @@ def test_the_half_that_failed_survives_the_status_round_trip():
         parse_status(healthy.replace(b"ready", b"garbage"))
 
 
+def test_what_was_established_about_a_games_modules_survives_the_round_trip():
+    """A 32-bit game whose modules Cheat Engine could not list, as the status says it.
+
+    Every `game.exe+offset` of such a game turns on these four fields, and a
+    report about one is read from them, so they are a closed vocabulary and
+    bounded counts rather than whatever a bridge happened to write.
+    """
+    status = RuntimeStatus(
+        SESSION, 42, CE_SHA, "b" * 64, "d" * 64, 1234, True, "game.exe", 555, (), (), 0,
+        window_suppressions=0, target_bits=32, modules_from_ce=0, modules_filled=46,
+        module_fill_error="EnumProcessModulesEx refused",
+    )
+    parsed = parse_status(render_status(status))
+    assert (parsed.target_bits, parsed.modules_from_ce, parsed.modules_filled) == (32, 0, 46)
+    assert parsed.module_fill_error == "EnumProcessModulesEx refused"
+
+    quiet = render_status(RuntimeStatus(
+        SESSION, 42, CE_SHA, "b" * 64, "d" * 64, 1234, True, "game.exe", 555, (), (), 0, window_suppressions=0,
+    ))
+    assert b"target_bits" not in quiet and b"modules_filled" not in quiet
+    assert parse_status(quiet).target_bits is None
+
+    healthy = render_status(RuntimeStatus(
+        SESSION, 42, CE_SHA, "b" * 64, "d" * 64, 1234, True, "game.exe", 555, (), (), 0,
+        window_suppressions=0, target_bits=64, modules_filled=7,
+    ))
+    with pytest.raises(ValueError, match="target word size is invalid"):
+        parse_status(healthy.replace(b"target_bits\t64", b"target_bits\t16"))
+    with pytest.raises(ValueError):
+        parse_status(healthy.replace(b"modules_filled\t7", b"modules_filled\t5000"))
+    with pytest.raises(ValueError, match="filled module count is too large"):
+        render_status(RuntimeStatus(
+            SESSION, 42, CE_SHA, "b" * 64, "d" * 64, 1234, True, "game.exe", 555, (), (), 0,
+            window_suppressions=0, target_bits=32, modules_filled=5000,
+        ))
+
+
 def test_a_bridge_that_reached_no_conclusion_says_nothing_about_the_capability():
     rendered = render_status(RuntimeStatus(
         SESSION, 42, CE_SHA, "b" * 64, "d" * 64, 1234, True, "game.exe", 555, (), (), 0,

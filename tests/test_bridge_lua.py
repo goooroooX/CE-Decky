@@ -3890,3 +3890,207 @@ def test_a_record_that_becomes_unreadable_mid_quiesce_is_not_already_off(tmp_pat
     assert "put_down=1" in value
     assert "unsettled=6" in value
     assert "deactivated 6" not in run.stdout
+
+
+# -- A 32-bit game's modules -------------------------------------------------
+#
+# Cheat Engine lists a game's modules with one Toolhelp snapshot, and the Wine
+# in Proton 10 and 11 answers it with nothing for a 32-bit game, so every
+# `game.exe+offset` of one is dead there. The bridge fills in what Cheat Engine
+# cannot resolve from Wine's psapi, and only that.
+
+WOW64_MODULES = [
+    {"name": "game.exe", "base": 0x400000, "size": 0x820000},
+    {"name": "kernel32.dll", "base": 0x7BE90000, "size": 0x68000},
+    {"name": "engine.dll", "base": 0x10000000, "size": 0x200000},
+]
+
+
+def _wow64(**extra: object) -> dict[str, object]:
+    return {
+        "target_process": "game.exe",
+        "target_pid": 4321,
+        "target_bits": 32,
+        "psapi": True,
+        "psapi_modules": WOW64_MODULES,
+        **extra,
+    }
+
+
+def _module_fill(run: BridgeRun) -> dict[str, object]:
+    line = next(line for line in run.stdout.splitlines() if line.startswith("#MODULEFILL#\t"))
+    names, registers, unregisters, allocations, frees, enumerations, list_filter, reinterprets = line.split("\t")[1:]
+    return {
+        "registered": names, "registers": int(registers), "unregisters": int(unregisters),
+        "allocations": int(allocations), "frees": int(frees), "enumerations": int(enumerations),
+        "filter": list_filter, "reinterprets": int(reinterprets),
+    }
+
+
+def _events(run: BridgeRun) -> list[str]:
+    return [line.split("\t", 1)[1] for line in run.stdout.splitlines() if line.startswith("#EVENT#\t")]
+
+
+def test_a_32_bit_game_cheat_engine_cannot_list_is_filled_before_startup_reads_a_record(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(startup=(StartupAction(record_id=1, kind="active", value="1", path=()),)),
+        scenario=_wow64(
+            records={1: {"active": False, "address": "game.exe+3AF8EC"}, 2: {"address": "engine.dll+10"}},
+            record_order=[1, 2],
+            steps=[{"ticks": 200}],
+        ),
+    )
+    status = run.status()
+    assert status.attached is True
+    assert (status.target_bits, status.modules_from_ce, status.modules_filled) == (32, 0, 3)
+    assert status.module_fill_error is None
+    fill = _module_fill(run)
+    assert fill["registered"] == "engine.dll,game.exe,kernel32.dll"
+    # The 32-bit half only, one allocation freed again, one registration, and
+    # no second enumeration in a session where every record then resolves.
+    assert fill["filter"] == "1"
+    assert (fill["allocations"], fill["frees"], fill["enumerations"], fill["registers"]) == (1, 1, 1, 1)
+    assert fill["reinterprets"] == 2
+    events = _events(run)
+    # Auto-load switches the record on only after its address can resolve.
+    assert events.index("register") < events.index("reinterpret 1") < events.index("activate 1")
+
+
+def test_cheat_engine_keeps_every_name_it_resolves_and_only_the_gaps_are_filled(tmp_path: Path):
+    # The new WoW64 shape: Cheat Engine lists the main program and none of the
+    # 32-bit DLLs, so finding the program is not finding everything.
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(ce_module_bases={"game.exe": 0x400000}, steps=[{"ticks": 3}]),
+    )
+    status = run.status()
+    assert (status.modules_from_ce, status.modules_filled) == (1, 2)
+    assert _module_fill(run)["registered"] == "engine.dll,kernel32.dll"
+
+
+def test_a_32_bit_game_cheat_engine_lists_whole_registers_nothing(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(
+            ce_module_bases={"game.exe": 0x400000, "kernel32.dll": 0x7BE90000, "engine.dll": 0x10000000},
+            records={1: {"address": "game.exe+10"}},
+            record_order=[1],
+            steps=[{"ticks": 3}],
+        ),
+    )
+    status = run.status()
+    assert (status.modules_from_ce, status.modules_filled, status.module_fill_error) == (3, 0, None)
+    fill = _module_fill(run)
+    assert (fill["registered"], fill["registers"], fill["reinterprets"]) == ("", 0, 0)
+    assert fill["allocations"] == fill["frees"] == 1
+
+
+def test_a_64_bit_game_takes_no_new_path_at_all(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(target_bits=64, records={1: {"address": "game.exe+10"}}, record_order=[1], steps=[{"ticks": 3}]),
+    )
+    status = run.status()
+    assert status.target_bits == 64
+    assert status.modules_filled is None and status.module_fill_error is None
+    fill = _module_fill(run)
+    assert (fill["allocations"], fill["enumerations"], fill["registers"], fill["reinterprets"]) == (0, 0, 0, 0)
+
+
+def test_a_cheat_engine_that_cannot_say_the_word_size_is_left_exactly_as_it_was(tmp_path: Path):
+    scenario = _wow64(steps=[{"ticks": 3}])
+    del scenario["target_bits"]
+    run = _run(tmp_path, descriptor=_descriptor(), scenario=scenario)
+    status = run.status()
+    assert status.target_bits is None and status.modules_filled is None
+    assert b"target_bits" not in (run.status_bytes or b"")
+    assert _module_fill(run)["allocations"] == 0
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason", "allocated"),
+    [
+        ({"psapi_forwarded": "VirtualAlloc"}, "forwarded export", 0),
+        ({"psapi_missing_export": "K32GetModuleInformation"}, "not exported", 0),
+        ({"psapi_alloc_fails": True}, "VirtualAlloc returned no memory", 1),
+        ({"psapi_enum_refused": True}, "EnumProcessModulesEx refused", 1),
+        ({"psapi_needed": 8 * 1025}, "more modules than this reads", 1),
+        ({"psapi_modules": [WOW64_MODULES[2], WOW64_MODULES[0]]}, "the first module is not game.exe", 1),
+        ({"target_image_size": 0x1000}, "size disagrees with its header", 1),
+        ({"target_machine": 0x64}, "not a 32-bit image", 1),
+    ],
+)
+def test_a_module_list_that_cannot_be_proven_is_refused_whole_and_its_memory_freed(
+    tmp_path: Path, extra: dict[str, object], reason: str, allocated: int,
+):
+    run = _run(tmp_path, descriptor=_descriptor(), scenario=_wow64(steps=[{"ticks": 3}], **extra))
+    status = run.status()
+    assert status.attached is True
+    assert status.modules_filled is None
+    assert reason in (status.module_fill_error or "")
+    fill = _module_fill(run)
+    assert (fill["registered"], fill["registers"], fill["reinterprets"]) == ("", 0, 0)
+    assert fill["allocations"] == allocated
+    # Whatever was allocated was given back, on the path that refused too.
+    assert fill["frees"] == (allocated if not extra.get("psapi_alloc_fails") else 0)
+
+
+def test_a_symbol_list_cheat_engine_will_not_register_is_reported_and_nothing_is_left(tmp_path: Path):
+    run = _run(tmp_path, descriptor=_descriptor(), scenario=_wow64(symbol_register_error=True, steps=[{"ticks": 3}]))
+    status = run.status()
+    assert status.modules_filled == 0
+    assert "register refused" in (status.module_fill_error or "")
+    assert _module_fill(run)["registered"] == ""
+
+
+def test_a_reattach_takes_the_last_games_list_out_before_filling_again(tmp_path: Path):
+    controls = {
+        "control-2.txt": _control(
+            RuntimeCommand(generation=1, kind="retry_attach", value="game.exe", target_pid=4321),
+        )
+    }
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        controls=controls,
+        scenario=_wow64(steps=[{"ticks": 2}, {"control": "control-2.txt", "ticks": 2}]),
+    )
+    assert next(item for item in run.status().results if item.generation == 1).ok is True
+    fill = _module_fill(run)
+    assert (fill["registers"], fill["unregisters"]) == (2, 1)
+    assert fill["registered"] == "engine.dll,game.exe,kernel32.dll"
+
+
+def test_a_module_the_game_loads_after_the_attach_is_filled_when_a_record_names_it(tmp_path: Path):
+    late = {"name": "late.dll", "base": 0x20000000, "size": 0x10000}
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(
+            records={1: {"address": "late.dll+10"}},
+            record_order=[1],
+            steps=[{"ticks": 2}, {"psapi_modules": [*WOW64_MODULES, late], "ticks": 60}],
+        ),
+    )
+    fill = _module_fill(run)
+    assert fill["registered"] == "engine.dll,game.exe,kernel32.dll,late.dll"
+    assert (fill["registers"], fill["unregisters"]) == (2, 1)
+    assert run.status().modules_filled == 4
+
+
+def test_a_module_that_never_loads_stops_being_asked_for(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(records={1: {"address": "never.dll+4"}}, record_order=[1], steps=[{"ticks": 800}]),
+    )
+    fill = _module_fill(run)
+    # The attach, then the bounded refills, and not one more.
+    assert fill["enumerations"] == 1 + 12
+    assert fill["allocations"] == fill["frees"] == 1 + 12
+    # The same answer each time is not registered again.
+    assert fill["registers"] == 1

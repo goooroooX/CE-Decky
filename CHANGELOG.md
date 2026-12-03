@@ -4,6 +4,7 @@ Versions are listed newest first. Entries are concise summaries of notable outco
 
 ## 0.9.37 — 2026-12-03
 
+- [Fixed] Addresses relative to a 32-bit game's modules now work. Cheat Engine could not list a 32-bit game's modules under Proton 10 and 11, so every address written as `game.exe+offset`, every `aobscanmodule` and every module symbol in a table for one read blank and switched itself back off, while the same table worked on Windows. The bridge now asks Wine for the modules Cheat Engine cannot find and gives Cheat Engine those alone, before Auto-load runs; 64-bit games are untouched, and a support bundle now says how many were filled in.
 - [Changed] The package names the repository it is published from, so a third-party plugin listing can match an installed copy to its releases and offer its updates.
 
 ## 0.9.36 — 2026-11-29

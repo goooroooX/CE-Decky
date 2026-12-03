@@ -4388,6 +4388,14 @@ class PluginService:
             "focus_reason": status.get("focus_reason"),
             "restore_capability": status.get("restore_capability"),
             "restore_error": status.get("restore_error"),
+            # Whether a 32-bit game's modules had to be filled in from Wine's
+            # psapi because Cheat Engine could not list them, and why a fill
+            # stopped. Every `game.exe+offset` of such a game turns on this, and
+            # a report about one cannot be answered without it.
+            "target_bits": status.get("target_bits"),
+            "modules_from_ce": status.get("modules_from_ce"),
+            "modules_filled": status.get("modules_filled"),
+            "module_fill_error": status.get("module_fill_error"),
             "stale_reason": envelope.get("session_stale_reason"),
             "state_reason": envelope.get("session_state_reason"),
             "terminal_reason": envelope.get("terminal_reason"),
@@ -4405,7 +4413,8 @@ class PluginService:
                 "table_load", "table_load_route", "table_load_error", "bridge_phase", "startup_state", "window_suppressions", "unsuppressed_sweeps", "window_over_game",
                 "dialogs_dismissed", "last_dialog", "minimized_query", "game_restores", "game_activations",
                 "focus_capability", "focus_error", "startup_active_ids", "focus_discovery_attempts", "focus_candidates", "focus_attempts", "focus_successes", "focus_reason",
-                "restore_capability", "restore_error", "stale_reason",
+                "restore_capability", "restore_error",
+                "target_bits", "modules_from_ce", "modules_filled", "module_fill_error", "stale_reason",
                 "state_reason", "terminal_reason", "status_unreadable",
                 "last_failure_record", "last_failure", "last_failure_code",
             )
