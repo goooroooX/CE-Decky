@@ -67,6 +67,39 @@ local function write_all(path, data)
   return true
 end
 
+-- The module names an address expression carries: a quoted name whole, an
+-- unquoted one up to Cheat Engine's operators, `.exe`/`.dll` only.
+local function module_names(text)
+  local names, seen = {}, {}
+  if type(text) ~= "string" then return names end
+  local function add(name)
+    local key = string.lower(name)
+    if not seen[key] and (key:sub(-4) == ".exe" or key:sub(-4) == ".dll") then
+      seen[key] = true
+      names[#names + 1] = name
+    end
+  end
+  for quoted in text:gmatch('"([^"]+)"') do add(quoted) end
+  for token in (text:gsub('"[^"]*"', " ")):gmatch("[^%s%+%*%[%]%(%),]+") do
+    local key = string.lower(token)
+    local cut = key:find("%.exe%-") or key:find("%.dll%-")
+    add(cut and token:sub(1, cut + 3) or token)
+  end
+  return names
+end
+
+-- Where a record's address resolves, as Cheat Engine would say: 0 while any
+-- module it names cannot be found, which an explicit `current_address` overrides.
+local function current_address(definition)
+  if definition.current_address ~= nil then return definition.current_address end
+  local names = module_names(definition.address)
+  if #names == 0 then return 0x1000 end
+  for _, name in ipairs(names) do
+    if not state.resolve_module(name) then return 0 end
+  end
+  return state.resolve_module(names[1])
+end
+
 local function record_proxy(definition)
   local backing = {
     ID = definition.id,
@@ -137,11 +170,7 @@ local function record_proxy(definition)
       -- while a module it names cannot be found: `game.exe+10` on a 32-bit game
       -- whose modules Cheat Engine could not list.
       if key == "Address" then return definition.address or "" end
-      if key == "CurrentAddress" then
-        local module = definition.address and definition.address:match("([%w_%.%-]+%.[dDeE][lLxX][lLeE])")
-        if module then return state.resolve_module(module) or 0 end
-        return definition.current_address or 0x1000
-      end
+      if key == "CurrentAddress" then return current_address(definition) end
       if key == "reinterpret" then
         return function()
           state.events[#state.events + 1] = "reinterpret " .. tostring(definition.id)
@@ -165,6 +194,9 @@ local function record_proxy(definition)
         -- A record that never settles is a real Cheat Engine outcome: the
         -- bridge must report it as a failure, not as a successful write.
         if definition.activation_never_settles then return end
+        -- An ordinary record whose address resolved to nothing has nothing to
+        -- freeze, and Cheat Engine leaves it off.
+        if value and not definition.script and definition.address and current_address(definition) == 0 then return end
         -- A record Cheat Engine takes its time switching on and puts down at
         -- once, which is an ordinary shape: the enable compiles and allocates,
         -- the disable writes the original bytes back.
@@ -748,7 +780,7 @@ function stub.install(scenario)
     elseif offset == 0x5200 then
       state.psapi_calls = state.psapi_calls + 1
       state.psapi_filter = args[5]
-      if scenario.psapi_enum_refused then return true, 0 end
+      if scenario.psapi_enum_refused or state.psapi_enum_refused then return true, 0 end
       local modules = state.psapi_modules or {}
       heap32(args[4], scenario.psapi_needed or 8 * #modules)
       for index, module in ipairs(modules) do
@@ -1249,6 +1281,14 @@ function stub.report()
     tostring(state.allocations) .. "\t" .. tostring(state.frees) .. "\t" ..
     tostring(state.psapi_calls) .. "\t" .. tostring(state.psapi_filter) .. "\t" ..
     tostring(state.reinterpreted)
+  local bases = {}
+  for list in pairs(state.registered_lists or {}) do
+    for _, module in ipairs(list.modules) do
+      bases[#bases + 1] = string.lower(module.name) .. "@" .. string.format("%X", module.base)
+    end
+  end
+  table.sort(bases)
+  lines[#lines + 1] = "#MODULEBASES#\t" .. table.concat(bases, ",")
   for _, event in ipairs(state.events or {}) do lines[#lines + 1] = "#EVENT#\t" .. event end
   for _, id in ipairs(state.deactivations or {}) do
     lines[#lines + 1] = "deactivated " .. tostring(id)

@@ -3947,10 +3947,12 @@ def test_a_32_bit_game_cheat_engine_cannot_list_is_filled_before_startup_reads_a
     assert status.module_fill_error is None
     fill = _module_fill(run)
     assert fill["registered"] == "engine.dll,game.exe,kernel32.dll"
-    # The 32-bit half only, one allocation freed again, one registration, and
-    # no second enumeration in a session where every record then resolves.
+    # The 32-bit half only, every allocation freed again, and one registration:
+    # the list is checked against the game every few seconds and, unchanged,
+    # never registered again.
     assert fill["filter"] == "1"
-    assert (fill["allocations"], fill["frees"], fill["enumerations"], fill["registers"]) == (1, 1, 1, 1)
+    assert fill["allocations"] == fill["frees"] == fill["enumerations"] > 1
+    assert (fill["registers"], fill["unregisters"]) == (1, 0)
     assert fill["reinterprets"] == 2
     events = _events(run)
     # Auto-load switches the record on only after its address can resolve.
@@ -4082,18 +4084,20 @@ def test_a_module_the_game_loads_after_the_attach_is_filled_when_a_record_names_
     assert run.status().modules_filled == 4
 
 
-def test_a_module_that_never_loads_stops_being_asked_for(tmp_path: Path):
+def test_a_session_that_filled_nothing_in_asks_again_only_a_bounded_number_of_times(tmp_path: Path):
+    # Cheat Engine took no list, so this session has none to keep right and
+    # falls back to asking for a record that names a module nothing resolves.
     run = _run(
         tmp_path,
         descriptor=_descriptor(),
-        scenario=_wow64(records={1: {"address": "never.dll+4"}}, record_order=[1], steps=[{"ticks": 800}]),
+        scenario=_wow64(symbol_register_error=True, records={1: {"address": "never.dll+4"}}, record_order=[1],
+                        steps=[{"ticks": 800}]),
     )
     fill = _module_fill(run)
     # The attach, then the bounded refills, and not one more.
     assert fill["enumerations"] == 1 + 12
     assert fill["allocations"] == fill["frees"] == 1 + 12
-    # The same answer each time is not registered again.
-    assert fill["registers"] == 1
+    assert fill["registers"] == 0
 
 
 # -- A refusal whose address resolved to nothing -----------------------------
@@ -4228,3 +4232,192 @@ def test_a_list_that_agrees_with_cheat_engine_says_nothing_about_differing(tmp_p
     )
     assert run.status().modules_differing is None
     assert b"modules_differing" not in (run.status_bytes or b"")
+
+
+# -- Keeping a filled list right ---------------------------------------------
+
+
+def _bases(run: BridgeRun) -> str:
+    return next(line for line in run.stdout.splitlines() if line.startswith("#MODULEBASES#\t")).split("\t", 1)[1]
+
+
+def test_a_dll_the_game_unloads_leaves_the_list_and_its_records_read_nothing(tmp_path: Path):
+    # Nothing is unresolved before the unload, which is exactly the session the
+    # record-driven refill never looked at again.
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(
+            records={1: {"address": "engine.dll+10"}}, record_order=[1],
+            steps=[{"ticks": 3}, {"psapi_modules": WOW64_MODULES[:2], "ticks": 30}],
+        ),
+    )
+    assert _module_fill(run)["registered"] == "game.exe,kernel32.dll"
+    assert "engine.dll" not in _bases(run)
+    assert run.status().modules_filled == 2
+
+
+def test_a_dll_reloaded_at_another_base_is_found_where_it_is_now(tmp_path: Path):
+    moved = [*WOW64_MODULES[:2], {"name": "engine.dll", "base": 0x30000000, "size": 0x200000}]
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(steps=[{"ticks": 3}, {"psapi_modules": moved, "ticks": 30}]),
+    )
+    assert "engine.dll@30000000" in _bases(run)
+    assert "engine.dll@10000000" not in _bases(run)
+    fill = _module_fill(run)
+    assert (fill["registers"], fill["unregisters"]) == (2, 1)
+
+
+def test_a_list_that_cannot_be_read_again_after_a_change_is_taken_out(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(
+            records={1: {"address": "engine.dll+10"}}, record_order=[1],
+            steps=[{"ticks": 3}, {"psapi_modules": WOW64_MODULES[:2], "psapi_enum_refused": True, "ticks": 30}],
+        ),
+    )
+    assert _module_fill(run)["registered"] == ""
+    status = run.status()
+    assert status.modules_filled == 0
+    assert "revalidation: EnumProcessModulesEx refused" in (status.module_fill_error or "")
+
+
+def test_a_list_cheat_engine_will_not_take_again_is_dropped_when_a_module_in_it_moved(tmp_path: Path):
+    moved = [*WOW64_MODULES[:2], {"name": "engine.dll", "base": 0x30000000, "size": 0x200000}]
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(symbol_register_refuses_after=1, steps=[{"ticks": 3}, {"psapi_modules": moved, "ticks": 30}]),
+    )
+    # Keeping it would leave engine.dll pointing where it no longer is.
+    assert _module_fill(run)["registered"] == ""
+    assert "register refused" in (run.status().module_fill_error or "")
+
+
+def test_a_dll_only_a_script_names_is_filled_in_when_it_loads(tmp_path: Path):
+    late = {"name": "late.dll", "base": 0x20000000, "size": 0x10000}
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(
+            records={10: {"script": "[ENABLE]\naobscanmodule(x,late.dll,90 90)\n[DISABLE]\n"}}, record_order=[10],
+            steps=[{"ticks": 3}, {"psapi_modules": [*WOW64_MODULES, late], "ticks": 30}],
+        ),
+    )
+    assert "late.dll" in _module_fill(run)["registered"]
+
+
+def test_auto_load_waits_briefly_for_a_dll_the_game_loads_after_the_attach(tmp_path: Path):
+    late = {"name": "late.dll", "base": 0x20000000, "size": 0x10000}
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(startup=(StartupAction(record_id=1, kind="active", value="1", path=()),)),
+        scenario=_wow64(
+            records={1: {"active": False, "address": "late.dll+10"}}, record_order=[1],
+            steps=[{"ticks": 4}, {"psapi_modules": [*WOW64_MODULES, late], "ticks": 20}],
+        ),
+    )
+    startup = next(item for item in run.status().results if item.generation == 0 and item.record_id == 1)
+    assert startup.ok is True and startup.active is True
+    events = _events(run)
+    # Not tried and replayed: the one activation comes after the list that has it.
+    assert events.count("activate 1") == 1
+    assert len([event for event in events if event == "register"]) == 2
+    assert max(i for i, event in enumerate(events) if event == "register") < events.index("activate 1")
+
+
+def test_auto_load_does_not_wait_long_for_a_dll_that_never_loads(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(startup=(StartupAction(record_id=1, kind="active", value="1", path=()),)),
+        scenario=_wow64(records={1: {"active": False, "address": "never.dll+10"}}, record_order=[1], steps=[{"ticks": 40}]),
+    )
+    startup = next(item for item in run.status().results if item.generation == 0 and item.record_id == 1)
+    assert startup.ok is False
+    assert startup.error_code == "address_unresolved"
+    assert "never.dll" in (startup.error or "")
+
+
+def test_a_press_after_a_dll_arrives_finds_it_without_waiting_for_the_next_check(tmp_path: Path):
+    late = {"name": "late.dll", "base": 0x20000000, "size": 0x10000}
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        controls={"control-2.txt": _control(RuntimeCommand(1, "set_active", 1, "1"))},
+        scenario=_wow64(
+            records={1: {"active": False, "address": "late.dll+10"}}, record_order=[1],
+            steps=[{"ticks": 2}, {"psapi_modules": [*WOW64_MODULES, late], "control": "control-2.txt", "ticks": 4}],
+        ),
+    )
+    pressed = next(item for item in run.status().results if item.generation == 1)
+    assert pressed.ok is True and pressed.active is True
+    events = _events(run)
+    assert max(i for i, event in enumerate(events) if event == "register") < events.index("activate 1")
+
+
+def test_a_64_bit_game_is_never_polled(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(target_bits=64, records={1: {"address": "engine.dll+10"}}, record_order=[1], steps=[{"ticks": 200}]),
+    )
+    fill = _module_fill(run)
+    assert (fill["allocations"], fill["enumerations"], fill["registers"]) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("address", "error"),
+    [
+        ('"Game Name.exe"+10', "Cheat Engine could not find Game Name.exe in the running game, so it cannot reach this cheat's address"),
+        ('"\u30b2\u30fc\u30e0.dll"+4', "Cheat Engine could not find \u30b2\u30fc\u30e0.dll in the running game, so it cannot reach this cheat's address"),
+        ("game.exe-10", "Cheat Engine could not find game.exe in the running game, so it cannot reach this cheat's address"),
+        # Two modules: which one is missing is not guessed.
+        ('"a.dll"+[b.dll+4]', "Cheat Engine could not work out this cheat's address in the running game"),
+    ],
+)
+def test_the_module_a_refusal_names_is_the_whole_name_and_only_one(tmp_path: Path, address: str, error: str):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario={
+            "target_process": "game.exe", "target_pid": 4321,
+            "records": {5: {"active": False, "address": address}},
+            "steps": [{"ticks": 4}],
+        },
+        controls={"control.txt": _control(RuntimeCommand(1, "set_active", 5, "1"))},
+    )
+    refused = _refused(run, 5)
+    assert (refused.error_code, refused.error) == ("address_unresolved", error)
+
+
+def test_a_null_pointer_through_a_module_that_resolves_names_no_module(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario={
+            "target_process": "game.exe", "target_pid": 4321,
+            "ce_module_bases": {"game.exe": 0x400000},
+            "records": {5: {"active": False, "address": "[game.exe+10]+4", "current_address": 0, "activation_never_settles": True}},
+            "steps": [{"ticks": 4}],
+        },
+        controls={"control.txt": _control(RuntimeCommand(1, "set_active", 5, "1"))},
+    )
+    assert _refused(run, 5).error == "Cheat Engine could not work out this cheat's address in the running game"
+
+
+def test_a_stop_in_progress_is_never_interrupted_by_a_module_check(tmp_path: Path):
+    # The game unloads a DLL while the stop puts records down; the list the
+    # scripts' [DISABLE] sections resolve through stays until the stop is done.
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        controls={"control-2.txt": _control(RuntimeCommand(1, "quiesce"))},
+        scenario=_wow64(
+            records={1: {"active": True, "address": "engine.dll+10", "restore_never_settles": True}}, record_order=[1],
+            steps=[{"ticks": 3}, {"control": "control-2.txt", "ticks": 1}, {"psapi_modules": WOW64_MODULES[:2], "ticks": 30}],
+        ),
+    )
+    assert "engine.dll" in _module_fill(run)["registered"]

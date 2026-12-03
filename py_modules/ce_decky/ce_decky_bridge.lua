@@ -35,6 +35,10 @@ local MAX_STARTUP_ACTIONS = 2048
 -- build a script's children, short enough that a record which is simply absent
 -- reports its exact ID instead of retrying for the whole session.
 local MAX_STARTUP_WAIT_TICKS = 40
+-- Ticks all of startup may spend waiting for a module an action names to load,
+-- and how often the filled list is checked meanwhile.
+local MAX_STARTUP_MODULE_WAIT_TICKS = 20
+local STARTUP_MODULE_CHECK_MS = 1000
 -- What one quiesce may walk and put down. A real table's address list is tens
 -- of records and a few levels deep; these are bounds on a list built to be one,
 -- and a walk that meets either stops rather than running the timer out.
@@ -739,6 +743,13 @@ local state = {
   module_symbols = nil,
   module_refills = 0,
   last_module_refill_tick = 0,
+  -- Whether this attach filled modules in, and so has a list to keep right;
+  -- the module handles that list was made from; when they were last compared;
+  -- and how long startup has waited for a module in all.
+  module_watch = false,
+  module_handles = nil,
+  last_module_check_tick = 0,
+  startup_module_waits = 0,
   last_generation = -1,
   last_attach_tick = 0,
   last_status_tick = 0,
@@ -782,6 +793,11 @@ end
 -- every one after it, fills in a 32-bit game's modules before anything reads a
 -- record or starts one.
 local fillModulesAfterAttach = nil
+-- Also filled in below. Before a record is switched or written in a session
+-- that filled modules in, the list is checked against the game's own; and a
+-- startup action that names a module nothing resolves yet may wait for it.
+local modulesBeforeActivation = nil
+local startupModuleWaitNeeded = nil
 
 local function tryAttach(expectedPid)
   local matches = matchingPids(state.target_process)
@@ -911,23 +927,53 @@ local function isScriptRecord(record)
   return scriptOk and type(script) == "string" and script ~= ""
 end
 
+-- The module names a Cheat Engine address expression or script names, each
+-- once, in the spelling first met.
+--
+-- Cheat Engine takes a quoted name whole, spaces and all, and an unquoted one
+-- up to its operators and brackets; a name may be any UTF-8, so nothing here
+-- narrows the characters, only where a name ends. Only names ending in `.exe`
+-- or `.dll` are taken, because those are what a module name is in a table. A
+-- `-offset` straight after the extension is an offset, not part of the name.
+local function moduleNamesIn(text)
+  local names, seen = {}, {}
+  if type(text) ~= "string" then return names end
+  local function add(name)
+    name = name:gsub("^%s+", ""):gsub("%s+$", "")
+    local key = string.lower(name)
+    if name ~= "" and not seen[key] and (key:sub(-4) == ".exe" or key:sub(-4) == ".dll") then
+      seen[key] = true
+      names[#names + 1] = name
+    end
+  end
+  for quoted in text:gmatch('"([^"\n]+)"') do add(quoted) end
+  local unquoted = text:gsub('"[^"\n]*"', " ")
+  for token in unquoted:gmatch("[^%s%+%*%[%]%(%),:;<>=]+") do
+    local key = string.lower(token)
+    local cut = key:find("%.exe%-") or key:find("%.dll%-")
+    add(cut and token:sub(1, cut + 3) or token)
+  end
+  return names
+end
+
 -- What a refused switch-on of an ordinary record is, when its own address is
 -- what failed: Cheat Engine resolved it to nothing, so there was never anything
 -- to freeze or write. That is not a pattern this build lacks, and the table is
--- not told it was written for another one. A module the address names and
--- Cheat Engine cannot find is said by name; anything else is said without a
--- guess at why, because a pointer that read null is not a missing module.
+-- not told it was written for another one. The module is said by name only
+-- when the address names exactly one and Cheat Engine cannot find it; two
+-- names, none, or one that resolves is said without a guess at why, because a
+-- pointer that read null is not a missing module.
 local function unresolvedAddressRefusal(recordId)
   if recordId == nil then return nil end
   local record = memoryRecord(recordId)
   if record == nil or isScriptRecord(record) then return nil end
   local ok, current, address = pcall(function() return record.CurrentAddress, record.Address end)
   if not ok or current ~= 0 then return nil end
-  local module = type(address) == "string" and address:match("([%w_%.%-]+%.[dDeE][lLxX][lLeE])") or nil
-  if module ~= nil and type(getAddressSafe) == "function" then
-    local found, at = pcall(getAddressSafe, '"' .. module .. '"')
+  local names = moduleNamesIn(address)
+  if #names == 1 and type(getAddressSafe) == "function" then
+    local found, at = pcall(getAddressSafe, '"' .. names[1] .. '"')
     if not (found and type(at) == "number" and at ~= 0) then
-      return "Cheat Engine could not find " .. module .. " in the running game, so it cannot reach this cheat's address"
+      return "Cheat Engine could not find " .. names[1] .. " in the running game, so it cannot reach this cheat's address"
     end
   end
   return "Cheat Engine could not work out this cheat's address in the running game"
@@ -1208,6 +1254,20 @@ local function applyStartup()
         state.startup_failed = true
       end
       return
+    end
+    -- In a session that filled modules in, the list is checked before each
+    -- action, at most once a second, and an action whose address or script
+    -- names a module nothing resolves yet waits for it - for a few seconds in
+    -- all across startup, so a DLL the game loads just after the attach is in
+    -- before Auto-load reaches it, and one that never loads only delays it.
+    -- Nothing is replayed: an action that waits has not been tried.
+    if modulesBeforeActivation ~= nil then pcall(modulesBeforeActivation, STARTUP_MODULE_CHECK_MS) end
+    if startupModuleWaitNeeded ~= nil and state.startup_module_waits < MAX_STARTUP_MODULE_WAIT_TICKS then
+      local waitOk, waitNeeded = pcall(startupModuleWaitNeeded, record)
+      if waitOk and waitNeeded then
+        state.startup_module_waits = state.startup_module_waits + 1
+        return
+      end
     end
     state.startup_resolved[index] = record
     state.startup_snapshots[index] = { active = active, value = value }
@@ -1681,6 +1741,9 @@ local function executeCommand(command)
   elseif command.kind == "set_value" then
     state.focus_sweeps_left = ACTIVATION_ATTEMPTS
     state.focus_pending_handle = nil
+    -- A press, so every one is checked: a DLL that arrived or moved since the
+    -- last check is the one this press would otherwise miss.
+    if modulesBeforeActivation ~= nil then pcall(modulesBeforeActivation, 0) end
     local ok, message = pcall(function() record.Value = command.value end)
     local active, value, readErr = recordSnapshot(record)
     if ok and not readErr then result(command.generation, command.record_id, true, active, value, nil)
@@ -1688,6 +1751,7 @@ local function executeCommand(command)
   elseif command.kind == "set_active" then
     state.focus_sweeps_left = ACTIVATION_ATTEMPTS
     state.focus_pending_handle = nil
+    if modulesBeforeActivation ~= nil then pcall(modulesBeforeActivation, 0) end
     local desired = command.value == "1"
     local ok, message = pcall(function() record.Active = desired end)
     local processing, asyncErr = recordAsyncProcessing(record)
@@ -2372,6 +2436,9 @@ do
   -- never asks again at all.
   local MODULE_REFILL_MS = 10000
   local MAX_MODULE_REFILLS = 12
+  -- While a filled list stands, how often the game's module set is compared
+  -- with the one it was made from: three local calls when nothing moved.
+  local MODULE_REVALIDATE_MS = 3000
 
   -- A BOOL or a DWORD out of the return register, whose upper half is not part of it.
   local function localCallU32(address, ...)
@@ -2462,44 +2529,81 @@ do
     return true
   end
 
-  -- Every 32-bit module of the attached game, from Wine's psapi, or nil and why.
-  --
-  -- Read whole or refused whole: a list that ran past what this reads, a module
-  -- whose name or extent could not be read, or a first module that is not the
-  -- program this session attached to is not a list of this game's modules.
-  local function psapiModules(handle)
+  -- The psapi exports, read out of Cheat Engine's own `kernelbase.dll` image,
+  -- or nil and why. The image route only: Cheat Engine's symbol table for its
+  -- own process is empty inside a game's Wine session, so it could only ever
+  -- add a second, unproven way of reaching the same address.
+  local function psapiCalls()
     local calls = {}
     for _, symbol in ipairs({
       "kernelbase.VirtualAlloc", "kernelbase.VirtualFree", "kernelbase.K32EnumProcessModulesEx",
       "kernelbase.K32GetModuleBaseNameW", "kernelbase.K32GetModuleFileNameExW", "kernelbase.K32GetModuleInformation",
     }) do
-      -- The image route only. Cheat Engine's symbol table for its own process is
-      -- empty inside a game's Wine session, so it could only ever add a second,
-      -- unproven way of reaching the same address.
       local address, why = imageExportAddress(symbol)
       if address == nil then return nil, why or ("image " .. symbol .. ": unresolved") end
       calls[symbol] = address
     end
+    return calls
+  end
+
+  -- `body(calls, buffer)` with one buffer of Cheat Engine's own memory, freed on
+  -- every path, including an error from inside `body`.
+  local function withPsapiBuffer(body)
+    local calls, callsWhy = psapiCalls()
+    if calls == nil then return nil, callsWhy end
     local ok, buffer = pcall(executeCodeLocalEx, calls["kernelbase.VirtualAlloc"], 0,
       MODULE_FILL_BUFFER_BYTES, MEM_COMMIT_RESERVE, PAGE_READWRITE)
     if not ok then return nil, "VirtualAlloc: " .. tostring(buffer) end
     if type(buffer) ~= "number" or buffer <= 0 or buffer ~= math.floor(buffer) then
       return nil, "VirtualAlloc returned no memory"
     end
-    local listed, why = (function()
-      local enumerated, enumerateWhy = localCallU32(calls["kernelbase.K32EnumProcessModulesEx"], handle,
-        buffer + MODULE_FILL_HANDLES, MODULE_FILL_HANDLE_BYTES, buffer + MODULE_FILL_NEEDED, PSAPI_LIST_MODULES_32BIT)
-      if enumerated == nil then return nil, "EnumProcessModulesEx: " .. enumerateWhy end
-      if enumerated == 0 then return nil, "EnumProcessModulesEx refused" end
-      local needed = readLocalU32(buffer + MODULE_FILL_NEEDED)
-      if needed == nil or needed == 0 or needed % 8 ~= 0 then return nil, "EnumProcessModulesEx listed nothing" end
-      if needed > MODULE_FILL_HANDLE_BYTES then return nil, "the game has more modules than this reads" end
+    local ran, answer, why = pcall(body, calls, buffer)
+    pcall(executeCodeLocalEx, calls["kernelbase.VirtualFree"], buffer, 0, MEM_RELEASE)
+    if not ran then return nil, "psapi: " .. tostring(answer) end
+    return answer, why
+  end
+
+  -- The 32-bit half's module handles, read whole or refused whole. A handle is
+  -- the module's base, so this alone says whether anything was loaded,
+  -- unloaded or moved since the last reading.
+  local function listHandles(calls, buffer, handle)
+    local enumerated, enumerateWhy = localCallU32(calls["kernelbase.K32EnumProcessModulesEx"], handle,
+      buffer + MODULE_FILL_HANDLES, MODULE_FILL_HANDLE_BYTES, buffer + MODULE_FILL_NEEDED, PSAPI_LIST_MODULES_32BIT)
+    if enumerated == nil then return nil, "EnumProcessModulesEx: " .. enumerateWhy end
+    if enumerated == 0 then return nil, "EnumProcessModulesEx refused" end
+    local needed = readLocalU32(buffer + MODULE_FILL_NEEDED)
+    if needed == nil or needed == 0 or needed % 8 ~= 0 then return nil, "EnumProcessModulesEx listed nothing" end
+    if needed > MODULE_FILL_HANDLE_BYTES then return nil, "the game has more modules than this reads" end
+    local handles = {}
+    -- Integers throughout: Cheat Engine guesses a local call's parameter types,
+    -- and a fractional-typed number is passed as a floating-point one.
+    for index = 0, math.floor(needed / 8) - 1 do
+      local handleOfModule = readLocalLow32(buffer + MODULE_FILL_HANDLES + 8 * index)
+      if handleOfModule == nil or handleOfModule == 0 then return nil, "an unreadable module handle" end
+      handles[#handles + 1] = handleOfModule
+    end
+    return handles
+  end
+
+  local function handleSignature(handles)
+    local sorted = {}
+    for index, handleOfModule in ipairs(handles) do sorted[index] = handleOfModule end
+    table.sort(sorted)
+    for index, handleOfModule in ipairs(sorted) do sorted[index] = string.format("%X", handleOfModule) end
+    return table.concat(sorted, ",")
+  end
+
+  -- Every 32-bit module of the attached game, from Wine's psapi, or nil and why.
+  --
+  -- Read whole or refused whole: a list that ran past what this reads, a module
+  -- whose name or extent could not be read, or a first module that is not the
+  -- program this session attached to is not a list of this game's modules.
+  local function psapiModules(handle)
+    return withPsapiBuffer(function(calls, buffer)
+      local handles, handlesWhy = listHandles(calls, buffer, handle)
+      if handles == nil then return nil, handlesWhy end
       local modules = {}
-      -- Integers throughout: Cheat Engine guesses a local call's parameter types,
-      -- and a fractional-typed number is passed as a floating-point one.
-      for index = 0, math.floor(needed / 8) - 1 do
-        local handleOfModule = readLocalLow32(buffer + MODULE_FILL_HANDLES + 8 * index)
-        if handleOfModule == nil or handleOfModule == 0 then return nil, "an unreadable module handle" end
+      for _, handleOfModule in ipairs(handles) do
         local nameLength = localCallU32(calls["kernelbase.K32GetModuleBaseNameW"], handle, handleOfModule,
           buffer + MODULE_FILL_NAME, MODULE_FILL_TEXT_CHARS)
         if nameLength == nil or nameLength == 0 or nameLength >= MODULE_FILL_TEXT_CHARS then
@@ -2528,11 +2632,20 @@ do
       end
       local agrees, disagreement = mainImageAgrees(modules[1].base, modules[1].size)
       if not agrees then return nil, disagreement end
+      -- From the handles themselves, as the cheap check reads them, so the two
+      -- compare like with like whatever a handle is.
+      modules.handles = handleSignature(handles)
       return modules
-    end)()
-    -- Freed on every path, including a refusal from anywhere above.
-    pcall(executeCodeLocalEx, calls["kernelbase.VirtualFree"], buffer, 0, MEM_RELEASE)
-    return listed, why
+    end)
+  end
+
+  -- Only the handle set, for the check that runs while a filled list stands.
+  local function psapiHandleSignature(handle)
+    return withPsapiBuffer(function(calls, buffer)
+      local handles, why = listHandles(calls, buffer, handle)
+      if handles == nil then return nil, why end
+      return handleSignature(handles)
+    end)
   end
 
   -- Take this session's module list back out of Cheat Engine.
@@ -2560,18 +2673,44 @@ do
     end
   end
 
-  -- Whether Cheat Engine resolves this module name for the game by itself.
-  -- Where Cheat Engine resolves this module name for the game by itself, or
-  -- false where it does not.
+  -- A list that can no longer be shown to be right is taken out rather than
+  -- kept: a module that moved or went would otherwise still resolve to where it
+  -- was, and a cheat would read or write whatever is there now. Records then
+  -- read `??` until a list that is right is in again.
+  local function retireModuleSymbols(why)
+    if state.module_symbols ~= nil then
+      takeBackModuleSymbols()
+      state.modules_filled = 0
+      reinterpretRecords()
+    end
+    state.module_handles = nil
+    state.module_fill_error = boundedStatusText(why)
+  end
+
+  -- Where Cheat Engine resolves this module name for the game, or false where
+  -- it does not. Names this session filled in resolve too, through the list.
   local function cheatEngineResolvesModule(name)
     local ok, address = pcall(getAddressSafe, '"' .. name .. '"')
     if ok and type(address) == "number" and address ~= 0 then return address end
     return false
   end
 
+  -- Whether every module the registered list holds is still where it says, in
+  -- this fresh reading.
+  local function stillValid(previous, modules)
+    local fresh = {}
+    for _, module in ipairs(modules) do fresh[string.lower(module.name)] = module end
+    for _, entry in ipairs(previous.entries) do
+      local now = fresh[string.lower(entry.name)]
+      if now == nil or now.base ~= entry.base or now.size ~= entry.size then return false end
+    end
+    return true
+  end
+
   -- Fill in what Cheat Engine cannot resolve for a 32-bit game, once per attach
-  -- and again when a refill asks. `reattached` takes the last game's list out
-  -- first, because its names would otherwise resolve to the last game's bases.
+  -- and again whenever the game's module set changes. `reattached` takes the
+  -- last game's list out first, because its names would otherwise resolve to
+  -- the last game's bases.
   local function fillModules(reattached)
     if reattached then
       takeBackModuleSymbols()
@@ -2581,6 +2720,9 @@ do
       state.modules_differing = nil
       state.module_fill_error = nil
       state.module_refills = 0
+      state.module_watch = false
+      state.module_handles = nil
+      state.startup_module_waits = 0
     end
     if type(targetIs64Bit) ~= "function" then return end
     local bitsOk, is64 = pcall(targetIs64Bit)
@@ -2612,10 +2754,11 @@ do
     end
     local modules, why = psapiModules(handle)
     if modules == nil then
-      -- A refill that fails keeps the list it already has.
-      state.module_fill_error = boundedStatusText(why)
+      -- Nothing here says the list that stands is still right, so it goes.
+      retireModuleSymbols(why)
       return
     end
+    state.module_handles = modules.handles
     local previous = state.module_symbols
     local ours = previous and previous.names or {}
     local missing = {}
@@ -2644,7 +2787,10 @@ do
     signature = table.concat(signature, ";")
     if previous ~= nil and previous.signature == signature then return end
     if #missing == 0 then
-      takeBackModuleSymbols()
+      if previous ~= nil then
+        takeBackModuleSymbols()
+        reinterpretRecords()
+      end
       state.modules_filled = 0
       return
     end
@@ -2655,31 +2801,57 @@ do
       end
       return created
     end)
-    if not built or list == nil then
-      state.module_fill_error = boundedStatusText("symbol list: " .. tostring(list))
-      return
+    local registerWhy = nil
+    if built and list ~= nil then
+      -- The new list in before the old one out: Cheat Engine asks registered
+      -- lists newest first, so the new one answers from the moment it is in.
+      local registered, why = pcall(function() list.register() end)
+      if not registered then registerWhy = "register: " .. tostring(why) end
+    else
+      registerWhy = "symbol list: " .. tostring(list)
     end
-    -- The new list in before the old one out: Cheat Engine asks registered
-    -- lists newest first, so the new one answers from the moment it is in, and
-    -- one it refuses leaves the list that was already working where it was.
-    local registered, registerWhy = pcall(function() list.register() end)
-    if not registered then
-      if previous == nil then state.modules_filled = 0 end
-      state.module_fill_error = boundedStatusText("register: " .. tostring(registerWhy))
+    if registerWhy ~= nil then
+      -- The list already in stays only where every module in it is still where
+      -- it says; otherwise it would point cheats at what moved.
+      if previous ~= nil and stillValid(previous, modules) then
+        state.module_fill_error = boundedStatusText(registerWhy)
+      else
+        retireModuleSymbols(registerWhy)
+        if previous == nil then state.modules_filled = 0 end
+      end
       return
     end
     takeBackModuleSymbols()
     local names = {}
     for _, module in ipairs(missing) do names[string.lower(module.name)] = true end
-    state.module_symbols = {list = list, names = names, signature = signature}
+    state.module_symbols = {list = list, names = names, signature = signature, entries = missing}
     state.modules_filled = #missing
+    state.module_watch = true
     reinterpretRecords()
   end
 
-  -- Whether a record that names a module still cannot be resolved, which is the
-  -- only thing that asks for a refill. A game can load a DLL after the attach;
-  -- one that never loads it, or a table written for another program, stops
-  -- asking once the refills run out.
+  -- Whether the game's module set moved since the list was made, and if it did,
+  -- the list made again. Cheap where nothing moved: one allocation, one
+  -- enumeration of handles, one free, and no names read.
+  local function revalidateModules()
+    local handleOk, handle = pcall(getOpenedProcessHandle)
+    if not handleOk or type(handle) ~= "number" or handle == 0 then
+      retireModuleSymbols("revalidation: no handle for the attached game")
+      return
+    end
+    local signature, why = psapiHandleSignature(handle)
+    if signature == nil then
+      retireModuleSymbols("revalidation: " .. tostring(why))
+      return
+    end
+    if signature == state.module_handles then return end
+    fillModules(false)
+  end
+
+  -- Whether a record that names a module still cannot be resolved, which is
+  -- what asks for a refill in a session that filled nothing in. A game can load
+  -- a DLL after the attach; one that never loads it, or a table written for
+  -- another program, stops asking once the refills run out.
   local function moduleRecordUnresolved()
     local count = addressListCount()
     if not count then return false end
@@ -2687,9 +2859,10 @@ do
       local ok, record = pcall(function() return AddressList.getMemoryRecord(index) end)
       if ok and record ~= nil then
         local readOk, current, address = pcall(function() return record.CurrentAddress, record.Address end)
-        if readOk and current == 0 and type(address) == "string" then
-          local module = address:match("([%w_%.%-]+%.[dDeE][lLxX][lLeE])")
-          if module ~= nil and not cheatEngineResolvesModule(module) then return true end
+        if readOk and current == 0 then
+          for _, module in ipairs(moduleNamesIn(address)) do
+            if not cheatEngineResolvesModule(module) then return true end
+          end
         end
       end
     end
@@ -2698,8 +2871,53 @@ do
 
   fillModulesAfterAttach = function() fillModules(true) end
 
+  -- In a session that filled modules in, the list is checked against the game
+  -- before a record is switched or written, so a DLL that loaded, unloaded or
+  -- moved a moment ago is not a cheat pointed at the wrong place. `minimumMs`
+  -- spaces it out where many actions run back to back.
+  modulesBeforeActivation = function(minimumMs)
+    if not state.attached or state.target_bits ~= 32 or not state.module_watch then return end
+    local now = getTickCount()
+    if minimumMs and now - state.last_module_check_tick < minimumMs then return end
+    state.last_module_check_tick = now
+    revalidateModules()
+  end
+
+  -- Whether a startup action should wait a moment for a module: its address or
+  -- its script names one that neither Cheat Engine nor the filled list
+  -- resolves yet. Only in a session that filled modules in, and the caller
+  -- bounds the wait, so a module that never loads costs a few seconds once.
+  startupModuleWaitNeeded = function(record)
+    if not state.module_watch or state.target_bits ~= 32 then return false end
+    local ok, address, script = pcall(function() return record.Address, record.Script end)
+    if not ok then return false end
+    local names = moduleNamesIn(address)
+    if type(script) == "string" then
+      -- Comments name modules too, and are not what the script loads.
+      local code = script:gsub("//[^\n]*", " "):gsub("{[^}]*}", " ")
+      for _, name in ipairs(moduleNamesIn(code)) do names[#names + 1] = name end
+    end
+    for _, name in ipairs(names) do
+      if not cheatEngineResolvesModule(name) then return true end
+    end
+    return false
+  end
+
   maybeRefillModules = function(now)
     if not state.attached or state.target_bits ~= 32 then return end
+    -- Never while a stop is putting records down: a script's `[DISABLE]` may
+    -- name a module, and a list taken out under it would leave its patch in.
+    if stopping() then return end
+    -- A session whose list stands is kept right by watching the game's module
+    -- set, which also notices what a script alone needs.
+    if state.module_watch then
+      if now - state.last_module_check_tick < MODULE_REVALIDATE_MS then return end
+      state.last_module_check_tick = now
+      revalidateModules()
+      return
+    end
+    -- One that filled nothing in asks again only for a record that names a
+    -- module nothing resolves, bounded in time and count.
     if state.module_refills >= MAX_MODULE_REFILLS then return end
     if now - state.last_module_refill_tick < MODULE_REFILL_MS then return end
     state.last_module_refill_tick = now
