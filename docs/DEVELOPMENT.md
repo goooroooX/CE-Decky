@@ -126,6 +126,17 @@ It creates a temporary `git worktree` at that revision, puts this checkout's `te
 
 It answers for one half only. That the selection passes on the current tree is what the ordinary routed run already said, and this never repeats it.
 
+### Proving a regression against its own fix
+
+Where the fix is in the working tree rather than in a revision, the same question is asked by breaking the fix on purpose:
+
+```bash
+python3 scripts/qa_mutation_check.py --file py_modules/ce_decky/<module> --replace '<the guarded line>' --with '<the line without the fix>' --pytest tests/<file>.py --name <case>
+python3 scripts/qa_mutation_check.py --file src/<file>.ts --replace '<text>' --with '<text>' --vitest tests/<file>.test.ts --name '<case>'
+```
+
+It replaces exactly one occurrence of `--replace` in one file of this repository, refusing a text that is absent, repeated, empty or unchanged and any path outside the repository, under `build/`, `artifacts/`, `.git` or `node_modules`, or not a regular file, before writing anything. It runs the selection through `qa.py`, where an explicitly named test always runs, then restores the file byte for byte, and its mode, on every path including an exception, Ctrl-C and SIGTERM, checks the bytes are the original ones, and says so. The exit code is the verdict: 0 the mutant was killed, so the test guards that code; 1 it survived, so the test passes for some other reason; 4 no verdict, because `qa.py` reported INCOMPLETE or a stage other than the explicit test failed and the test never judged the mutant; 2 refused. It proves the test fails without the fix and nothing else: that it passes with the fix is the ordinary routed run's answer.
+
 ### Full gate
 
 This is the ordinary CI and pre-handoff gate, and the only full one:
