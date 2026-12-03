@@ -1192,6 +1192,11 @@ describe("Home panel and managed setup", () => {
     const stated = `“Activate” did not switch on: Cheat Engine ran it and it went straight back off. ${EVERY_PATTERN_FOUND}`;
     expect(confirm.props.strDescription).toContain(stated);
     expect(confirm.props.strDescription).not.toContain("different build");
+    // The check reads declarations, not a scan a script builds in Lua, which a
+    // table can carry beside them: what was found is said, nothing is ruled out.
+    expect(stated).toContain("could read from this table's scripts");
+    expect(stated).toContain("was not checked");
+    expect(stated).not.toMatch(/is not a pattern this build lacks/);
     await act(async () => { confirm.props.onOK(); });
     await waitFor(() => expect(api.blockTable).toHaveBeenCalledWith(SHA, stated, 10));
   });

@@ -146,6 +146,12 @@ local function record_proxy(definition)
   return setmetatable({}, {
     __index = function(_, key)
       if definition.read_error then error("record read failed", 0) end
+      -- A record whose state throws for its next `state_read_errors` reads
+      -- while the record itself is found: a huge count is one that never reads.
+      if (key == "Active" or key == "Value") and (definition.state_read_errors or 0) > 0 then
+        definition.state_read_errors = definition.state_read_errors - 1
+        error("record state unavailable", 0)
+      end
       -- A record that answers for its state but not for its own identity.
       if key == "ID" and definition.id_error then error("record identity unavailable", 0) end
       -- A record that becomes unreadable part way through one quiesce: the
@@ -348,7 +354,7 @@ function stub.install(scenario)
       -- A record Cheat Engine only creates once an enclosing script runs. The
       -- scenario names that script in `created_by`; activating it materializes
       -- this record, which is the shape nested tables actually have.
-      if definition.created_by then state.pending_records[id] = definition end
+      if definition.created_by or definition.appears_after_ticks then state.pending_records[id] = definition end
     else
       state.records[id] = record_proxy(definition)
     end
@@ -1155,6 +1161,13 @@ end
 
 function stub.tick()
   state.tick_count = state.tick_count + 1
+  -- A record Cheat Engine builds on its own a while after the table loads.
+  for id, pending in pairs(state.pending_records) do
+    if pending.appears_after_ticks and state.tick_count >= pending.appears_after_ticks then
+      state.records[id] = record_proxy(pending)
+      state.pending_records[id] = nil
+    end
+  end
   if state.pending_focus and state.tick_count >= state.pending_focus.tick then
     state.foreground_window = state.pending_focus.handle
     state.pending_focus = nil

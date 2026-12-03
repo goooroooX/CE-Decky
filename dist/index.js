@@ -9204,8 +9204,13 @@ const DIFFERENT_BUILD_EXPLANATION = "A cheat table finds the game's code by scan
  * what was not found rather than that the table scans for nothing.
  */
 const NO_PATTERNS_SCANNED = "CE Decky found no byte pattern declared in this table's scripts, so it cannot point to one this build lacks.";
-/** What replaces `DIFFERENT_BUILD_EXPLANATION` when every pattern was found. */
-const EVERY_PATTERN_FOUND = "Every byte pattern this table looks for was found in this game's main program, so this is not a pattern this build lacks.";
+/**
+ * What replaces `DIFFERENT_BUILD_EXPLANATION` when every pattern the check read
+ * was found. Only what was read: a scan a script builds in Lua, or a
+ * declaration the reader does not take, was never looked for, so a missing
+ * pattern is not ruled out.
+ */
+const EVERY_PATTERN_FOUND = "Every byte pattern CE Decky could read from this table's scripts was found in this game's main program. A scan the table makes some other way, such as from its Lua, was not checked.";
 /**
  * The value this desired state asks for: the switch's key, or what was staged.
  *
@@ -17657,8 +17662,9 @@ function Content() {
             const scanned = scan ? scan.present.length + scan.missing.length + scan.not_checked.length : 0;
             // The refusal arrives explaining itself as a different build, which is
             // a guess made before anything was checked. A check that found every
-            // pattern in the game's own program answers that guess, so the answer
-            // replaces it, here and in the mark this dialog can write. Nothing else
+            // pattern it read in the game's own program answers that guess as far
+            // as it reached, so the answer replaces it, here and in the mark this
+            // dialog can write, saying what it could not read. Nothing else
             // in the dialog speaks when nothing is missing, so the guess used to
             // stand alone, already disproved.
             const everyPatternFound = scan !== null && scanned > 0 && scan.missing.length === 0 && scan.not_checked.length === 0;

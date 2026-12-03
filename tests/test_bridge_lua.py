@@ -2572,6 +2572,47 @@ def test_bridge_reports_a_startup_record_that_never_appears_with_its_exact_id(tm
     assert "did not appear" in (failures[0].error or "")
 
 
+def _two_action_startup(tmp_path: Path, second: dict[str, object], ticks: int) -> BridgeRun:
+    return _run(
+        tmp_path,
+        descriptor=_descriptor(startup=(
+            StartupAction(record_id=1, kind="active", value="1", path=()),
+            StartupAction(record_id=2, kind="active", value="1", path=()),
+        )),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "records": {1: {"active": False}, 2: {"active": False, **second}},
+            "record_order": [1, 2],
+            "steps": [{"ticks": ticks}],
+        },
+    )
+
+
+def test_a_startup_record_that_is_there_but_never_reads_fails_and_rolls_back(tmp_path: Path):
+    # Found on every tick and unreadable on every tick: the wait for it is the
+    # same bounded one a missing record gets, not one that starts over.
+    run = _two_action_startup(tmp_path, {"state_read_errors": 10**9}, ticks=60)
+    status = run.status()
+    failed = next(item for item in status.results if item.generation == 0 and item.record_id == 2)
+    assert failed.ok is False and failed.error_code == "record_read_failed"
+    assert status.startup_state == "failed_rolled_back"
+    assert "active 1 false" in run.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    "second",
+    [{"state_read_errors": 5}, {"missing": True, "appears_after_ticks": 10}],
+    ids=["unreadable-for-a-moment", "appears-late"],
+)
+def test_a_startup_record_that_reads_or_appears_within_the_wait_is_applied(tmp_path: Path, second: dict[str, object]):
+    run = _two_action_startup(tmp_path, second, ticks=30)
+    status = run.status()
+    assert status.startup_state == "applied"
+    applied = {item.record_id: item for item in status.results if item.generation == 0}
+    assert applied[1].ok is True and applied[2].ok is True and applied[2].active is True
+
+
 def test_bridge_startup_value_must_read_back_as_written(tmp_path: Path):
     """A table that clamps or coerces a saved value is not a restored cheat.
 
@@ -4272,6 +4313,28 @@ def test_a_cheat_engine_that_keeps_refusing_a_list_is_asked_a_bounded_number_of_
     fill = _module_fill(run)
     assert fill["registered"] == ("engine.dll,game.exe,kernel32.dll" if old_list_holds else "")
     assert "register refused" in (run.status().module_fill_error or "")
+
+
+def test_a_new_module_set_gets_its_own_retries_after_an_old_one_ran_out(tmp_path: Path):
+    # Set A is refused until its retries are spent; set B, refused once, is
+    # still tried again rather than inheriting A's spent count.
+    late = {"name": "late.dll", "base": 0x20000000, "size": 0x10000}
+    later = {"name": "later.dll", "base": 0x21000000, "size": 0x10000}
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_wow64(
+            records={1: {"address": "later.dll+10"}}, record_order=[1],
+            steps=[
+                {"ticks": 2},
+                {"psapi_modules": [*WOW64_MODULES, late], "symbol_register_refused": True, "ticks": 800},
+                {"psapi_modules": [*WOW64_MODULES, late, later], "ticks": 13},
+                {"symbol_register_refused": False, "ticks": 30},
+            ],
+        ),
+    )
+    assert _module_fill(run)["registered"] == "engine.dll,game.exe,kernel32.dll,late.dll,later.dll"
+    assert run.status().module_fill_error is None
 
 
 def test_a_first_fill_that_failed_is_tried_again_for_a_module_only_a_script_names(tmp_path: Path):

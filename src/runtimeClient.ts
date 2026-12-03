@@ -743,8 +743,13 @@ export const DIFFERENT_BUILD_EXPLANATION = "A cheat table finds the game's code 
  */
 export const NO_PATTERNS_SCANNED = "CE Decky found no byte pattern declared in this table's scripts, so it cannot point to one this build lacks.";
 
-/** What replaces `DIFFERENT_BUILD_EXPLANATION` when every pattern was found. */
-export const EVERY_PATTERN_FOUND = "Every byte pattern this table looks for was found in this game's main program, so this is not a pattern this build lacks.";
+/**
+ * What replaces `DIFFERENT_BUILD_EXPLANATION` when every pattern the check read
+ * was found. Only what was read: a scan a script builds in Lua, or a
+ * declaration the reader does not take, was never looked for, so a missing
+ * pattern is not ruled out.
+ */
+export const EVERY_PATTERN_FOUND = "Every byte pattern CE Decky could read from this table's scripts was found in this game's main program. A scan the table makes some other way, such as from its Lua, was not checked.";
 
 /**
  * The value this desired state asks for: the switch's key, or what was staged.

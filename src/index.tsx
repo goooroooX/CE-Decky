@@ -2899,8 +2899,9 @@ function Content() {
       const scanned = scan ? scan.present.length + scan.missing.length + scan.not_checked.length : 0;
       // The refusal arrives explaining itself as a different build, which is
       // a guess made before anything was checked. A check that found every
-      // pattern in the game's own program answers that guess, so the answer
-      // replaces it, here and in the mark this dialog can write. Nothing else
+      // pattern it read in the game's own program answers that guess as far
+      // as it reached, so the answer replaces it, here and in the mark this
+      // dialog can write, saying what it could not read. Nothing else
       // in the dialog speaks when nothing is missing, so the guess used to
       // stand alone, already disproved.
       const everyPatternFound = scan !== null && scanned > 0 && scan.missing.length === 0 && scan.not_checked.length === 0;

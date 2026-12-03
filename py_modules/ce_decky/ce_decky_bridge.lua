@@ -749,8 +749,10 @@ local state = {
   module_watch = false,
   module_handles = nil,
   last_module_check_tick = 0,
-  -- How many times in a row Cheat Engine refused a list this attach made.
+  -- How many times in a row Cheat Engine refused the same list this attach
+  -- made, and that list's signature: a different list starts its own count.
   module_register_refusals = 0,
+  module_register_candidate = nil,
   startup_module_waits = 0,
   last_generation = -1,
   last_attach_tick = 0,
@@ -1245,7 +1247,6 @@ local function applyStartup()
       end
       return
     end
-    state.startup_waits = 0
 
     -- In a session that filled modules in, or whose fill failed and is being
     -- tried again, the list is checked before each
@@ -1266,6 +1267,8 @@ local function applyStartup()
       end
     end
 
+    -- One budget for the record to be there and readable: reset only once
+    -- both hold, so a record that exists but cannot be read still runs it out.
     local active, value, readErr = recordSnapshot(record)
     if readErr then
       state.startup_waits = state.startup_waits + 1
@@ -1276,6 +1279,7 @@ local function applyStartup()
       end
       return
     end
+    state.startup_waits = 0
     state.startup_resolved[index] = record
     state.startup_snapshots[index] = { active = active, value = value }
 
@@ -2730,6 +2734,7 @@ do
       state.module_watch = false
       state.module_handles = nil
       state.module_register_refusals = 0
+      state.module_register_candidate = nil
       state.startup_module_waits = 0
     end
     if type(targetIs64Bit) ~= "function" then return end
@@ -2825,6 +2830,10 @@ do
       registerWhy = "symbol list: " .. tostring(list)
     end
     if registerWhy ~= nil then
+      if state.module_register_candidate ~= signature then
+        state.module_register_candidate = signature
+        state.module_register_refusals = 0
+      end
       state.module_register_refusals = state.module_register_refusals + 1
       -- The list already in stays only where every module in it is still where
       -- it says; otherwise it would point cheats at what moved.
@@ -2835,13 +2844,15 @@ do
         if previous == nil then state.modules_filled = 0 end
       end
       -- Asked again at each check while the handle set stays as it is, up to
-      -- the refills' count in a row; past that, this set is left as handled
-      -- until the game's modules change again, so a Cheat Engine that keeps
-      -- refusing is not handed a new list every few seconds for the session.
+      -- the refills' count in a row for this same list; past that, this set is
+      -- left as handled until the game's modules change again, so a Cheat
+      -- Engine that keeps refusing is not handed a new list every few seconds
+      -- for the session. A different list starts its own count.
       if state.module_register_refusals >= MAX_MODULE_REFILLS then state.module_handles = modules.handles end
       return
     end
     state.module_register_refusals = 0
+    state.module_register_candidate = nil
     takeBackModuleSymbols()
     local names = {}
     for _, module in ipairs(missing) do names[string.lower(module.name)] = true end
