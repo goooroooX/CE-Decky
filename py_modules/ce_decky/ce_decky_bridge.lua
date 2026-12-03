@@ -749,6 +749,8 @@ local state = {
   module_watch = false,
   module_handles = nil,
   last_module_check_tick = 0,
+  -- How many times in a row Cheat Engine refused a list this attach made.
+  module_register_refusals = 0,
   startup_module_waits = 0,
   last_generation = -1,
   last_attach_tick = 0,
@@ -1245,6 +1247,25 @@ local function applyStartup()
     end
     state.startup_waits = 0
 
+    -- In a session that filled modules in, or whose fill failed and is being
+    -- tried again, the list is checked before each
+    -- action, at most once a second, and an action whose address or script
+    -- names a module nothing resolves yet waits for it - for a few seconds in
+    -- all across startup, so a DLL the game loads just after the attach is in
+    -- before Auto-load reaches it, and one that never loads only delays it.
+    -- Nothing is replayed: an action that waits has not been tried. This comes
+    -- before the snapshot below, because a check that registers a module
+    -- re-reads the record's address, and the value rollback restores has to
+    -- be the one at the address the action then writes.
+    if modulesBeforeActivation ~= nil then pcall(modulesBeforeActivation, STARTUP_MODULE_CHECK_MS) end
+    if startupModuleWaitNeeded ~= nil and state.startup_module_waits < MAX_STARTUP_MODULE_WAIT_TICKS then
+      local waitOk, waitNeeded = pcall(startupModuleWaitNeeded, record)
+      if waitOk and waitNeeded then
+        state.startup_module_waits = state.startup_module_waits + 1
+        return
+      end
+    end
+
     local active, value, readErr = recordSnapshot(record)
     if readErr then
       state.startup_waits = state.startup_waits + 1
@@ -1254,20 +1275,6 @@ local function applyStartup()
         state.startup_failed = true
       end
       return
-    end
-    -- In a session that filled modules in, the list is checked before each
-    -- action, at most once a second, and an action whose address or script
-    -- names a module nothing resolves yet waits for it - for a few seconds in
-    -- all across startup, so a DLL the game loads just after the attach is in
-    -- before Auto-load reaches it, and one that never loads only delays it.
-    -- Nothing is replayed: an action that waits has not been tried.
-    if modulesBeforeActivation ~= nil then pcall(modulesBeforeActivation, STARTUP_MODULE_CHECK_MS) end
-    if startupModuleWaitNeeded ~= nil and state.startup_module_waits < MAX_STARTUP_MODULE_WAIT_TICKS then
-      local waitOk, waitNeeded = pcall(startupModuleWaitNeeded, record)
-      if waitOk and waitNeeded then
-        state.startup_module_waits = state.startup_module_waits + 1
-        return
-      end
     end
     state.startup_resolved[index] = record
     state.startup_snapshots[index] = { active = active, value = value }
@@ -2722,6 +2729,7 @@ do
       state.module_refills = 0
       state.module_watch = false
       state.module_handles = nil
+      state.module_register_refusals = 0
       state.startup_module_waits = 0
     end
     if type(targetIs64Bit) ~= "function" then return end
@@ -2758,7 +2766,9 @@ do
       retireModuleSymbols(why)
       return
     end
-    state.module_handles = modules.handles
+    -- The handle set is taken as handled only once this reading is reconciled:
+    -- one whose list could not be registered is read again at the next check
+    -- rather than taken for the list that stands.
     local previous = state.module_symbols
     local ours = previous and previous.names or {}
     local missing = {}
@@ -2785,13 +2795,17 @@ do
       signature[#signature + 1] = string.lower(module.name) .. "@" .. tostring(module.base) .. "+" .. tostring(module.size)
     end
     signature = table.concat(signature, ";")
-    if previous ~= nil and previous.signature == signature then return end
+    if previous ~= nil and previous.signature == signature then
+      state.module_handles = modules.handles
+      return
+    end
     if #missing == 0 then
       if previous ~= nil then
         takeBackModuleSymbols()
         reinterpretRecords()
       end
       state.modules_filled = 0
+      state.module_handles = modules.handles
       return
     end
     local built, list = pcall(function()
@@ -2811,6 +2825,7 @@ do
       registerWhy = "symbol list: " .. tostring(list)
     end
     if registerWhy ~= nil then
+      state.module_register_refusals = state.module_register_refusals + 1
       -- The list already in stays only where every module in it is still where
       -- it says; otherwise it would point cheats at what moved.
       if previous ~= nil and stillValid(previous, modules) then
@@ -2819,13 +2834,20 @@ do
         retireModuleSymbols(registerWhy)
         if previous == nil then state.modules_filled = 0 end
       end
+      -- Asked again at each check while the handle set stays as it is, up to
+      -- the refills' count in a row; past that, this set is left as handled
+      -- until the game's modules change again, so a Cheat Engine that keeps
+      -- refusing is not handed a new list every few seconds for the session.
+      if state.module_register_refusals >= MAX_MODULE_REFILLS then state.module_handles = modules.handles end
       return
     end
+    state.module_register_refusals = 0
     takeBackModuleSymbols()
     local names = {}
     for _, module in ipairs(missing) do names[string.lower(module.name)] = true end
     state.module_symbols = {list = list, names = names, signature = signature, entries = missing}
     state.modules_filled = #missing
+    state.module_handles = modules.handles
     state.module_watch = true
     reinterpretRecords()
   end
@@ -2871,24 +2893,39 @@ do
 
   fillModulesAfterAttach = function() fillModules(true) end
 
+  -- Whether a fill that failed before any list stood may be tried again. It
+  -- shares the refills' count, so one that keeps failing stops asking.
+  local function failedFillRetryable()
+    return not state.module_watch and state.module_fill_error ~= nil and state.module_refills < MAX_MODULE_REFILLS
+  end
+
   -- In a session that filled modules in, the list is checked against the game
   -- before a record is switched or written, so a DLL that loaded, unloaded or
-  -- moved a moment ago is not a cheat pointed at the wrong place. `minimumMs`
+  -- moved a moment ago is not a cheat pointed at the wrong place. One whose
+  -- fill failed tries it again here, within the refills' count. `minimumMs`
   -- spaces it out where many actions run back to back.
   modulesBeforeActivation = function(minimumMs)
-    if not state.attached or state.target_bits ~= 32 or not state.module_watch then return end
+    if not state.attached or state.target_bits ~= 32 then return end
+    local retry = failedFillRetryable()
+    if not state.module_watch and not retry then return end
     local now = getTickCount()
     if minimumMs and now - state.last_module_check_tick < minimumMs then return end
     state.last_module_check_tick = now
+    if retry then
+      state.module_refills = state.module_refills + 1
+      fillModules(false)
+      return
+    end
     revalidateModules()
   end
 
   -- Whether a startup action should wait a moment for a module: its address or
   -- its script names one that neither Cheat Engine nor the filled list
-  -- resolves yet. Only in a session that filled modules in, and the caller
-  -- bounds the wait, so a module that never loads costs a few seconds once.
+  -- resolves yet. Only in a session that filled modules in, or whose fill
+  -- failed and is still being tried again, and the caller bounds the wait, so
+  -- a module that never loads costs a few seconds once.
   startupModuleWaitNeeded = function(record)
-    if not state.module_watch or state.target_bits ~= 32 then return false end
+    if state.target_bits ~= 32 or not (state.module_watch or failedFillRetryable()) then return false end
     local ok, address, script = pcall(function() return record.Address, record.Script end)
     if not ok then return false end
     local names = moduleNamesIn(address)
@@ -2916,12 +2953,13 @@ do
       revalidateModules()
       return
     end
-    -- One that filled nothing in asks again only for a record that names a
-    -- module nothing resolves, bounded in time and count.
+    -- One that filled nothing in asks again for a record that names a module
+    -- nothing resolves, or because its fill failed, which a module only a
+    -- script names may need; bounded in time and count either way.
     if state.module_refills >= MAX_MODULE_REFILLS then return end
     if now - state.last_module_refill_tick < MODULE_REFILL_MS then return end
     state.last_module_refill_tick = now
-    if not moduleRecordUnresolved() then return end
+    if not failedFillRetryable() and not moduleRecordUnresolved() then return end
     state.module_refills = state.module_refills + 1
     fillModules(false)
   end

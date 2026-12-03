@@ -78,8 +78,15 @@ def test_frontend_startup_wait_covers_the_bridge_per_action_budget():
         return int(match.group(1))
 
     poll_ms = lua_constant("POLL_MS")
-    worst_action_ms = poll_ms * max(
-        lua_constant("MAX_STARTUP_WAIT_TICKS"), lua_constant("MAX_ACTIVATION_WAIT_TICKS")
+    # One action can spend each of these in turn without publishing progress:
+    # its record appears late, a module it names loads late (a wait bounded
+    # across the whole startup, so at most once), its activation runs
+    # asynchronously, and a refusal is held while the game is asked about.
+    worst_action_ms = poll_ms * (
+        lua_constant("MAX_STARTUP_WAIT_TICKS")
+        + lua_constant("MAX_STARTUP_MODULE_WAIT_TICKS")
+        + lua_constant("MAX_ACTIVATION_WAIT_TICKS")
+        + lua_constant("REFUSAL_GRACE_TICKS")
     )
     # The outcome is only visible once the bridge publishes it, so allow for one
     # further heartbeat period on top of the wait itself.

@@ -182,6 +182,11 @@ local function record_proxy(definition)
       if key == "Parent" then
         return definition.parent and state.records[definition.parent] or nil
       end
+      -- A value read through the record's address, which Cheat Engine shows as
+      -- `??` while that address resolves to nothing.
+      if key == "Value" and definition.value_follows_address and current_address(definition) == 0 then
+        return "??"
+      end
       return backing[key]
     end,
     __newindex = function(object, key, value)
@@ -218,6 +223,12 @@ local function record_proxy(definition)
       end
       if key == "Value" then
         if definition.value_error then error("value refused", 0) end
+        -- Through the address as well: nothing to write while it resolves to
+        -- nothing, and `??` is not a number Cheat Engine can write.
+        if definition.value_follows_address then
+          if current_address(definition) == 0 then return end
+          if tonumber(value) == nil then error("not a value: " .. tostring(value), 0) end
+        end
         -- A table that clamps or coerces what was written is a real outcome.
         backing.Value = tostring(definition.clamp_value or value)
         return
@@ -297,6 +308,7 @@ function stub.install(scenario)
   state.registered_lists = {}
   state.register_calls = 0
   state.unregister_calls = 0
+  state.symbol_lists_created = 0
   state.allocations = 0
   state.frees = 0
   state.psapi_calls = 0
@@ -304,6 +316,9 @@ function stub.install(scenario)
   state.heap = {}
   state.heap_live = false
   state.psapi_modules = scenario.psapi_modules
+  -- A registration Cheat Engine refuses until a step says otherwise; set from
+  -- the scenario, because the bridge attaches before the first step runs.
+  state.symbol_register_refused = scenario.symbol_register_refused
   -- A module name the way the bridge asks for one, `"name"`: what a registered
   -- list says, then what Cheat Engine's own list resolves for the game.
   state.resolve_module = function(name)
@@ -414,12 +429,13 @@ function stub.install(scenario)
   _G.createSymbolList = nil
   if scenario.target_bits ~= nil and not scenario.no_symbol_list then
     _G.createSymbolList = function()
+      state.symbol_lists_created = state.symbol_lists_created + 1
       local list = {modules = {}}
       list.addModule = function(name, path, base, size, is64)
         list.modules[#list.modules + 1] = {name = name, path = path, base = base, size = size, is64 = is64}
       end
       list.register = function()
-        if scenario.symbol_register_error then error("register refused", 0) end
+        if scenario.symbol_register_error or state.symbol_register_refused then error("register refused", 0) end
         -- A Cheat Engine that took the first lists and refuses after that.
         if scenario.symbol_register_refuses_after and state.register_calls >= scenario.symbol_register_refuses_after then
           error("register refused", 0)
@@ -1289,6 +1305,7 @@ function stub.report()
   end
   table.sort(bases)
   lines[#lines + 1] = "#MODULEBASES#\t" .. table.concat(bases, ",")
+  lines[#lines + 1] = "#SYMBOLLISTS#\t" .. tostring(state.symbol_lists_created or 0)
   for _, event in ipairs(state.events or {}) do lines[#lines + 1] = "#EVENT#\t" .. event end
   for _, id in ipairs(state.deactivations or {}) do
     lines[#lines + 1] = "deactivated " .. tostring(id)

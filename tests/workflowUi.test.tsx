@@ -10063,6 +10063,69 @@ describe("The live snapshot never overturns a launch", () => {
     ));
     expect(await screen.findByText("1 active")).toBeTruthy();
   });
+
+  /**
+   * Auto-load against a bridge that publishes no progress for `quietMs`: one
+   * action waiting for a late DLL and then switching on slowly, which the
+   * bridge bounds at well over the eleven seconds the panel used to allow.
+   * The panel's deadline reads the monotonic clock, so that is faked too.
+   */
+  async function autoloadThroughAQuietStartup(quietMs: number, outcome: () => Record<string, unknown>) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+    let launchedAt: number | null = null;
+    api.getRuntimeStatus.mockImplementation(async () => {
+      if (launchedAt === null) return noRuntime();
+      const runtime = liveRuntime();
+      const quiet = performance.now() - launchedAt < quietMs;
+      Object.assign(runtime.status, quiet
+        ? { startup_state: "pending", startup_completed: 0, startup_total: 1 }
+        : outcome());
+      return runtime;
+    });
+    api.launchCEForGame.mockImplementation(async () => {
+      launchedAt = performance.now();
+      return {
+        operation_id: "op", app_id: 10, mode: "attached", state: "connected",
+        session_id: "session", message: "connected", error: null,
+      };
+    });
+    renderContent();
+    await vi.waitFor(() => expect(api.launchCEForGame).toHaveBeenCalledTimes(1));
+    for (let elapsed = 0; elapsed < quietMs + 3000; elapsed += 500) {
+      await vi.advanceTimersByTimeAsync(500);
+    }
+  }
+
+  it("waits out a startup the bridge holds for a late DLL and a slow activation", async () => {
+    try {
+      await autoloadThroughAQuietStartup(20_000, () => ({ startup_state: "applied", startup_completed: 1, startup_total: 1 }));
+      await vi.waitFor(() => expect(decky.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ body: expect.stringContaining("auto-loaded") }),
+      ));
+      expect(screen.queryByText(/saved cheats had not been applied yet/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still handles a refusal that comes after a module wait as a refusal", async () => {
+    try {
+      await autoloadThroughAQuietStartup(20_000, () => ({
+        startup_state: "failed_rolled_back", startup_completed: 0, startup_total: 1,
+        results: [{
+          generation: 0, record_id: 7, ok: false, active: false, value: "100",
+          error: "Cheat Engine could not find late.dll in the running game, so it cannot reach this cheat's address",
+          error_code: "address_unresolved",
+        }],
+      }));
+      await vi.waitFor(() => expect(decky.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ body: "This table did not work." }),
+      ));
+      expect(screen.queryByText(/saved cheats had not been applied yet/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Advanced profile writes reconcile a lost receipt", () => {

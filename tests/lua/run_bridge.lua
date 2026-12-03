@@ -41,6 +41,7 @@ for _, step in ipairs(scenario.steps or {}) do
   if step.processes ~= nil then stub.set("processes", step.processes) end
   if step.psapi_modules ~= nil then stub.set("psapi_modules", step.psapi_modules) end
   if step.psapi_enum_refused ~= nil then stub.set("psapi_enum_refused", step.psapi_enum_refused) end
+  if step.symbol_register_refused ~= nil then stub.set("symbol_register_refused", step.symbol_register_refused) end
   if step.target_exited ~= nil then stub.set("target_exited", step.target_exited) end
   if step.processlist_error ~= nil then stub.set("processlist_error", step.processlist_error) end
   if step.write_failures ~= nil then stub.set("write_failures", step.write_failures) end

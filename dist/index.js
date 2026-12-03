@@ -15110,7 +15110,12 @@ const REFUSAL_ANSWER_WAIT_MS = 8000;
 // not answered by here is left behind and the dialog is the two answers it has
 // always had.
 const REFUSAL_SCAN_WAIT_MS = 5000;
-const BRIDGE_STARTUP_ACTION_BUDGET_MS = 11000;
+// What one startup action may take in the bridge before it publishes an
+// answer: the wait for its record to appear, the wait for a module it names
+// (once across a startup), its own activation and the hold on a refusal, one
+// after another, plus a heartbeat. `tests/test_bridge_asset.py` holds it to
+// the bridge's own numbers.
+const BRIDGE_STARTUP_ACTION_BUDGET_MS = 26000;
 const STARTUP_OUTCOME_DELAY_MS = 500;
 /** The exact record the bridge reported a startup failure for, if it named one. */
 function startupFailureReason(envelope) {
