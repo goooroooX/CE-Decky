@@ -242,6 +242,8 @@ Read `docs/DEVELOPMENT.md` **SteamOS development** before target work. Run the p
 
 Read a long line by column rather than by pattern. `cut -c`, `sed -n` and `fold -s -w` bound what comes back from a table row or a log line of several KB, while `grep -oE '.{0,N}\u2026'` around a match is refused outright by the `grep` on this device and is fragile everywhere else.
 
+Never choose a process to read or signal by `pgrep -f` or `pkill -f`: the pattern matches the shell that carries it. Match `argv[0]` from `/proc/<pid>/cmdline` and the environment, as `target_game_launch.py` does. One run lost its own shell to a `kill` that pattern chose, and started Cheat Engine in the wrong prefix because the same pattern picked a leftover program from another one.
+
 A device question routes through the table under **Tracked helpers** rather than through an ad-hoc probe. What a helper's answer is worth, once it has given one, is this:
 
 The tracked helper's guarantees are enough unless its result is ambiguous or the check being run explicitly requires more. For target-specific code, exercise the exact production helper, executable/argv, filesystem or procfs object, environment shape, and effective privilege boundary available on the device. Prefer bounded read-only/dry-run checks; capture mutations only inside the authorized gate and restoration contract. If an exact safe check is impossible, report the target behavior as unverified.
