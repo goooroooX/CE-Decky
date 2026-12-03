@@ -26,12 +26,15 @@ makes it known. The converse does not hold: a name known only from that
 mapping may belong to a tool since removed, which Steam then fails to start.
 
 Steam's answer is not the proof. After the calls it reads back what Steam wrote
-to disk, bounded: the shortcut's program from `shortcuts.vdf` through the
-plugin's own `shortcut_program`, and the tool from `CompatToolMapping`, and it
-says which of them did not arrive.
+to disk, bounded: the name, the program through the plugin's own
+`shortcut_program`, the start directory and the launch options from
+`shortcuts.vdf`, and the tool from `CompatToolMapping`, and it says which of
+them did not arrive. A call Steam did not answer in time is reported as that,
+never as a change that was made or refused.
 
 `remove --appid` removes one shortcut by `SteamClient.Apps.RemoveShortcut`, and
-only an AppID this device's `shortcuts.vdf` holds as a shortcut. The game's
+only an AppID this device's `shortcuts.vdf` holds as a shortcut; it is reported
+removed only once that file no longer holds it. The game's
 files and its `compatdata` prefix are left where they are.
 
 This is maintainer tooling for a device session. CE Decky itself never writes
@@ -75,7 +78,7 @@ MAX_LAUNCH_OPTIONS_CHARS = 4096
 READBACK_SECONDS = 20.0
 
 # What the read-back has to find on disk before the shortcut is called added.
-CHECKS = ("program_ok", "exe_quoted_once", "start_dir_ok", "compat_tool_ok")
+CHECKS = ("name_ok", "program_ok", "exe_quoted_once", "start_dir_ok", "launch_options_ok", "compat_tool_ok")
 
 _TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])')
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -212,6 +215,7 @@ def shortcut_entries(steam_roots: list[Path]) -> list[dict[str, Any]]:
                         "name": fields.get("appname"),
                         "exe": fields.get("exe"),
                         "start_dir": fields.get("startdir"),
+                        "launch_options": fields.get("launchoptions"),
                     })
     return found
 
@@ -291,6 +295,23 @@ def add_expression(request: dict[str, Any]) -> str:
     )
 
 
+def wait_removed(
+    app_id: int,
+    *,
+    steam_roots: list[Path],
+    deadline: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Whether `shortcuts.vdf` stopped holding the AppID before the deadline."""
+    while True:
+        if not any(entry["app_id"] == app_id for entry in shortcut_entries(steam_roots)):
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(0.5)
+
+
 def remove_expression(app_id: int) -> str:
     return f"(async()=>{{await SteamClient.Apps.RemoveShortcut({int(app_id)});return JSON.stringify({{removed:{int(app_id)}}});}})()"
 
@@ -311,6 +332,10 @@ def read_back(
         entry = next((item for item in shortcut_entries(steam_roots) if item["app_id"] == app_id), None)
         tool = compat_tool_mapping(steam_roots).get(app_id)
         result = {
+            "name": entry.get("name") if entry else None,
+            "name_ok": bool(entry) and entry.get("name") == request["name"],
+            "launch_options": entry.get("launch_options") if entry else None,
+            "launch_options_ok": bool(entry) and (entry.get("launch_options") or "") == request["launch_options"],
             "program": program,
             "program_ok": program == request["exe"],
             "exe_field": entry.get("exe") if entry else None,
@@ -405,10 +430,21 @@ def main(argv: list[str] | None = None) -> int:
                 raise Refused(f"{app_id} is not a shortcut this device's shortcuts.vdf holds")
             print(f"steam shortcut: asking Steam to remove shortcut {app_id}", file=sys.stderr)
             _evaluate(remove_expression(app_id), args.timeout)
+            # Steam's answer is not the proof; the file it writes is.
+            if not wait_removed(app_id, steam_roots=steam_roots, deadline=time.monotonic() + READBACK_SECONDS):
+                print(f"steam shortcut: Steam answered, but shortcuts.vdf still holds {app_id} after "
+                      f"{READBACK_SECONDS:.0f} s", file=sys.stderr)
+                return EXIT_FAILED
             answer = {"removed": app_id}
     except Refused as exc:
         print(f"steam shortcut: refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED
+    except TimeoutError as exc:
+        # Not the same as a change that was checked and failed: Steam may have
+        # made it after all, so the library has to be read before going on.
+        print(f"steam shortcut: Steam did not answer in time ({exc}); whether the library changed is unknown, "
+              "so read shortcuts.vdf before going on", file=sys.stderr)
+        return EXIT_FAILED
     except (OSError, RuntimeError, TimeoutError, ValueError, KeyError, TypeError) as exc:
         print(f"steam shortcut: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_FAILED

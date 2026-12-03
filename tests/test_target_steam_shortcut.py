@@ -19,6 +19,7 @@ def _shortcuts(root: Path, entries: list[dict[str, object]]) -> None:
             Node(STRING, "AppName", entry["name"]),
             Node(STRING, "Exe", entry["exe"]),
             Node(STRING, "StartDir", entry.get("start_dir", "")),
+            Node(STRING, "LaunchOptions", entry.get("launch_options", "")),
         ])
         for index, entry in enumerate(entries)
     ]
@@ -67,7 +68,7 @@ def test_a_tool_is_known_by_its_own_manifest_or_by_a_mapping_steam_already_made(
 def test_shortcut_appids_are_read_unsigned_with_their_program_and_directory(tmp_path: Path):
     _shortcuts(tmp_path, [{"appid": -937244792, "name": "A game", "exe": '"/g/a.exe"', "start_dir": "/g"}])
     assert shortcut.shortcut_entries([tmp_path]) == [
-        {"app_id": 3357722504, "name": "A game", "exe": '"/g/a.exe"', "start_dir": "/g"},
+        {"app_id": 3357722504, "name": "A game", "exe": '"/g/a.exe"', "start_dir": "/g", "launch_options": ""},
     ]
 
 
@@ -180,3 +181,73 @@ def test_it_refuses_a_host_that_is_not_the_device(monkeypatch, capsys):
     monkeypatch.setattr(shortcut.host_platform, "require", unsupported)
     assert shortcut.main(["list-tools"]) == shortcut.host_platform.EXIT_UNSUPPORTED_HOST
     assert "not this machine" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("stored", "failed"),
+    [
+        ({"name": "Another name"}, "name_ok"),
+        ({"launch_options": "PROTON_LOG=1 %command%"}, "launch_options_ok"),
+    ],
+)
+def test_a_setter_steam_answered_but_did_not_keep_is_named(tmp_path: Path, monkeypatch, stored: dict, failed: str):
+    program = _program(tmp_path)
+    request = {"name": "A game", "exe": str(program), "start_dir": str(program.parent),
+               "launch_options": "", "compat_tool": None}
+    _shortcuts(tmp_path, [{"appid": 7, "name": "A game", "exe": f'"{program}"', "start_dir": str(program.parent), **stored}])
+    monkeypatch.setattr(shortcut, "shortcut_program", lambda home, app_id: str(program))
+    clock = Clock()
+    found = shortcut.read_back(7, request, user_home=tmp_path, steam_roots=[tmp_path], deadline=2.0,
+                               clock=clock, sleep=clock.sleep)
+    assert found[failed] is False
+    assert all(found[key] for key in shortcut.CHECKS if key != failed)
+
+
+def test_a_removal_is_reported_only_once_the_file_no_longer_holds_it(tmp_path: Path, monkeypatch, capsys):
+    _shortcuts(tmp_path, [{"appid": 7, "name": "A game", "exe": '"/g/a.exe"'}])
+    monkeypatch.setattr(shortcut.host_platform, "require", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shortcut, "_user_home", lambda: tmp_path)
+    monkeypatch.setattr(shortcut, "_steam_roots", lambda home: [tmp_path])
+    monkeypatch.setattr(shortcut, "READBACK_SECONDS", 0.0)
+    monkeypatch.setattr(shortcut, "_evaluate", lambda expression, timeout: {"removed": 7})
+    # Steam answered and kept the shortcut.
+    assert shortcut.main(["remove", "--appid", "7"]) == shortcut.EXIT_FAILED
+    assert "still holds 7" in capsys.readouterr().err
+
+    def removes(expression, timeout):
+        (tmp_path / "userdata" / "1" / "config" / "shortcuts.vdf").unlink()
+        return {"removed": 7}
+
+    _shortcuts_path = tmp_path / "userdata" / "1" / "config" / "shortcuts.vdf"
+    assert _shortcuts_path.exists()
+    monkeypatch.setattr(shortcut, "_evaluate", removes)
+    assert shortcut.main(["remove", "--appid", "7"]) == 0
+    assert "removed shortcut 7" in capsys.readouterr().out
+
+
+def test_a_removal_that_waits_sees_a_late_write(tmp_path: Path):
+    _shortcuts(tmp_path, [{"appid": 7, "name": "A game", "exe": '"/g/a.exe"'}])
+    store = tmp_path / "userdata" / "1" / "config" / "shortcuts.vdf"
+    clock = Clock()
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        if clock.now >= 1.0 and store.exists():
+            store.unlink()
+
+    assert shortcut.wait_removed(7, steam_roots=[tmp_path], deadline=5.0, clock=clock, sleep=sleep) is True
+    assert 1.0 <= clock.now < 5.0
+
+
+def test_steam_not_answering_is_not_reported_as_a_change(tmp_path: Path, monkeypatch, capsys):
+    _shortcuts(tmp_path, [{"appid": 7, "name": "A game", "exe": '"/g/a.exe"'}])
+    monkeypatch.setattr(shortcut.host_platform, "require", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shortcut, "_user_home", lambda: tmp_path)
+    monkeypatch.setattr(shortcut, "_steam_roots", lambda home: [tmp_path])
+
+    def silent(expression, timeout):
+        raise TimeoutError
+
+    monkeypatch.setattr(shortcut, "_evaluate", silent)
+    assert shortcut.main(["remove", "--appid", "7"]) == shortcut.EXIT_FAILED
+    assert "whether the library changed is unknown" in capsys.readouterr().err
