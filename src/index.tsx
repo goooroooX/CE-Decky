@@ -89,7 +89,7 @@ import { forgetSearchOutcomes } from "./providerCatalog";
 import { commitSourceSelection, countsReadable, everySourceOn, sourceSwitched } from "./providerSelection";
 import { canAutoImportLocalMember, forgetAllRejectedArtifacts } from "./tableImport";
 import { isDeckyFilePickerCancellation } from "./deckyFilePicker";
-import { DIFFERENT_BUILD_EXPLANATION, type RefusedActivation, EVERY_PATTERN_FOUND, MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControlsPartial, sendRuntimeCommandAndWait } from "./runtimeClient";
+import { DIFFERENT_BUILD_EXPLANATION, type RefusedActivation, EVERY_PATTERN_FOUND, NO_PATTERNS_SCANNED, MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControlsPartial, sendRuntimeCommandAndWait } from "./runtimeClient";
 import { aggregateTableHolders, tableHolderIds, tableOwnerNames } from "./tableHolders";
 import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
 import { HomePanel } from "./components/HomePanel";
@@ -2899,8 +2899,12 @@ function Content() {
       // in the dialog speaks when nothing is missing, so the guess used to
       // stand alone, already disproved.
       const everyPatternFound = scan !== null && scanned > 0 && scan.missing.length === 0 && scan.not_checked.length === 0;
-      const stated = everyPatternFound && reason.includes(DIFFERENT_BUILD_EXPLANATION)
-        ? reason.replace(DIFFERENT_BUILD_EXPLANATION, EVERY_PATTERN_FOUND)
+      // A table that scans for nothing cannot have been refused for a pattern,
+      // so the same guess is answered the other way.
+      const noPatterns = scan !== null && scan.patterns === 0;
+      const replacement = everyPatternFound ? EVERY_PATTERN_FOUND : noPatterns ? NO_PATTERNS_SCANNED : null;
+      const stated = replacement !== null && reason.includes(DIFFERENT_BUILD_EXPLANATION)
+        ? reason.replace(DIFFERENT_BUILD_EXPLANATION, replacement)
         : reason;
       if (stated !== reason) logUi("panel.table_refusal_build_explanation_replaced", { table, patterns: scanned });
       // What was missing, and what matched in more than one place. The second

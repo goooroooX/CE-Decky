@@ -894,6 +894,42 @@ local function targetStillRunning()
   return false
 end
 
+local function isScriptRecord(record)
+  -- An Auto Assembler record, which is the one whose deactivation runs a
+  -- `[DISABLE]` and frees what its `[ENABLE]` allocated. Cheat Engine's own
+  -- documentation says `Script` holds the script when the type is
+  -- `vtAutoAssembler`, and that constant is a global of its Lua environment, so
+  -- both are asked for and either answering is enough. Neither answering means
+  -- this is treated as an ordinary record, which only costs it its place in the
+  -- order.
+  local typeOk, recordType = pcall(function() return record.Type end)
+  if typeOk and type(vtAutoAssembler) == "number" and recordType == vtAutoAssembler then return true end
+  local scriptOk, script = pcall(function() return record.Script end)
+  return scriptOk and type(script) == "string" and script ~= ""
+end
+
+-- What a refused switch-on of an ordinary record is, when its own address is
+-- what failed: Cheat Engine resolved it to nothing, so there was never anything
+-- to freeze or write. That is not a pattern this build lacks, and the table is
+-- not told it was written for another one. A module the address names and
+-- Cheat Engine cannot find is said by name; anything else is said without a
+-- guess at why, because a pointer that read null is not a missing module.
+local function unresolvedAddressRefusal(recordId)
+  if recordId == nil then return nil end
+  local record = memoryRecord(recordId)
+  if record == nil or isScriptRecord(record) then return nil end
+  local ok, current, address = pcall(function() return record.CurrentAddress, record.Address end)
+  if not ok or current ~= 0 then return nil end
+  local module = type(address) == "string" and address:match("([%w_%.%-]+%.[dDeE][lLxX][lLeE])") or nil
+  if module ~= nil and type(getAddressSafe) == "function" then
+    local found, at = pcall(getAddressSafe, '"' .. module .. '"')
+    if not (found and type(at) == "number" and at ~= 0) then
+      return "Cheat Engine could not find " .. module .. " in the running game, so it cannot reach this cheat's address"
+    end
+  end
+  return "Cheat Engine could not work out this cheat's address in the running game"
+end
+
 -- What a cheat that did not settle is, once the game has had a moment to say.
 --
 -- `activation_rejected` is read as the table's fault, and a game that closed
@@ -903,12 +939,16 @@ end
 -- answer is held for up to `REFUSAL_GRACE_TICKS` while the process list is
 -- asked whether the game is still there. Nil means keep waiting; a list that
 -- cannot be read leaves the answer what it always was.
-local function heldRefusal(desired, waits)
+local function heldRefusal(desired, waits, recordId)
   if targetStillRunning() == false then
     return desired and "the game closed while it was being switched on"
       or "the game closed while it was being switched off", "target_exited"
   end
-  if waits >= REFUSAL_GRACE_TICKS then return "activation did not settle", "activation_rejected" end
+  if waits >= REFUSAL_GRACE_TICKS then
+    local unresolved = desired and unresolvedAddressRefusal(recordId) or nil
+    if unresolved ~= nil then return unresolved, "address_unresolved" end
+    return "activation did not settle", "activation_rejected"
+  end
   return nil
 end
 
@@ -1077,7 +1117,7 @@ local function applyStartup()
     local pending = state.startup_pending
     if pending.refused then
       pending.waits = pending.waits + 1
-      local err, errorCode = heldRefusal(pending.desired, pending.waits)
+      local err, errorCode = heldRefusal(pending.desired, pending.waits, pending.action.record_id)
       if not err then return end
       beginRollback(pending.index)
       result(0, pending.action.record_id, false, pending.refused.actual, pending.refused.value, err, errorCode)
@@ -1110,7 +1150,7 @@ local function applyStartup()
     if activeErr or actual ~= pending.desired then
       local err, errorCode = mutationOutcome(activeErr)
       if errorCode == "activation_rejected" then
-        local heldErr, heldCode = heldRefusal(pending.desired, 0)
+        local heldErr, heldCode = heldRefusal(pending.desired, 0, pending.action.record_id)
         if not heldErr then
           pending.waits = 0
           pending.refused = { actual = actual, value = readValue }
@@ -1201,7 +1241,7 @@ local function applyStartup()
       else
         local err, errorCode = mutationOutcome(message, asyncErr, activeErr)
         if errorCode == "activation_rejected" then
-          local heldErr, heldCode = heldRefusal(desired, 0)
+          local heldErr, heldCode = heldRefusal(desired, 0, action.record_id)
           if not heldErr then
             state.startup_pending = {
               index = index, action = action, record = record, desired = desired, waits = 0,
@@ -1243,20 +1283,6 @@ local function snapshotProcesses()
   end
   table.sort(state.processes, function(a, b) return a.pid < b.pid end)
   while #state.processes > MAX_PROCESS_ROWS do table.remove(state.processes) end
-end
-
-local function isScriptRecord(record)
-  -- An Auto Assembler record, which is the one whose deactivation runs a
-  -- `[DISABLE]` and frees what its `[ENABLE]` allocated. Cheat Engine's own
-  -- documentation says `Script` holds the script when the type is
-  -- `vtAutoAssembler`, and that constant is a global of its Lua environment, so
-  -- both are asked for and either answering is enough. Neither answering means
-  -- this is treated as an ordinary record, which only costs it its place in the
-  -- order.
-  local typeOk, recordType = pcall(function() return record.Type end)
-  if typeOk and type(vtAutoAssembler) == "number" and recordType == vtAutoAssembler then return true end
-  local scriptOk, script = pcall(function() return record.Script end)
-  return scriptOk and type(script) == "string" and script ~= ""
 end
 
 -- Which records are switched on right now, deepest first and scripts last.
@@ -1675,7 +1701,7 @@ local function executeCommand(command)
     end
     local err, errorCode = mutationOutcome(message, asyncErr, readErr)
     if errorCode == "activation_rejected" then
-      local heldErr, heldCode = heldRefusal(desired, 0)
+      local heldErr, heldCode = heldRefusal(desired, 0, command.record_id)
       if not heldErr then
         state.pending_command = {
           command = command, desired = desired, waits = 0, refused = { actual = actual, value = value },
@@ -1699,7 +1725,7 @@ local function settlePendingCommand()
   end
   if pending.refused then
     pending.waits = pending.waits + 1
-    local err, errorCode = heldRefusal(pending.desired, pending.waits)
+    local err, errorCode = heldRefusal(pending.desired, pending.waits, command.record_id)
     if not err then return end
     result(command.generation, command.record_id, false, pending.refused.actual, pending.refused.value, err, errorCode)
     state.pending_command = nil
@@ -1731,7 +1757,7 @@ local function settlePendingCommand()
   end
   local err, errorCode = mutationOutcome(readErr)
   if errorCode == "activation_rejected" then
-    local heldErr, heldCode = heldRefusal(pending.desired, 0)
+    local heldErr, heldCode = heldRefusal(pending.desired, 0, command.record_id)
     if not heldErr then
       pending.waits = 0
       pending.refused = { actual = actual, value = value }

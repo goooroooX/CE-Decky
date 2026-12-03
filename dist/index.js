@@ -3950,12 +3950,15 @@ function rememberedSelection(controls, states, previous, touchedActive, touchedV
  * parent saved as off to on when an active child requires it, so a saved
  * `false` is not evidence that off is what startup attempted. `target_exited`
  * is the same read-back from a game that had closed by then, and the question
- * is put for it too: the cheat may be what closed the game.
+ * is put for it too: the cheat may be what closed the game. `address_unresolved`
+ * is a refused enable whose address resolved to nothing, and is asked about
+ * with that explanation rather than the build one.
  */
 function refusedStartupEnable(results) {
     return results.find((result) => result.generation === 0
         && !result.ok
-        && (result.error_code === "activation_rejected" || result.error_code === "target_exited")
+        && (result.error_code === "activation_rejected" || result.error_code === "target_exited"
+            || result.error_code === "address_unresolved")
         && result.record_id !== null
         // Never `!== true`: a record that reported no state at all says nothing
         // about which direction was attempted.
@@ -9141,7 +9144,11 @@ function refusalIsAboutTheTable(failed, desiredById) {
     // A game that closed while a cheat was being switched on may have been closed
     // by that cheat, so the question about the table is still put; only what it
     // is said to have done changes.
-    if (failed.error_code !== "activation_rejected" && failed.error_code !== "target_exited")
+    if (failed.error_code !== "activation_rejected"
+        && failed.error_code !== "target_exited"
+        // Where the cheat points is still the table's to answer for, so the
+        // question is put; only what it is said to have done changes.
+        && failed.error_code !== "address_unresolved")
         return false;
     const desired = failed.record_id === null ? undefined : desiredById.get(failed.record_id);
     return desired?.active === true;
@@ -9174,6 +9181,11 @@ function describeMutationFailure(failed, desiredById) {
             ? `The game closed while ${subject} was being switched off.`
             : `${subject} did not finish switching on: the game closed while it was being switched on. If the game closes every time this cheat is switched on, the cheat may not suit this version of the game.`;
     }
+    // Not the build either: Cheat Engine never had an address to switch the
+    // cheat on at. The bridge says which module it could not find, where it knows.
+    if (failed.error_code === "address_unresolved") {
+        return `${subject} did not switch on: ${failed.error ?? "Cheat Engine could not work out this cheat's address in the running game"}.`;
+    }
     return failed.error ?? `${subject} mutation failed.`;
 }
 /**
@@ -9185,6 +9197,8 @@ function describeMutationFailure(failed, desiredById) {
  * the table was written for another build and wrote that into the mark.
  */
 const DIFFERENT_BUILD_EXPLANATION = "A cheat table finds the game's code by scanning for patterns, so this normally means this table was written for a different build of the game.";
+/** What replaces `DIFFERENT_BUILD_EXPLANATION` for a table that scans for no pattern at all. */
+const NO_PATTERNS_SCANNED = "This table does not scan for patterns, so this is not a pattern this build lacks.";
 /** What replaces `DIFFERENT_BUILD_EXPLANATION` when every pattern was found. */
 const EVERY_PATTERN_FOUND = "Every byte pattern this table looks for was found in this game's main program, so this is not a pattern this build lacks.";
 /**
@@ -9327,7 +9341,11 @@ async function applyRuntimeSelection(appId, desiredStates) {
         for (const result of batch.results) {
             if (result.ok)
                 continue;
-            if (result.error_code === "activation_rejected" && result.record_id !== null
+            // A switch-on whose address resolved to nothing is the same kind of
+            // answer: about this one cheat, so the rest of the call goes on as it
+            // did when the bridge reported both under one code.
+            if ((result.error_code === "activation_rejected" || result.error_code === "address_unresolved")
+                && result.record_id !== null
                 && byId.get(result.record_id)?.active === true) {
                 refusals.set(result.record_id, result);
                 continue;
@@ -9495,7 +9513,11 @@ async function applyRuntimeSelection(appId, desiredStates) {
             return {
                 record_id: result.record_id,
                 label: desired?.label ?? `MemoryRecord ${result.record_id}`,
-                reason: "Cheat Engine ran it and it went straight back off.",
+                // The bridge's own sentence where the address never resolved, which
+                // names the module it could not find; the old one where it did.
+                reason: result.error_code === "address_unresolved"
+                    ? `${result.error ?? "Cheat Engine could not work out this cheat's address in the running game"}.`
+                    : "Cheat Engine ran it and it went straight back off.",
             };
         }),
         // Only what was asked to come on: a flag CE Decky would have written down
@@ -17630,8 +17652,12 @@ function Content() {
             // in the dialog speaks when nothing is missing, so the guess used to
             // stand alone, already disproved.
             const everyPatternFound = scan !== null && scanned > 0 && scan.missing.length === 0 && scan.not_checked.length === 0;
-            const stated = everyPatternFound && reason.includes(DIFFERENT_BUILD_EXPLANATION)
-                ? reason.replace(DIFFERENT_BUILD_EXPLANATION, EVERY_PATTERN_FOUND)
+            // A table that scans for nothing cannot have been refused for a pattern,
+            // so the same guess is answered the other way.
+            const noPatterns = scan !== null && scan.patterns === 0;
+            const replacement = everyPatternFound ? EVERY_PATTERN_FOUND : noPatterns ? NO_PATTERNS_SCANNED : null;
+            const stated = replacement !== null && reason.includes(DIFFERENT_BUILD_EXPLANATION)
+                ? reason.replace(DIFFERENT_BUILD_EXPLANATION, replacement)
                 : reason;
             if (stated !== reason)
                 logUi("panel.table_refusal_build_explanation_replaced", { table, patterns: scanned });

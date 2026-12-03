@@ -675,7 +675,13 @@ function refusalIsAboutTheTable(
   // A game that closed while a cheat was being switched on may have been closed
   // by that cheat, so the question about the table is still put; only what it
   // is said to have done changes.
-  if (failed.error_code !== "activation_rejected" && failed.error_code !== "target_exited") return false;
+  if (
+    failed.error_code !== "activation_rejected"
+    && failed.error_code !== "target_exited"
+    // Where the cheat points is still the table's to answer for, so the
+    // question is put; only what it is said to have done changes.
+    && failed.error_code !== "address_unresolved"
+  ) return false;
   const desired = failed.record_id === null ? undefined : desiredById.get(failed.record_id);
   return desired?.active === true;
 }
@@ -711,6 +717,11 @@ function describeMutationFailure(
       ? `The game closed while ${subject} was being switched off.`
       : `${subject} did not finish switching on: the game closed while it was being switched on. If the game closes every time this cheat is switched on, the cheat may not suit this version of the game.`;
   }
+  // Not the build either: Cheat Engine never had an address to switch the
+  // cheat on at. The bridge says which module it could not find, where it knows.
+  if (failed.error_code === "address_unresolved") {
+    return `${subject} did not switch on: ${failed.error ?? "Cheat Engine could not work out this cheat's address in the running game"}.`;
+  }
   return failed.error ?? `${subject} mutation failed.`;
 }
 
@@ -723,6 +734,9 @@ function describeMutationFailure(
  * the table was written for another build and wrote that into the mark.
  */
 export const DIFFERENT_BUILD_EXPLANATION = "A cheat table finds the game's code by scanning for patterns, so this normally means this table was written for a different build of the game.";
+
+/** What replaces `DIFFERENT_BUILD_EXPLANATION` for a table that scans for no pattern at all. */
+export const NO_PATTERNS_SCANNED = "This table does not scan for patterns, so this is not a pattern this build lacks.";
 
 /** What replaces `DIFFERENT_BUILD_EXPLANATION` when every pattern was found. */
 export const EVERY_PATTERN_FOUND = "Every byte pattern this table looks for was found in this game's main program, so this is not a pattern this build lacks.";
@@ -904,8 +918,12 @@ export async function applyRuntimeSelection(
   const settle = (batch: RuntimeBatchResult) => {
     for (const result of batch.results) {
       if (result.ok) continue;
+      // A switch-on whose address resolved to nothing is the same kind of
+      // answer: about this one cheat, so the rest of the call goes on as it
+      // did when the bridge reported both under one code.
       if (
-        result.error_code === "activation_rejected" && result.record_id !== null
+        (result.error_code === "activation_rejected" || result.error_code === "address_unresolved")
+        && result.record_id !== null
         && byId.get(result.record_id)?.active === true
       ) {
         refusals.set(result.record_id, result);
@@ -1092,7 +1110,11 @@ export async function applyRuntimeSelection(
       return {
         record_id: result.record_id as number,
         label: desired?.label ?? `MemoryRecord ${result.record_id}`,
-        reason: "Cheat Engine ran it and it went straight back off.",
+        // The bridge's own sentence where the address never resolved, which
+        // names the module it could not find; the old one where it did.
+        reason: result.error_code === "address_unresolved"
+          ? `${result.error ?? "Cheat Engine could not work out this cheat's address in the running game"}.`
+          : "Cheat Engine ran it and it went straight back off.",
       };
     }),
     // Only what was asked to come on: a flag CE Decky would have written down

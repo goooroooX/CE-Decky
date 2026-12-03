@@ -1370,6 +1370,10 @@ def _runtime_error_code(value: str) -> str:
         # The same record, from a game that had closed by the time it came back:
         # what the user is told then is about the game, not about the table.
         "target_exited",
+        # A switch-on refused because Cheat Engine resolved the record's own
+        # address to nothing, typically a module it cannot find in the game:
+        # about where the cheat points, not about a pattern this build lacks.
+        "address_unresolved",
         # A quiesce that could not put every record down. Its own code because
         # what follows from it is not a failure of the stop: the stop proceeds
         # either way, and this is the record of what was left switched on in a

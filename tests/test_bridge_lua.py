@@ -4094,3 +4094,93 @@ def test_a_module_that_never_loads_stops_being_asked_for(tmp_path: Path):
     assert fill["allocations"] == fill["frees"] == 1 + 12
     # The same answer each time is not registered again.
     assert fill["registers"] == 1
+
+
+# -- A refusal whose address resolved to nothing -----------------------------
+
+
+def _refused(run: BridgeRun, record_id: int):
+    return [item for item in run.status().results if item.record_id == record_id and not item.ok][-1]
+
+
+@pytest.mark.parametrize(
+    ("record", "code", "error"),
+    [
+        # A module Cheat Engine cannot find is named.
+        ({"address": "game.exe+3AF8EC"}, "address_unresolved",
+         "Cheat Engine could not find game.exe in the running game, so it cannot reach this cheat's address"),
+        ({"address": '"game.exe"+10'}, "address_unresolved",
+         "Cheat Engine could not find game.exe in the running game, so it cannot reach this cheat's address"),
+        # Nothing is guessed where no module is named: a pointer that read null
+        # is not a missing module.
+        ({"address": "[pBase]+10", "current_address": 0}, "address_unresolved",
+         "Cheat Engine could not work out this cheat's address in the running game"),
+        # An address that resolved is a refusal like any other.
+        ({"address": "00400000"}, "activation_rejected", "activation did not settle"),
+        # A script finds its own code; its refusal keeps the build explanation.
+        ({"address": "game.exe+10", "script": "[ENABLE]\n[DISABLE]\n"}, "activation_rejected", "activation did not settle"),
+    ],
+)
+def test_a_refused_switch_on_says_whether_the_address_itself_resolved(
+    tmp_path: Path, record: dict[str, object], code: str, error: str,
+):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "records": {5: {"active": False, "activation_never_settles": True, **record}},
+            "steps": [{"ticks": 4}],
+        },
+        controls={"control.txt": _control(RuntimeCommand(1, "set_active", 5, "1"))},
+    )
+    refused = _refused(run, 5)
+    assert (refused.error_code, refused.error) == (code, error)
+
+
+def test_a_refused_switch_off_is_never_about_the_address(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "records": {5: {"active": True, "restore_never_settles": True, "address": "game.exe+10"}},
+            "steps": [{"ticks": 4}],
+        },
+        controls={"control.txt": _control(RuntimeCommand(1, "set_active", 5, "0"))},
+    )
+    assert _refused(run, 5).error_code == "activation_rejected"
+
+
+def test_auto_load_reports_an_unresolved_address_in_the_same_words(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(startup=(StartupAction(record_id=5, kind="active", value="1", path=()),)),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "records": {5: {"active": False, "activation_never_settles": True, "address": "game.exe+10"}},
+            "steps": [{"ticks": 6}],
+        },
+    )
+    refused = next(item for item in run.status().results if item.generation == 0 and not item.ok)
+    assert refused.error_code == "address_unresolved"
+    assert refused.active is False
+    assert "could not find game.exe" in (refused.error or "")
+
+
+def test_a_game_that_closed_still_outranks_an_unresolved_address(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "records": {5: {"active": False, "activation_never_settles": True, "address": "game.exe+10"}},
+            "steps": [{"ticks": 1}, {"target_exited": True, "ticks": 4}],
+        },
+        controls={"control.txt": _control(RuntimeCommand(1, "set_active", 5, "1"))},
+    )
+    assert _refused(run, 5).error_code == "target_exited"

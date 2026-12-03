@@ -2155,7 +2155,10 @@ class PluginService:
             repairable=answer.repairable,
             elapsed_ms=answer.elapsed_ms, reason=answer.reason,
         )
-        return answer.as_dict()
+        # How many patterns the table holds, whatever the check could read: a
+        # table that holds none cannot have been refused for one, and an empty
+        # answer from a program that could not be read is not that.
+        return {**answer.as_dict(), "patterns": len(inspection.scans)}
 
     def _scan_answer(self, inspection, app_id: int | None, target_process: str | None) -> tuple[ScanCheck, str | None]:
         """Look for one table's patterns in the program this game runs.

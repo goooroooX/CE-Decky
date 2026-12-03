@@ -716,13 +716,16 @@ export function rememberedSelection(
  * parent saved as off to on when an active child requires it, so a saved
  * `false` is not evidence that off is what startup attempted. `target_exited`
  * is the same read-back from a game that had closed by then, and the question
- * is put for it too: the cheat may be what closed the game.
+ * is put for it too: the cheat may be what closed the game. `address_unresolved`
+ * is a refused enable whose address resolved to nothing, and is asked about
+ * with that explanation rather than the build one.
  */
 export function refusedStartupEnable(results: readonly RuntimeResult[]): RuntimeResult | null {
   return results.find((result) =>
     result.generation === 0
     && !result.ok
-    && (result.error_code === "activation_rejected" || result.error_code === "target_exited")
+    && (result.error_code === "activation_rejected" || result.error_code === "target_exited"
+      || result.error_code === "address_unresolved")
     && result.record_id !== null
     // Never `!== true`: a record that reported no state at all says nothing
     // about which direction was attempted.

@@ -1524,7 +1524,7 @@ describe("one refused cheat among several", () => {
   // batch whatever an earlier one did, as the real one does. A record in
   // `refuses` goes straight back off; one in `createdBy` exists only while the
   // script named for it is on.
-  function bridge(present: number[], refuses: number[], createdBy: Record<number, number> = {}) {
+  function bridge(present: number[], refuses: number[], createdBy: Record<number, number> = {}, unresolved: number[] = []) {
     let generation = 1;
     const results: any[] = [];
     const active = new Map(present.map((id) => [id, false]));
@@ -1535,6 +1535,12 @@ describe("one refused cheat among several", () => {
         const id = command.record_id;
         if (!exists(id)) {
           results.push({ generation, record_id: id, ok: false, active: null, value: null, error: "MemoryRecord missing", error_code: "record_missing" });
+        } else if (command.kind === "set_active" && command.value === "1" && unresolved.includes(id)) {
+          results.push({
+            generation, record_id: id, ok: false, active: false, value: null,
+            error: "Cheat Engine could not find game.exe in the running game, so it cannot reach this cheat's address",
+            error_code: "address_unresolved",
+          });
         } else if (command.kind === "set_active" && command.value === "1" && refuses.includes(id)) {
           results.push({ generation, record_id: id, ok: false, active: false, value: null, error: "activation did not settle", error_code: "activation_rejected" });
         } else {
@@ -1563,6 +1569,39 @@ describe("one refused cheat among several", () => {
     ]);
     // And what did work still counts as the table working.
     expect(api.confirmTableWorking).toHaveBeenCalledWith(10, "b".repeat(64), "session", 1);
+  });
+
+  it("switches the rest on past a cheat whose address resolved to nothing, and says why it did not", async () => {
+    // Reported as `activation_rejected` before, which let the rest of the call
+    // go on; a code of its own must not end the call instead.
+    const active = bridge([1, 2, 3], [], {}, [2]);
+
+    const outcome = await applyRuntimeSelection(10, [
+      { record_id: 1, active: true, value: null, label: "Health" },
+      { record_id: 2, active: true, value: null, label: "Lives" },
+      { record_id: 3, active: true, value: null, label: "Money" },
+    ]);
+
+    expect([...active]).toEqual([[1, true], [2, false], [3, true]]);
+    expect(outcome.refused).toEqual([{
+      record_id: 2, label: "Lives",
+      reason: "Cheat Engine could not find game.exe in the running game, so it cannot reach this cheat's address.",
+    }]);
+  });
+
+  it("asks about the table for a cheat whose address resolved to nothing, without blaming the build", async () => {
+    bridge([2], [], {}, [2]);
+
+    const failure = await applyRuntimeSelection(10, [
+      { record_id: 2, active: true, value: null, label: "Lives" },
+    ]).catch((cause) => cause);
+
+    expect(failure).toBeInstanceOf(RuntimeOperationError);
+    expect(failure.message).toBe(
+      "\u201cLives\u201d did not switch on: Cheat Engine could not find game.exe in the running game, so it cannot reach this cheat's address.",
+    );
+    expect(failure.message).not.toContain("different build");
+    expect(failure.tableRefused).toBe(true);
   });
 
   it("names what waited for a refused script, and nothing CE Decky only wrote down under it", async () => {

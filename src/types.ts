@@ -168,6 +168,8 @@ export interface TableScanCheck {
   not_checked: Array<{ name: string; reason: string }>;
   elapsed_ms: number;
   reason: string | null;
+  /** How many patterns the table holds, read from the table rather than the program. */
+  patterns?: number;
   /**
    * Whether a copy without the hooks of what is missing is one the backend can
    * prove. `null` means nobody asked, because nothing is missing or nothing was
@@ -417,9 +419,11 @@ export interface RuntimeResult {
    * `activation_rejected` means Cheat Engine accepted the change, finished, and
    * the record is still not in the requested state - for a script record, Cheat
    * Engine declining to run it. `target_exited` is the same outcome from a game
-   * that had closed by the time the bridge answered.
+   * that had closed by the time the bridge answered. `address_unresolved` is a
+   * refused switch-on whose record Cheat Engine resolved to no address at all,
+   * and its `error` says which module it could not find where it knows.
    */
-  error_code?: "record_missing" | "target_detached" | "address_list_unavailable" | "record_read_failed" | "mutation_failed" | "attach_failed" | "activation_rejected" | "target_exited" | "quiesce_in_progress" | null;
+  error_code?: "record_missing" | "target_detached" | "address_list_unavailable" | "record_read_failed" | "mutation_failed" | "attach_failed" | "activation_rejected" | "target_exited" | "address_unresolved" | "quiesce_in_progress" | null;
 }
 
 export interface RuntimeStatus {

@@ -79,6 +79,7 @@ vi.mock("../src/runtimeClient", async (importOriginal) => {
     ...runtimeClient,
     DIFFERENT_BUILD_EXPLANATION: actual.DIFFERENT_BUILD_EXPLANATION,
     EVERY_PATTERN_FOUND: actual.EVERY_PATTERN_FOUND,
+    NO_PATTERNS_SCANNED: actual.NO_PATTERNS_SCANNED,
   };
 });
 vi.mock("@decky/api", async () => {
@@ -1193,6 +1194,48 @@ describe("Home panel and managed setup", () => {
     expect(confirm.props.strDescription).not.toContain("different build");
     await act(async () => { confirm.props.onOK(); });
     await waitFor(() => expect(api.blockTable).toHaveBeenCalledWith(SHA, stated, 10));
+  });
+
+  it("answers the different-build guess for a table that scans for no pattern at all", async () => {
+    // Plain memory records and nothing to scan for, as in the report that led
+    // here: the dialog said the table was written for a different build.
+    const { DIFFERENT_BUILD_EXPLANATION, NO_PATTERNS_SCANNED } = await import("../src/runtimeClient");
+    api.checkTableScans.mockResolvedValueOnce({
+      source: "file", present: [], missing: [], not_checked: [], patterns: 0,
+      elapsed_ms: 0, reason: "this table scans for nothing", repairable: null, ambiguous: [],
+    });
+    api.blockTable.mockResolvedValue({});
+    renderContent();
+    const picker = await openPicker();
+    await picker.props.onTableRefused(`“Lives” did not switch on: Cheat Engine ran it and it went straight back off. ${DIFFERENT_BUILD_EXPLANATION}`);
+    const confirm = await waitFor(() => {
+      const found = modalState.nodes.find((node: any) => node.type === DeckyConfirmModal);
+      expect(found).toBeTruthy();
+      return found;
+    });
+
+    const stated = `“Lives” did not switch on: Cheat Engine ran it and it went straight back off. ${NO_PATTERNS_SCANNED}`;
+    expect(confirm.props.strDescription).toContain(stated);
+    expect(confirm.props.strDescription).not.toContain("different build");
+    await act(async () => { confirm.props.onOK(); });
+    await waitFor(() => expect(api.blockTable).toHaveBeenCalledWith(SHA, stated, 10));
+  });
+
+  it("keeps the guess when the program could not be read, because that is not a table without patterns", async () => {
+    const { DIFFERENT_BUILD_EXPLANATION } = await import("../src/runtimeClient");
+    api.checkTableScans.mockResolvedValueOnce({
+      source: "file", present: [], missing: [], not_checked: [], patterns: 3,
+      elapsed_ms: 0, reason: "this game's program could not be read: denied", repairable: null, ambiguous: [],
+    });
+    renderContent();
+    const picker = await openPicker();
+    await picker.props.onTableRefused(`“Lives” did not switch on: Cheat Engine ran it and it went straight back off. ${DIFFERENT_BUILD_EXPLANATION}`);
+    const confirm = await waitFor(() => {
+      const found = modalState.nodes.find((node: any) => node.type === DeckyConfirmModal);
+      expect(found).toBeTruthy();
+      return found;
+    });
+    expect(confirm.props.strDescription).toContain(DIFFERENT_BUILD_EXPLANATION);
   });
 
   it("says what makes room when the record list has none", async () => {

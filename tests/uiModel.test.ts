@@ -2105,6 +2105,10 @@ describe("refused startup enable", () => {
     // what it is said to have done is the panel's business, not this one's.
     expect(refusedStartupEnable([result(7, "target_exited", false)])?.record_id).toBe(7);
     expect(refusedStartupEnable([result(7, "target_exited", true)])).toBeNull();
+    // A refused enable whose address resolved to nothing is still put as the
+    // question; what the question says is the bridge's own sentence.
+    expect(refusedStartupEnable([result(7, "address_unresolved", false)])?.record_id).toBe(7);
+    expect(refusedStartupEnable([result(7, "address_unresolved", true)])).toBeNull();
   });
 
   it("ignores a record that reported no state at all", () => {
