@@ -95,6 +95,12 @@ const CHEAT_ROW_HEIGHT = 44;
  * paging through a table two records at a time.
  */
 const MIN_CHEAT_ROWS = 3;
+/**
+ * How long an Apply runs before the header says how far Cheat Engine has got.
+ * A press that settles in a moment needs no count; one that is still going
+ * after this is the one a reader starts to take for stuck.
+ */
+const APPLY_STATUS_AFTER_MS = 10_000;
 
 interface Props {
   appId: number;
@@ -279,6 +285,13 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
   const [unavailableRecords, setUnavailableRecords] = useState<Set<number>>(new Set());
   const [applying, setApplying] = useState(false);
   const applyingRef = useRef(false);
+  // How many of this Apply's switches Cheat Engine has answered, of how many.
+  // It answers them one at a time, about a second and a half for one that does
+  // not switch on, so an Apply that runs long is said to be moving rather than
+  // only grey. Only once it has run long: most finish in a moment, and a count
+  // that flashed past on every one of them would be noise.
+  const [applyProgress, setApplyProgress] = useState<{ answered: number; total: number } | null>(null);
+  const [applyRunningLong, setApplyRunningLong] = useState(false);
   // What the last Apply left switched on because the table's own code was not
   // read as surviving those cheats being switched off. Handed to the caller,
   // which is what puts it in front of the user.
@@ -691,6 +704,9 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     let committedDurable = false;
     let mutatedRuntime = false;
     const operation = startUiOperation("cheats.apply", { app_id: appId, table_sha: inspection.sha256, active_changes: touchedActive.size, value_changes: touchedValues.size });
+    // Started where the `finally` below is certain to clear it: one left running
+    // would mark the next Apply as long before it had begun.
+    const runningLong = window.setTimeout(() => setApplyRunningLong(true), APPLY_STATUS_AFTER_MS);
     try {
       // Switching a cheat on switches on every script that encloses it, because
       // Cheat Engine only creates the inner record while the outer script runs.
@@ -1021,7 +1037,10 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         onSnapshotInvalidated?.();
         mutatedRuntime = true;
       }
-      const confirmed = await applyRuntimeSelection(appId, desired);
+      const confirmed = await applyRuntimeSelection(
+        appId, desired, (answered, total) => setApplyProgress({ answered, total }),
+      );
+      setApplyProgress(null);
       const refused = confirmed.refused ?? [];
       if (refused.length > 0) {
         logUi("cheats.not_switched_on", {
@@ -1160,6 +1179,9 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     } finally {
       applyingRef.current = false;
       setApplying(false);
+      setApplyProgress(null);
+      window.clearTimeout(runningLong);
+      setApplyRunningLong(false);
     }
   };
 
@@ -1230,7 +1252,9 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
                   them. */}
               <div style={headerTextStyle} data-testid="cheats-summary">
                 <div style={headerLabelStyle}>
-                  {`${activeLabel}${unsavedCount > 0 ? ` \u00b7 ${unsavedCount} unapplied` : ""}`}
+                  {applying && applyRunningLong && applyProgress
+                    ? `${activeLabel} \u00b7 applying ${applyProgress.answered} of ${applyProgress.total}`
+                    : `${activeLabel}${unsavedCount > 0 ? ` \u00b7 ${unsavedCount} unapplied` : ""}`}
                   {tight ? <span style={headerInlineCountStyle}>{` \u00b7 ${countsLine}`}</span> : null}
                 </div>
                 {tight ? null : <div style={headerDescriptionStyle}>{countsLine}</div>}
@@ -1242,6 +1266,11 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
                   is reported in place instead. */}
               {loading && (
                 <div style={headerSpinnerStyle} data-testid="cheats-loading">
+                  <Spinner style={{ width: 16, height: 16 }} />
+                </div>
+              )}
+              {applying && applyRunningLong && !loading && (
+                <div style={headerSpinnerStyle} data-testid="cheats-applying">
                   <Spinner style={{ width: 16, height: 16 }} />
                 </div>
               )}

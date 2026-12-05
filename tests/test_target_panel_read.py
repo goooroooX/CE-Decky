@@ -146,3 +146,48 @@ def test_a_row_names_the_rows_it_holds_so_one_of_them_can_be_pressed(capsys):
     panel_read._print(answer, None, False)
     assert "rows inside: cheat-row-7, cheat-row-8" in capsys.readouterr().out
     assert "_INNER" in panel_read._READ and "inner:" in panel_read._READ
+
+
+def _confirm_modal_tags(source: str):
+    """Each `<...ConfirmModal` tag in a source file, up to the end of its own props.
+
+    The props end at the first `/>` or `>` outside every `{...}`, which is where
+    a JSX prop's own markup, such as a description written as elements, lives.
+    """
+    import re
+
+    for match in re.finditer(r"<\w*ConfirmModal\b", source):
+        depth = 0
+        for at in range(match.end(), len(source)):
+            char = source[at]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+            elif char == ">" and depth == 0:
+                yield source.count("\n", 0, match.start()) + 1, source[match.start():at + 1]
+                break
+
+
+def test_every_steam_dialog_the_plugin_opens_carries_the_mark_the_reader_looks_for():
+    """A `ConfirmModal` without the mark is one this reader can neither see nor answer.
+
+    The question a refused table puts was one: a device run reached it and had
+    to ask a person to press **Keep it**. The mark is also the whole of what keeps
+    the rest of Steam's dialogs out of reach, so the class the plugin sets and the
+    class the reader looks for have to be the same one.
+    """
+    import re
+
+    density = (ROOT / "src" / "components" / "PanelDensity.tsx").read_text(encoding="utf-8")
+    marked = re.search(r'^export const PLUGIN_DIALOG_CLASS = "([\w-]+)";$', density, re.MULTILINE)
+    assert marked is not None, "PanelDensity.tsx no longer declares the dialog mark"
+    assert f'.{marked.group(1)}"' in panel_read._SCREEN and f'"{marked.group(1)}"' in panel_read._SCREEN
+
+    found = []
+    for path in sorted((ROOT / "src").rglob("*.tsx")):
+        for line, tag in _confirm_modal_tags(path.read_text(encoding="utf-8")):
+            found.append((path.relative_to(ROOT), line))
+            assert "className={PLUGIN_DIALOG_CLASS}" in tag, f"{path.relative_to(ROOT)}:{line} opens a dialog without the mark"
+    # The five there are today; a scan that found none would pass by reading nothing.
+    assert len(found) >= 5, found

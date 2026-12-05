@@ -4,7 +4,7 @@ Versions are listed newest first. Entries are concise summaries of notable outco
 
 ## 0.9.38 — 2026-12-05
 
-- [Fixed] **Apply** with several cheats that do not switch on no longer fails with "Runtime generation … is still pending": CE Decky waits for as long as Cheat Engine keeps answering, one cheat after another, and then reports the cheats that did not switch on as it does for a smaller Apply. Reading the cheats again after a change, and the next press, wait for Cheat Engine to finish the change before them instead of being refused, and a Cheat Engine that stops answering is said to have stopped, with how far it got.
+- [Fixed] **Apply** with several cheats that do not switch on no longer fails with "Runtime generation … is still pending": CE Decky waits for as long as Cheat Engine keeps answering, one cheat after another, shows how many it has answered once an Apply has run for ten seconds, and then reports the cheats that did not switch on as it does for a smaller Apply. Reading the cheats again after a change, and the next press, wait for Cheat Engine to finish the change before them instead of being refused, and a Cheat Engine that stops answering is said to have stopped, with how far it got.
 
 ## 0.9.37 — 2026-12-03
 

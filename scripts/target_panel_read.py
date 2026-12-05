@@ -65,10 +65,18 @@ identity by where the control is rather than by what it says. And a control that
 is disabled is reported as disabled rather than activated, because a press Steam
 would have refused is not evidence about anything.
 
-None of this fabricates controller input, and none of it reaches Steam's own
-interface: it is this plugin's own buttons, the ones its component tests press
-by the same names. A running game and Steam's own interface are what still needs
-a person at the device.
+A Steam dialog this plugin opens, such as the question a refused table puts, is
+one of its screens too. It is Steam's own `ConfirmModal`, so nothing of this
+plugin's is drawn in it; the plugin marks it `ce-decky-dialog` instead, and this
+reads it as a row named `dialog-text` holding its words and `untagged-controls`
+holding its answers, which `--press "Keep it"` reaches like any other. That row
+name is not a test id the page carries, so it is not a scope to press in.
+
+None of this fabricates controller input, and none of it reaches the rest of
+Steam's interface: it is this plugin's own buttons, the ones its component tests
+press by the same names, and the answers of the dialogs it marked as its own. A
+running game and the rest of Steam's interface are what still needs a person at
+the device.
 
 Works the same against the machine it runs on and against a Steam Deck over
 SSH, because it is the device's own CEF endpoint either way: run it on the
@@ -114,8 +122,18 @@ MAX_DEPTH = 12
 # the last block in the document was once the window behind the one on screen.
 # Both questions fall back to the document's order where the page has no
 # layout to ask, which is what the component tests run in.
+#
+# A surface is a dense block this plugin draws, or a Steam dialog it opens,
+# which it marks `ce-decky-dialog` because a `ConfirmModal` is Steam's own markup
+# with nothing of this plugin's inside it. That mark is what keeps the rest of
+# Steam's interface out of reach: a dialog without it is never read or pressed.
+# Where the mark lands relative to the dialog form is Steam's choice, so the
+# screen is the form around it, or else the form inside it, or else the mark.
 _SCREEN = r"""
-  const screenOf = (panel) => panel.closest('[role="dialog"]') || panel;
+  const SURFACES = ".ce-decky-dense, .ce-decky-dialog";
+  const isDialogMark = (node) => Boolean(node.classList && node.classList.contains("ce-decky-dialog"));
+  const screenOf = (panel) => panel.closest('[role="dialog"]')
+    || (isDialogMark(panel) && panel.querySelector('[role="dialog"]')) || panel;
   // Whether a user could press this now: scrolled to, as they would scroll to
   // it, and then the thing on top at its middle is it or inside it.
   const onTop = (node) => {
@@ -192,13 +210,42 @@ _READ = """
   const under = document.elementFromPoint(Math.round(window.innerWidth / 2), window.innerHeight - 2);
   const bar = under && !under.closest(".ce-decky-dense") ? under.getBoundingClientRect() : null;
   const usable = bar && bar.top > window.innerHeight / 2 ? Math.round(bar.top) : window.innerHeight;
+  // A dialog's words, with its buttons and its own rows left to themselves, so
+  // the question is read whole rather than run into the answers under it.
+  const wordsOutside = (root) => {
+    const parts = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.parentElement && node.parentElement.closest("button, [data-testid]")) continue;
+      parts.push(node.textContent || "");
+    }
+    return parts.join(" ").replace(/\\s+/g, " ").trim();
+  };
   const surfaces = [];
-  for (const panel of Array.from(document.querySelectorAll(".ce-decky-dense"))) {
+  for (const panel of Array.from(document.querySelectorAll(SURFACES))) {
+    const dialog = isDialogMark(panel);
     const rows = [];
-    for (const row of Array.from(panel.querySelectorAll("[data-testid]"))) {
+    if (dialog) {
+      // Steam's dialog has no row of this plugin's to hold its question, so the
+      // question is a row of its own. Named for what it is, and not a test id:
+      // nothing in the page carries it, so it is not a scope to press in.
+      const screen = screenOf(panel);
+      const box = screen.getBoundingClientRect();
+      rows.push({
+        testid: "dialog-text",
+        text: wordsOutside(screen).slice(0, 2000),
+        height: Math.round(box.height),
+        controls: [],
+        clipped: 0,
+      });
+    }
+    // A dialog's rows are wherever in it Steam put this plugin's description,
+    // which need not be inside the element the mark landed on.
+    const rowRoot = dialog ? screenOf(panel) : panel;
+    for (const row of Array.from(rowRoot.querySelectorAll("[data-testid]"))) {
       // A row nested inside another row is reported once, by the outer one.
       let depth = 0;
-      for (let parent = row.parentElement; parent && parent !== panel; parent = parent.parentElement) {
+      for (let parent = row.parentElement; parent && parent !== rowRoot; parent = parent.parentElement) {
         if (parent.hasAttribute("data-testid")) { depth = -1; break; }
         if (++depth > MAX_DEPTH) break;
       }
@@ -221,7 +268,10 @@ _READ = """
     // of a window and not its `Use this table` could open a screen and never
     // answer it. Found from the window rather than from the block, and reported
     // as a row of this surface so it is pressed by name like any other.
-    let footerHost = panel.parentElement;
+    // Not for a Steam dialog, whose answers are its own buttons: a walk up from
+    // one reaches the screen it was opened over, and would file that screen's
+    // footer as this dialog's.
+    let footerHost = dialog ? null : panel.parentElement;
     for (let hop = 0; footerHost && hop < MAX_DEPTH; hop++) {
       // Action groups and paged navigation both sit outside the dense block.
       // One inside the block is already one of its rows: a panel's own action
@@ -467,11 +517,14 @@ _PRESS = r"""
   // A screen is its dense block and, for a modal, the footer beside it: the
   // footer holds the decision the window exists for, and it sits outside the
   // block by design. Both are the same screen, so they share its depth.
-  const panels = Array.from(document.querySelectorAll(".ce-decky-dense")).map((panel) => {
+  const panels = Array.from(document.querySelectorAll(SURFACES)).map((panel) => {
     // A modal is its whole dialog, which holds its footer and any control it
     // keeps outside the block; the panel, which is in no dialog, keeps looking
-    // for the footer beside it.
+    // for the footer beside it. A Steam dialog this plugin opened is only ever
+    // itself: its answers are inside it, and a footer found beside it belongs
+    // to the screen it was opened over.
     if (screenOf(panel) !== panel) return [screenOf(panel)];
+    if (isDialogMark(panel)) return [panel];
     const boxes = [panel];
     for (let host = panel.parentElement, hop = 0; host && hop < 6; host = host.parentElement, hop++) {
       const footer = Array.from(host.querySelectorAll('[data-testid$="-actions"], [data-testid$="-footer"]'))
@@ -564,10 +617,14 @@ _PRESS = r"""
 _DESCRIBE = r"""
 (() => {
   const wanted = %(testid)s;
+%(screen)s
   const text = (node) => (node.textContent || "").replace(/\s+/g, " ").trim();
   const seen = [];
+  // Every row of every surface, a Steam dialog's from the whole of it, as the
+  // read takes them.
   const rows = wanted === null
-    ? Array.from(document.querySelectorAll(".ce-decky-dense [data-testid]"))
+    ? Array.from(new Set(Array.from(document.querySelectorAll(SURFACES)).flatMap((panel) =>
+      Array.from((isDialogMark(panel) ? screenOf(panel) : panel).querySelectorAll("[data-testid]")))))
     : Array.from(document.querySelectorAll('[data-testid="' + wanted + '"]'));
   for (const row of rows) {
     if (row.getClientRects().length === 0) continue;
@@ -616,7 +673,7 @@ _CHOOSE = r"""
   const drawn = (node) => node.getClientRects().length > 0;
   const text = (node) => (node.textContent || "").replace(/\s+/g, " ").trim();
 %(screen)s
-  const panels = Array.from(document.querySelectorAll(".ce-decky-dense")).filter(drawn);
+  const panels = Array.from(document.querySelectorAll(SURFACES)).filter(drawn);
   let roots;
   if (scope !== null) {
     roots = Array.from(document.querySelectorAll('[data-testid="' + scope + '"]')).filter(drawn);
@@ -841,7 +898,7 @@ def describe(pages: list[dict[str, Any]], testid: str | None, timeout: float) ->
     For the two questions the summary cannot answer - what a long row actually
     says, and how to reach a control this reader cannot name. Read only.
     """
-    expression = _DESCRIBE % {"testid": json.dumps(testid)}
+    expression = _DESCRIBE % {"testid": json.dumps(testid), "screen": _SCREEN}
     best: dict[str, Any] = {"rows": []}
     for page in pages:
         url = str(page.get("webSocketDebuggerUrl", ""))

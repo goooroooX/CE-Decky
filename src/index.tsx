@@ -93,7 +93,7 @@ import { DIFFERENT_BUILD_EXPLANATION, type RefusedActivation, EVERY_PATTERN_FOUN
 import { aggregateTableHolders, tableHolderIds, tableOwnerNames } from "./tableHolders";
 import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
 import { HomePanel } from "./components/HomePanel";
-import { focusFirstEnabled } from "./components/PanelDensity";
+import { PLUGIN_DIALOG_CLASS, focusFirstEnabled } from "./components/PanelDensity";
 import { showActionFailure, showCheatsNotSwitchedOn } from "./modals/ActionFailureModal";
 import { AdvancedModal, type AdvancedContextSnapshot } from "./modals/AdvancedModal";
 import { UpdateModal } from "./modals/UpdateModal";
@@ -1849,6 +1849,7 @@ function Content() {
     if (force) {
       const confirm = showModal(
         <DeckyConfirmModal
+          className={PLUGIN_DIALOG_CLASS}
           strTitle="Reinstall Cheat Engine"
           strDescription="CE Decky will download and extract the reviewed Cheat Engine release again. The current installation keeps working until the replacement is verified, and setup can be cancelled at any time."
           strOKButtonText="Reinstall"
@@ -1874,6 +1875,7 @@ function Content() {
     // a "\n\n" would collapse and run the cause straight into the way out.
     const dialog = showModal(
       <DeckyConfirmModal
+        className={PLUGIN_DIALOG_CLASS}
         bAlertDialog
         strTitle="Cheat Engine could not be downloaded"
         strDescription={(
@@ -2945,6 +2947,7 @@ function Content() {
       // there is none the dialog is the two answers it has always been.
       const confirm = showModal(
       <DeckyConfirmModal
+        className={PLUGIN_DIALOG_CLASS}
         strTitle="This table did not work"
         strDescription={`${stated}${scanSentence ? ` ${scanSentence}` : ""}${noRepair}${question} These exact bytes are then marked as not working: the copy stays on this device and search still shows it, but nothing can be set to use it again until you clear the mark, and a source may still offer another version. Keeping it changes nothing.`}
         strOKButtonText={repairable ? "Try a repaired copy" : "Stop using it"}

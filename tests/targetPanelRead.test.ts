@@ -79,6 +79,53 @@ describe("target panel reader's screens", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  // Steam decides where a `ConfirmModal`'s class lands, on the dialog form or
+  // on a box around it, so both are read the same.
+  it.each([
+    ["on the dialog form", `<form role="dialog" class="ce-decky-dialog"><div>This table did not work</div>
+      <div>Keeping it changes nothing.</div><button>Stop using it</button><button>Keep it</button></form>`],
+    ["around the dialog form", `<div class="ce-decky-dialog"><form role="dialog"><div>This table did not work</div>
+      <div>Keeping it changes nothing.</div><button>Stop using it</button><button>Keep it</button></form></div>`],
+  ])("reads and answers a Steam dialog this plugin marked %s", (_where, markup) => {
+    document.body.innerHTML = markup;
+    layout(null);
+    const keep = vi.fn();
+    const stop = vi.fn();
+    const [stopButton, keepButton] = Array.from(document.querySelectorAll("button"));
+    stopButton.addEventListener("click", stop);
+    keepButton.addEventListener("click", keep);
+    const rows = JSON.parse(window.eval(read)).surfaces[0].rows;
+    expect(rows.find((row: { testid: string }) => row.testid === "dialog-text").text)
+      .toBe("This table did not work Keeping it changes nothing.");
+    expect(rows.find((row: { testid: string }) => row.testid === "untagged-controls").controls
+      .map((control: { label: string }) => control.label)).toEqual(["Stop using it", "Keep it"]);
+    expect(JSON.parse(window.eval(pressing("Keep it")))).toMatchObject({ pressed: true });
+    expect(keep).toHaveBeenCalledOnce();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it("never reads or answers a Steam dialog this plugin did not mark", () => {
+    document.body.innerHTML = `<form role="dialog"><div>Exit game?</div><button>Keep it</button></form>`;
+    layout(null);
+    const keep = vi.fn();
+    document.querySelector("button")!.addEventListener("click", keep);
+    expect(JSON.parse(window.eval(read)).surfaces).toEqual([]);
+    expect(JSON.parse(window.eval(pressing("Keep it"))).pressed).toBe(false);
+    expect(keep).not.toHaveBeenCalled();
+  });
+
+  it("does not file the footer of the screen under a marked dialog as the dialog's", () => {
+    document.body.innerHTML = `<main><div class="ce-decky-dense"><div data-testid="cheat-list">Cheats</div></div>
+      <div data-testid="cheat-footer"><button>Apply</button></div>
+      <div class="ce-decky-dialog"><form role="dialog"><div>This table did not work</div><button>Keep it</button></form></div></main>`;
+    layout(null);
+    const surfaces = JSON.parse(window.eval(read)).surfaces;
+    const dialog = surfaces.find((surface: { rows: { testid: string }[] }) =>
+      surface.rows.some((row) => row.testid === "dialog-text"));
+    expect(dialog.rows.map((row: { testid: string }) => row.testid)).toEqual(["dialog-text", "untagged-controls"]);
+    expect(dialog.rows[1].controls.map((control: { label: string }) => control.label)).toEqual(["Keep it"]);
+  });
+
   it("presses the control on the screen in front, not the last one in the document", () => {
     document.body.innerHTML = `<form role="dialog" id="front"><div class="ce-decky-dense"><button>Use this game</button></div></form>
       <form role="dialog" id="behind"><div class="ce-decky-dense"><button>Use this game</button></div></form>`;

@@ -241,8 +241,9 @@ describe("runtime ACK client", () => {
   describe("a batch Cheat Engine answers one cheat after another", () => {
     // Twelve switch-ons the bridge refuses, which it answers in order, each
     // about a second and a half after the last. Polls stand in for time: the
-    // panel gives up after this many in a row with no new answer.
-    const IDLE_POLLS = 96;
+    // panel gives up after this many in a row with no new answer, one more
+    // than the twelve-second budget holds intervals.
+    const IDLE_POLLS = 97;
     const specs = Array.from({ length: 12 }, (_, index) => (
       { kind: "set_active" as const, record_id: 100 + index, value: "1" }
     ));
@@ -261,7 +262,13 @@ describe("runtime ACK client", () => {
         return 0 as unknown as ReturnType<typeof window.setTimeout>;
       }) as typeof window.setTimeout);
     });
-    afterEach(() => timeout.mockRestore());
+    afterEach(() => {
+      timeout.mockRestore();
+      // `clearAllMocks` leaves an implementation in place, and these hold a
+      // bridge that never finishes: no case after them may inherit one.
+      api.getRuntimeStatus.mockReset();
+      api.writeRuntimeCommands.mockReset();
+    });
 
     it("keeps waiting while the answers keep coming, past what one wait for the whole batch allowed", async () => {
       // A fixed wait for the whole batch reported these twelve as a batch still
@@ -291,6 +298,43 @@ describe("runtime ACK client", () => {
       expect(failure.pendingGenerations).toEqual(specs.map((_, index) => 5 + index));
       // The poll that saw the third answer, then a whole budget of silence.
       expect(polls).toBe(1 + IDLE_POLLS);
+    });
+
+    it("says how far an Apply has got, from the first switch sent to the last one answered", async () => {
+      // Reads are answered at once and switches one a poll, as the bridge does.
+      const results: any[] = [];
+      const queue: any[] = [];
+      const active = new Set<number>();
+      let next = 1;
+      api.writeRuntimeCommands.mockImplementation(async (_app: number, commands: any[]) => {
+        queue.push(...commands);
+        next += commands.length;
+        return { ok: true, count: commands.length, next_generation: next };
+      });
+      api.getRuntimeStatus.mockImplementation(async () => {
+        while (queue.length > 0 && queue[0].kind === "query") {
+          const query = queue.shift();
+          results.push({ generation: query.generation, record_id: query.record_id, ok: true, active: active.has(query.record_id), value: "1", error: null });
+        }
+        const command = queue.shift();
+        if (command) {
+          active.add(command.record_id);
+          results.push({ generation: command.generation, record_id: command.record_id, ok: true, active: true, value: "1", error: null });
+        }
+        return { ...envelope(next, [...results]), answered_generation: results.length === 0 ? 0 : results[results.length - 1].generation };
+      });
+
+      const seen: string[] = [];
+      await applyRuntimeSelection(
+        10, [7, 8, 9].map((record_id) => ({ record_id, active: true, value: "1" })),
+        (answered, total) => seen.push(`${answered}/${total}`),
+      );
+      expect(seen[0]).toBe("0/3");
+      expect(seen.at(-1)).toBe("3/3");
+      expect(seen).toEqual(expect.arrayContaining(["1/3", "2/3"]));
+      // Never backwards: a count that went down would read as work undone.
+      const counts = seen.map((entry) => Number(entry.split("/")[0]));
+      expect(counts).toEqual([...counts].sort((a, b) => a - b));
     });
 
     it("says a change nothing answered was not answered, without a count of none", async () => {

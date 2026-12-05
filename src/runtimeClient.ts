@@ -138,9 +138,10 @@ const ACK_POLL_INTERVAL_MS = 125;
 // Apply as a batch still pending, every time the user pressed Apply again.
 const BRIDGE_COMMAND_BUDGET_MS = 12_000;
 // Counted in polls rather than on a clock, so no clock correction can stretch or
-// cut it: each poll waits at least the interval, so this many in a row without
-// a new answer is at least the budget.
-const ACK_IDLE_POLLS = Math.ceil(BRIDGE_COMMAND_BUDGET_MS / ACK_POLL_INTERVAL_MS);
+// cut it. Every poll but the first after a write follows a wait of at least the
+// interval, so one poll more than the budget holds intervals is at least the
+// budget, whichever poll the silence starts at.
+const ACK_IDLE_POLLS = Math.ceil(BRIDGE_COMMAND_BUDGET_MS / ACK_POLL_INTERVAL_MS) + 1;
 const BUDGET_SECONDS = Math.round(BRIDGE_COMMAND_BUDGET_MS / 1000);
 // Cheat Engine builds a script's records after the script runs, so the first
 // query after an activation can legitimately still find nothing.
@@ -405,18 +406,28 @@ async function waitForEarlierCommands(appId: number, before: RuntimeEnvelope): P
   }
 }
 
+/**
+ * How far Cheat Engine has got through the changes one call sent it: how many it
+ * has answered, of how many. A batch the bridge answers one cheat at a time can
+ * take a minute, and a screen that only greyed itself out for that long looked
+ * stuck.
+ */
+export type RuntimeProgress = (answered: number, total: number) => void;
+
 export function sendRuntimeBatchAndWait(
   appId: number,
   specs: readonly RuntimeCommandSpec[],
   expectedEnvelope?: RuntimeEnvelope,
+  onAnswered?: (answered: number) => void,
 ): Promise<RuntimeBatchResult> {
-  return inRuntimeLane(appId, () => sendRuntimeBatchNow(appId, specs, expectedEnvelope));
+  return inRuntimeLane(appId, () => sendRuntimeBatchNow(appId, specs, expectedEnvelope, onAnswered));
 }
 
 async function sendRuntimeBatchNow(
   appId: number,
   specs: readonly RuntimeCommandSpec[],
   expectedEnvelope?: RuntimeEnvelope,
+  onAnswered?: (answered: number) => void,
 ): Promise<RuntimeBatchResult> {
   if (specs.length < 1) throw new Error("Runtime command batch is empty.");
   if (specs.length > COMMAND_BATCH_SIZE) throw new Error(`Runtime command batch exceeds ${COMMAND_BATCH_SIZE} commands.`);
@@ -522,6 +533,7 @@ async function sendRuntimeBatchNow(
     if (highest > answered) {
       answered = highest;
       idlePolls = 0;
+      onAnswered?.(answered - start + 1);
     } else if (++idlePolls >= ACK_IDLE_POLLS) {
       break;
     }
@@ -882,6 +894,7 @@ export interface RefusedActivation {
 export async function applyRuntimeSelection(
   appId: number,
   desiredStates: readonly RuntimeDesiredState[],
+  onProgress?: RuntimeProgress,
 ): Promise<RuntimeBatchResult & {
   compatibilityConfirmed?: boolean;
   compatibilityMayHaveChanged?: boolean;
@@ -1061,12 +1074,22 @@ export async function applyRuntimeSelection(
   }
 
   let lastEnvelope = before.envelope;
-  for (let offset = 0; offset < mutations.length; offset += COMMAND_BATCH_SIZE) {
+  // Counted over the whole call: the switches it sends, and the ones it can
+  // only send once the scripts that create them are on.
+  let sent = 0;
+  let total = mutations.length;
+  const answeredBatch = async (specs: readonly RuntimeCommandSpec[]) => {
+    const offset = sent;
+    if (total > 0) onProgress?.(offset, total);
     const batch = await sendRuntimeBatchAndWait(
-      appId,
-      mutations.slice(offset, offset + COMMAND_BATCH_SIZE),
-      before.envelope,
+      appId, specs, before.envelope, (answered) => onProgress?.(offset + answered, total),
     );
+    sent += specs.length;
+    onProgress?.(sent, total);
+    return batch;
+  };
+  for (let offset = 0; offset < mutations.length; offset += COMMAND_BATCH_SIZE) {
+    const batch = await answeredBatch(mutations.slice(offset, offset + COMMAND_BATCH_SIZE));
     assertSameSession(before.envelope, batch.envelope, appId);
     settle(batch);
     lastEnvelope = batch.envelope;
@@ -1103,10 +1126,9 @@ export async function applyRuntimeSelection(
         pending.push(...commandsFor(desired, result));
         stillMissing.delete(result.record_id);
       }
+      total += pending.length;
       for (let offset = 0; offset < pending.length; offset += COMMAND_BATCH_SIZE) {
-        const batch = await sendRuntimeBatchAndWait(
-          appId, pending.slice(offset, offset + COMMAND_BATCH_SIZE), before.envelope,
-        );
+        const batch = await answeredBatch(pending.slice(offset, offset + COMMAND_BATCH_SIZE));
         assertSameSession(before.envelope, batch.envelope, appId);
         settle(batch);
         lastEnvelope = batch.envelope;

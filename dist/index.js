@@ -1888,6 +1888,16 @@ function latchChrome(held, list, footer, bottomPadding = 0, settled = true) {
 }
 
 const DENSE_PANEL_CLASS = "ce-decky-dense";
+/**
+ * The mark on a Steam dialog this plugin opens, which carries no style at all.
+ *
+ * A `ConfirmModal` is drawn in Steam's own markup with none of this plugin's
+ * blocks inside it, so `scripts/target_panel_read.py` could neither see the
+ * question a refused table puts nor press **Keep it**, and a device run that
+ * reached it had to ask a person to answer. This is how the reader tells such a
+ * dialog from the rest of Steam's interface, which it never touches.
+ */
+const PLUGIN_DIALOG_CLASS = "ce-decky-dialog";
 const ELLIPSIS_CLASS = "ce-decky-ellipsis";
 const WRAP_CLASS = "ce-decky-wrap";
 const HEADING_CLASS = "ce-decky-heading";
@@ -8708,9 +8718,10 @@ const ACK_POLL_INTERVAL_MS = 125;
 // Apply as a batch still pending, every time the user pressed Apply again.
 const BRIDGE_COMMAND_BUDGET_MS = 12000;
 // Counted in polls rather than on a clock, so no clock correction can stretch or
-// cut it: each poll waits at least the interval, so this many in a row without
-// a new answer is at least the budget.
-const ACK_IDLE_POLLS = Math.ceil(BRIDGE_COMMAND_BUDGET_MS / ACK_POLL_INTERVAL_MS);
+// cut it. Every poll but the first after a write follows a wait of at least the
+// interval, so one poll more than the budget holds intervals is at least the
+// budget, whichever poll the silence starts at.
+const ACK_IDLE_POLLS = Math.ceil(BRIDGE_COMMAND_BUDGET_MS / ACK_POLL_INTERVAL_MS) + 1;
 const BUDGET_SECONDS = Math.round(BRIDGE_COMMAND_BUDGET_MS / 1000);
 // Cheat Engine builds a script's records after the script runs, so the first
 // query after an activation can legitimately still find nothing.
@@ -8953,10 +8964,10 @@ async function waitForEarlierCommands(appId, before) {
         }
     }
 }
-function sendRuntimeBatchAndWait(appId, specs, expectedEnvelope) {
-    return inRuntimeLane(appId, () => sendRuntimeBatchNow(appId, specs, expectedEnvelope));
+function sendRuntimeBatchAndWait(appId, specs, expectedEnvelope, onAnswered) {
+    return inRuntimeLane(appId, () => sendRuntimeBatchNow(appId, specs, expectedEnvelope, onAnswered));
 }
-async function sendRuntimeBatchNow(appId, specs, expectedEnvelope) {
+async function sendRuntimeBatchNow(appId, specs, expectedEnvelope, onAnswered) {
     if (specs.length < 1)
         throw new Error("Runtime command batch is empty.");
     if (specs.length > COMMAND_BATCH_SIZE)
@@ -9048,6 +9059,7 @@ async function sendRuntimeBatchNow(appId, specs, expectedEnvelope) {
         if (highest > answered) {
             answered = highest;
             idlePolls = 0;
+            onAnswered?.(answered - start + 1);
         }
         else if (++idlePolls >= ACK_IDLE_POLLS) {
             break;
@@ -9329,7 +9341,7 @@ function wantedValue(desired) {
     }
     return desired.value;
 }
-async function applyRuntimeSelection(appId, desiredStates) {
+async function applyRuntimeSelection(appId, desiredStates, onProgress) {
     const byId = new Map();
     for (const state of desiredStates) {
         if (!Number.isInteger(state.record_id) || state.record_id < 0) {
@@ -9480,8 +9492,21 @@ async function applyRuntimeSelection(appId, desiredStates) {
         mutations.push(...commandsFor(desired, observed));
     }
     let lastEnvelope = before.envelope;
+    // Counted over the whole call: the switches it sends, and the ones it can
+    // only send once the scripts that create them are on.
+    let sent = 0;
+    let total = mutations.length;
+    const answeredBatch = async (specs) => {
+        const offset = sent;
+        if (total > 0)
+            onProgress?.(offset, total);
+        const batch = await sendRuntimeBatchAndWait(appId, specs, before.envelope, (answered) => onProgress?.(offset + answered, total));
+        sent += specs.length;
+        onProgress?.(sent, total);
+        return batch;
+    };
     for (let offset = 0; offset < mutations.length; offset += COMMAND_BATCH_SIZE) {
-        const batch = await sendRuntimeBatchAndWait(appId, mutations.slice(offset, offset + COMMAND_BATCH_SIZE), before.envelope);
+        const batch = await answeredBatch(mutations.slice(offset, offset + COMMAND_BATCH_SIZE));
         assertSameSession(before.envelope, batch.envelope, appId);
         settle(batch);
         lastEnvelope = batch.envelope;
@@ -9522,8 +9547,9 @@ async function applyRuntimeSelection(appId, desiredStates) {
                 pending.push(...commandsFor(desired, result));
                 stillMissing.delete(result.record_id);
             }
+            total += pending.length;
             for (let offset = 0; offset < pending.length; offset += COMMAND_BATCH_SIZE) {
-                const batch = await sendRuntimeBatchAndWait(appId, pending.slice(offset, offset + COMMAND_BATCH_SIZE), before.envelope);
+                const batch = await answeredBatch(pending.slice(offset, offset + COMMAND_BATCH_SIZE));
                 assertSameSession(before.envelope, batch.envelope, appId);
                 settle(batch);
                 lastEnvelope = batch.envelope;
@@ -11666,7 +11692,7 @@ function AdvancedModal(props) {
         // has to be told about, and this counted by exclusion until a third kind
         // arrived and every healthy bundle started reporting a problem.
         const missing = omittedNotes(bundle).length;
-        const confirmation = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { bAlertDialog: true, strTitle: "Support bundle saved", strOKButtonText: "OK", strDescription: (SP_JSX.jsxs("div", { children: [SP_JSX.jsx("div", { children: "Attach this file to a GitHub issue and describe what happened." }), SP_JSX.jsx("div", { style: supportPathStyle, children: bundle.path }), SP_JSX.jsxs("div", { children: [`${formatBytes(bundle.size_bytes)} · ${bundle.member_count} file(s)`, missing > 0 ? ` · ${missing} item(s) could not be collected; the archive lists them in manifest.json.` : ""] }), SP_JSX.jsx("div", { style: supportNoteStyle, children: "It holds CE Decky's logs, settings, game profiles and the cheat tables in use. It holds no password and no Cheat Engine or game files. Remove anything you would rather not publish before attaching it." })] })), onOK: traceUiAction("advanced_modal.support_bundle_saved", () => confirmation.Close()), onCancel: traceUiAction("advanced_modal.support_bundle_dismiss", () => confirmation.Close()) }));
+        const confirmation = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { className: PLUGIN_DIALOG_CLASS, bAlertDialog: true, strTitle: "Support bundle saved", strOKButtonText: "OK", strDescription: (SP_JSX.jsxs("div", { children: [SP_JSX.jsx("div", { children: "Attach this file to a GitHub issue and describe what happened." }), SP_JSX.jsx("div", { style: supportPathStyle, children: bundle.path }), SP_JSX.jsxs("div", { children: [`${formatBytes(bundle.size_bytes)} · ${bundle.member_count} file(s)`, missing > 0 ? ` · ${missing} item(s) could not be collected; the archive lists them in manifest.json.` : ""] }), SP_JSX.jsx("div", { style: supportNoteStyle, children: "It holds CE Decky's logs, settings, game profiles and the cheat tables in use. It holds no password and no Cheat Engine or game files. Remove anything you would rather not publish before attaching it." })] })), onOK: traceUiAction("advanced_modal.support_bundle_saved", () => confirmation.Close()), onCancel: traceUiAction("advanced_modal.support_bundle_dismiss", () => confirmation.Close()) }));
     }, (cause) => setSupportBundleError(describeError(cause)));
     const loadDebug = () => {
         setDebugError(null);
@@ -11819,7 +11845,7 @@ function AdvancedModal(props) {
         const bytes = affected.reduce((total, directory) => total + directory.total_bytes, 0);
         return (SP_JSX.jsx(DFL.ModalRoot, { onCancel: traceUiAction("advanced_modal.delete.cancel_back", () => { if (!busy && !localBusyRef.current)
                 setDeleteScope(null); }), children: SP_JSX.jsxs(DFL.Focusable, { style: { minWidth: 440, maxWidth: 680 }, children: [SP_JSX.jsx(DensePanel, { children: SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(SectionHeading, { children: "Delete plugin data" }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: "What to delete", rgOptions: DELETION_SCOPES.map((item) => ({ data: item.scope, label: item.label })), selectedOption: deleteScope, onChange: traceUiAction("advanced_modal.what_to_delete", (option) => { setDeleteError(null); setDeleteScope(String(option.data)); }, (option) => ({ scope: String(option.data) })), disabled: localBusy }) }), SP_JSX.jsx(PanelRow, { testId: "delete-scope-summary", tone: "header", truncate: true, label: `${files} file(s) · ${formatBytes(bytes)}`, help: `${chosen.consequence} Everything listed below is under ${removal.managed_root}.` }), affected.map((directory) => (SP_JSX.jsx(PanelRow, { truncate: true, testId: `delete-directory-${directory.key}`, label: directory.label, trailing: directory.exists ? `${directory.file_count} · ${formatBytes(directory.total_bytes)}` : "empty" }, directory.key))), deleteError && SP_JSX.jsx(PanelRow, { testId: "delete-error", label: "Nothing was deleted", description: deleteError })] }) }), SP_JSX.jsxs(ModalActions, { children: [SP_JSX.jsx(DestructiveAction, { disabled: localBusy, onClick: traceUiAction("advanced_modal.delete_these", () => {
-                                    const confirm = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { strTitle: "Delete this plugin data?", strDescription: `${chosen.label}. ${chosen.consequence} This cannot be undone.`, strOKButtonText: "Delete", strCancelButtonText: "Keep it", onCancel: traceUiAction("advanced_modal.delete.keep", () => confirm.Close(), { scope: deleteScope }), onOK: traceUiAction("advanced_modal.delete.confirm", () => {
+                                    const confirm = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { className: PLUGIN_DIALOG_CLASS, strTitle: "Delete this plugin data?", strDescription: `${chosen.label}. ${chosen.consequence} This cannot be undone.`, strOKButtonText: "Delete", strCancelButtonText: "Keep it", onCancel: traceUiAction("advanced_modal.delete.keep", () => confirm.Close(), { scope: deleteScope }), onOK: traceUiAction("advanced_modal.delete.confirm", () => {
                                             confirm.Close();
                                             void performDelete(deleteScope);
                                         }, { scope: deleteScope }) }));
@@ -12321,6 +12347,12 @@ const CHEAT_ROW_HEIGHT = 44;
  * paging through a table two records at a time.
  */
 const MIN_CHEAT_ROWS = 3;
+/**
+ * How long an Apply runs before the header says how far Cheat Engine has got.
+ * A press that settles in a moment needs no count; one that is still going
+ * after this is the one a reader starts to take for stuck.
+ */
+const APPLY_STATUS_AFTER_MS = 10000;
 function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = null, autoloadEnabled, pinned, startupPreferences, rememberedPreferences, configuredValues, onApplied, onCompatibilityConfirmed, onTogglePin, onSaveConfiguredValues, onTableRefused, onValidateStartupPlan, onSnapshot, onSnapshotInvalidated, onCancel }) {
     useUiSurface("CheatSelectionModal", inspection.sha256);
     // Every path that reads or writes the running session asks this, never `live`
@@ -12426,6 +12458,13 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
     const [unavailableRecords, setUnavailableRecords] = SP_REACT.useState(new Set());
     const [applying, setApplying] = SP_REACT.useState(false);
     const applyingRef = SP_REACT.useRef(false);
+    // How many of this Apply's switches Cheat Engine has answered, of how many.
+    // It answers them one at a time, about a second and a half for one that does
+    // not switch on, so an Apply that runs long is said to be moving rather than
+    // only grey. Only once it has run long: most finish in a moment, and a count
+    // that flashed past on every one of them would be noise.
+    const [applyProgress, setApplyProgress] = SP_REACT.useState(null);
+    const [applyRunningLong, setApplyRunningLong] = SP_REACT.useState(false);
     // What the last Apply left switched on because the table's own code was not
     // read as surviving those cheats being switched off. Handed to the caller,
     // which is what puts it in front of the user.
@@ -12820,6 +12859,9 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         let committedDurable = false;
         let mutatedRuntime = false;
         const operation = startUiOperation("cheats.apply", { app_id: appId, table_sha: inspection.sha256, active_changes: touchedActive.size, value_changes: touchedValues.size });
+        // Started where the `finally` below is certain to clear it: one left running
+        // would mark the next Apply as long before it had begun.
+        const runningLong = window.setTimeout(() => setApplyRunningLong(true), APPLY_STATUS_AFTER_MS);
         try {
             // Switching a cheat on switches on every script that encloses it, because
             // Cheat Engine only creates the inner record while the outer script runs.
@@ -13147,7 +13189,8 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                 onSnapshotInvalidated?.();
                 mutatedRuntime = true;
             }
-            const confirmed = await applyRuntimeSelection(appId, desired);
+            const confirmed = await applyRuntimeSelection(appId, desired, (answered, total) => setApplyProgress({ answered, total }));
+            setApplyProgress(null);
             const refused = confirmed.refused ?? [];
             if (refused.length > 0) {
                 logUi("cheats.not_switched_on", {
@@ -13286,6 +13329,9 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         finally {
             applyingRef.current = false;
             setApplying(false);
+            setApplyProgress(null);
+            window.clearTimeout(runningLong);
+            setApplyRunningLong(false);
         }
     };
     // What actually differs from the last confirmed state, not what was touched
@@ -13328,7 +13374,9 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         }
         onCancel();
     };
-    return (SP_JSX.jsx(DFL.ModalRoot, { onCancel: traceUiAction("cheat_selection_modal.request_close", requestClose), children: SP_JSX.jsxs(DFL.Focusable, { ref: setWindowNode, style: { minWidth: 420, maxWidth: 620 }, children: [SP_JSX.jsx(DensePanel, { children: SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(SectionHeading, { children: "Configure cheats" }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { bottomSeparator: "thick", label: (SP_JSX.jsxs("div", { style: headerRowStyle, children: [SP_JSX.jsxs("div", { style: headerTextStyle, "data-testid": "cheats-summary", children: [SP_JSX.jsxs("div", { style: headerLabelStyle, children: [`${activeLabel}${unsavedCount > 0 ? ` \u00b7 ${unsavedCount} unapplied` : ""}`, tight ? SP_JSX.jsx("span", { style: headerInlineCountStyle, children: ` \u00b7 ${countsLine}` }) : null] }), tight ? null : SP_JSX.jsx("div", { style: headerDescriptionStyle, children: countsLine })] }), loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-loading", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), SP_JSX.jsxs("div", { style: headerToggleStyle, "data-testid": "show-scripts", children: [SP_JSX.jsx("span", { style: headerToggleLabelStyle, children: "Scripts" }), SP_JSX.jsx("div", { style: toggleBoxStyle, children: SP_JSX.jsx(SwitchBox, { name: "scripts", checked: showScripts, style: CONTENTS_ONLY, children: SP_JSX.jsx(DFL.Toggle, { value: showScripts, disabled: applying, onChange: traceUiAction("cheat_selection_modal.show_scripts", (checked) => { clearError(); setShowScripts(checked); setPage(0); setExpanded(null); }, (shown) => ({ shown })) }) }) })] })] })) }) }), storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, scroll: true, testId: "cheats-stored-only", label: liveUnavailableReason ? "Live control is unavailable for this table" : "Cheat Engine is not running", description: tight ? undefined : storedOnlyLine, help: tight ? `${storedOnlyLine} ${storedOnlyHelp}` : storedOnlyHelp }) })), offeredCount > 0 && !storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, testId: "cheats-remembered-offered", label: offeredCount === 1 ? "Selected as you last had it" : "Selected as you last had them", description: tight ? undefined : rememberedOfferLine, help: tight ? rememberedOfferLine : undefined }) })), partialCommit && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Partly applied", description: [
+    return (SP_JSX.jsx(DFL.ModalRoot, { onCancel: traceUiAction("cheat_selection_modal.request_close", requestClose), children: SP_JSX.jsxs(DFL.Focusable, { ref: setWindowNode, style: { minWidth: 420, maxWidth: 620 }, children: [SP_JSX.jsx(DensePanel, { children: SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(SectionHeading, { children: "Configure cheats" }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { bottomSeparator: "thick", label: (SP_JSX.jsxs("div", { style: headerRowStyle, children: [SP_JSX.jsxs("div", { style: headerTextStyle, "data-testid": "cheats-summary", children: [SP_JSX.jsxs("div", { style: headerLabelStyle, children: [applying && applyRunningLong && applyProgress
+                                                                ? `${activeLabel} \u00b7 applying ${applyProgress.answered} of ${applyProgress.total}`
+                                                                : `${activeLabel}${unsavedCount > 0 ? ` \u00b7 ${unsavedCount} unapplied` : ""}`, tight ? SP_JSX.jsx("span", { style: headerInlineCountStyle, children: ` \u00b7 ${countsLine}` }) : null] }), tight ? null : SP_JSX.jsx("div", { style: headerDescriptionStyle, children: countsLine })] }), loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-loading", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), applying && applyRunningLong && !loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-applying", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), SP_JSX.jsxs("div", { style: headerToggleStyle, "data-testid": "show-scripts", children: [SP_JSX.jsx("span", { style: headerToggleLabelStyle, children: "Scripts" }), SP_JSX.jsx("div", { style: toggleBoxStyle, children: SP_JSX.jsx(SwitchBox, { name: "scripts", checked: showScripts, style: CONTENTS_ONLY, children: SP_JSX.jsx(DFL.Toggle, { value: showScripts, disabled: applying, onChange: traceUiAction("cheat_selection_modal.show_scripts", (checked) => { clearError(); setShowScripts(checked); setPage(0); setExpanded(null); }, (shown) => ({ shown })) }) }) })] })] })) }) }), storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, scroll: true, testId: "cheats-stored-only", label: liveUnavailableReason ? "Live control is unavailable for this table" : "Cheat Engine is not running", description: tight ? undefined : storedOnlyLine, help: tight ? `${storedOnlyLine} ${storedOnlyHelp}` : storedOnlyHelp }) })), offeredCount > 0 && !storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, testId: "cheats-remembered-offered", label: offeredCount === 1 ? "Selected as you last had it" : "Selected as you last had them", description: tight ? undefined : rememberedOfferLine, help: tight ? rememberedOfferLine : undefined }) })), partialCommit && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Partly applied", description: [
                                         partialCommit.runtimeChanged
                                             ? "Some commands were already accepted before this failed, so the rows below show what Cheat Engine actually holds rather than what was staged."
                                             : null,
@@ -16816,7 +16864,7 @@ function Content() {
         if (managedSetupPending)
             return;
         if (force) {
-            const confirm = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { strTitle: "Reinstall Cheat Engine", strDescription: "CE Decky will download and extract the reviewed Cheat Engine release again. The current installation keeps working until the replacement is verified, and setup can be cancelled at any time.", strOKButtonText: "Reinstall", strCancelButtonText: "Cancel", onOK: traceUiAction("panel.reinstall.confirm", () => { confirm.Close(); startManagedSetup(capability, true); }), onCancel: traceUiAction("panel.reinstall.cancel", () => confirm.Close()) }));
+            const confirm = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { className: PLUGIN_DIALOG_CLASS, strTitle: "Reinstall Cheat Engine", strDescription: "CE Decky will download and extract the reviewed Cheat Engine release again. The current installation keeps working until the replacement is verified, and setup can be cancelled at any time.", strOKButtonText: "Reinstall", strCancelButtonText: "Cancel", onOK: traceUiAction("panel.reinstall.confirm", () => { confirm.Close(); startManagedSetup(capability, true); }), onCancel: traceUiAction("panel.reinstall.cancel", () => confirm.Close()) }));
             return;
         }
         startManagedSetup(capability, force);
@@ -16831,7 +16879,7 @@ function Content() {
     const showManagedSetupFailure = (detail) => {
         // The body is paragraphs rather than newlines: this renders as HTML, where
         // a "\n\n" would collapse and run the cause straight into the way out.
-        const dialog = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { bAlertDialog: true, strTitle: "Cheat Engine could not be downloaded", strDescription: (SP_JSX.jsxs("div", { "data-testid": "managed-setup-failure", children: [SP_JSX.jsx("p", { children: detail }), SP_JSX.jsx("p", { children: "Nothing was installed and your existing setup is unchanged." }), SP_JSX.jsx("p", { children: "You can finish setup yourself. Install Cheat Engine on a Windows machine from cheatengine.org, then bring its installation folder to this device - copy the folder across, or pack it into a .zip. Import it from Advanced, under Registered Cheat Engine. Everything after that works exactly as a downloaded Cheat Engine does." })] })), strOKButtonText: "Close", onOK: traceUiAction("panel.setup_failure.close", () => dialog.Close()), onCancel: traceUiAction("panel.setup_failure.cancel", () => dialog.Close()) }));
+        const dialog = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { className: PLUGIN_DIALOG_CLASS, bAlertDialog: true, strTitle: "Cheat Engine could not be downloaded", strDescription: (SP_JSX.jsxs("div", { "data-testid": "managed-setup-failure", children: [SP_JSX.jsx("p", { children: detail }), SP_JSX.jsx("p", { children: "Nothing was installed and your existing setup is unchanged." }), SP_JSX.jsx("p", { children: "You can finish setup yourself. Install Cheat Engine on a Windows machine from cheatengine.org, then bring its installation folder to this device - copy the folder across, or pack it into a .zip. Import it from Advanced, under Registered Cheat Engine. Everything after that works exactly as a downloaded Cheat Engine does." })] })), strOKButtonText: "Close", onOK: traceUiAction("panel.setup_failure.close", () => dialog.Close()), onCancel: traceUiAction("panel.setup_failure.cancel", () => dialog.Close()) }));
     };
     const startManagedSetup = (capability, force) => {
         if (!capability.managed_install_available) {
@@ -17811,7 +17859,7 @@ function Content() {
             // to the middle, which is the order the reader is owed: the answer that
             // might give them a working table before the one that retires it. Where
             // there is none the dialog is the two answers it has always been.
-            const confirm = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { strTitle: "This table did not work", strDescription: `${stated}${scanSentence ? ` ${scanSentence}` : ""}${noRepair}${question} These exact bytes are then marked as not working: the copy stays on this device and search still shows it, but nothing can be set to use it again until you clear the mark, and a source may still offer another version. Keeping it changes nothing.`, strOKButtonText: repairable ? "Try a repaired copy" : "Stop using it", strMiddleButtonText: repairable ? "Stop using it" : undefined, onMiddleButton: repairable ? traceUiAction("panel.table_refusal.stop_beside_repair", () => { stopUsing(); }) : undefined, strCancelButtonText: "Keep it", onCancel: traceUiAction("panel.table_refusal.keep", () => { dismiss(); confirm.Close(); }), onOK: repairable
+            const confirm = DFL.showModal(SP_JSX.jsx(DFL.ConfirmModal, { className: PLUGIN_DIALOG_CLASS, strTitle: "This table did not work", strDescription: `${stated}${scanSentence ? ` ${scanSentence}` : ""}${noRepair}${question} These exact bytes are then marked as not working: the copy stays on this device and search still shows it, but nothing can be set to use it again until you clear the mark, and a source may still offer another version. Keeping it changes nothing.`, strOKButtonText: repairable ? "Try a repaired copy" : "Stop using it", strMiddleButtonText: repairable ? "Stop using it" : undefined, onMiddleButton: repairable ? traceUiAction("panel.table_refusal.stop_beside_repair", () => { stopUsing(); }) : undefined, strCancelButtonText: "Keep it", onCancel: traceUiAction("panel.table_refusal.keep", () => { dismiss(); confirm.Close(); }), onOK: repairable
                     ? traceUiAction("panel.table_refusal.repair", () => {
                         // Captured before the dialog closes, the way the answer beside it
                         // does: the operation this starts runs detached, and without the

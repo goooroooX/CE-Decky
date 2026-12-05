@@ -5,6 +5,16 @@ import { Children, isValidElement, useLayoutEffect, useRef, useState, type Chang
 import { SHORT_SCREEN_MAX_HEIGHT, isShortScreen, rowsOffTheBar } from "../viewport";
 
 export const DENSE_PANEL_CLASS = "ce-decky-dense";
+/**
+ * The mark on a Steam dialog this plugin opens, which carries no style at all.
+ *
+ * A `ConfirmModal` is drawn in Steam's own markup with none of this plugin's
+ * blocks inside it, so `scripts/target_panel_read.py` could neither see the
+ * question a refused table puts nor press **Keep it**, and a device run that
+ * reached it had to ask a person to answer. This is how the reader tells such a
+ * dialog from the rest of Steam's interface, which it never touches.
+ */
+export const PLUGIN_DIALOG_CLASS = "ce-decky-dialog";
 const ELLIPSIS_CLASS = "ce-decky-ellipsis";
 const WRAP_CLASS = "ce-decky-wrap";
 const HEADING_CLASS = "ce-decky-heading";

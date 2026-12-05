@@ -13,7 +13,7 @@ import {
   showModal,
 } from "@decky/ui";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { ActionGroup, ActionRow, CONTENTS_ONLY, DensePanel, PanelRow, SectionHeading, SmallButton, SwitchBox, UPDATE_ACTION_CLASS, focusFirstEnabled } from "../components/PanelDensity";
+import { ActionGroup, ActionRow, CONTENTS_ONLY, DensePanel, PLUGIN_DIALOG_CLASS, PanelRow, SectionHeading, SmallButton, SwitchBox, UPDATE_ACTION_CLASS, focusFirstEnabled } from "../components/PanelDensity";
 import { DestructiveAction, ModalActions, modalActionStyle } from "../components/ModalActions";
 import { DebugDetails } from "../components/DebugDetails";
 import { describeError, leadWithCause } from "../errors";
@@ -847,6 +847,7 @@ export function AdvancedModal(props: Props) {
       const missing = omittedNotes(bundle).length;
       const confirmation = showModal(
         <ConfirmModal
+          className={PLUGIN_DIALOG_CLASS}
           bAlertDialog
           strTitle="Support bundle saved"
           strOKButtonText="OK"
@@ -1101,6 +1102,7 @@ export function AdvancedModal(props: Props) {
               onClick={traceUiAction("advanced_modal.delete_these", () => {
                 const confirm = showModal(
                   <ConfirmModal
+                    className={PLUGIN_DIALOG_CLASS}
                     strTitle="Delete this plugin data?"
                     strDescription={`${chosen.label}. ${chosen.consequence} This cannot be undone.`}
                     strOKButtonText="Delete"

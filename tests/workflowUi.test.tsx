@@ -2399,6 +2399,42 @@ describe("Home panel and managed setup", () => {
     ]);
   });
 
+  it("says how far a long Apply has got once it has run ten seconds, and not before", async () => {
+    // Cheat Engine answers an Apply one cheat at a time, and a screen that only
+    // greyed itself out for a minute looked stuck.
+    let finish!: (value: unknown) => void;
+    let progress!: (answered: number, total: number) => void;
+    runtimeClient.applyRuntimeSelection.mockImplementation((_app: number, _desired: unknown, onProgress: typeof progress) => {
+      progress = onProgress;
+      onProgress(1, 2);
+      return new Promise((resolve) => { finish = resolve; });
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderWithRememberedHealth();
+      await screen.findByTestId("cheats-remembered-offered");
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      await waitFor(() => expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalledOnce());
+
+      // A moment in, an Apply says nothing new.
+      expect(screen.getByTestId("cheats-summary").textContent).not.toMatch(/applying/);
+      expect(screen.queryByTestId("cheats-applying")).toBeNull();
+
+      await act(async () => { vi.advanceTimersByTime(10_000); });
+      expect(screen.getByTestId("cheats-summary").textContent).toMatch(/applying 1 of 2/);
+      expect(screen.getByTestId("cheats-applying")).toBeTruthy();
+      await act(async () => { progress(2, 2); });
+      expect(screen.getByTestId("cheats-summary").textContent).toMatch(/applying 2 of 2/);
+
+      await act(async () => { finish({ envelope: liveRuntime(), results: liveRuntime().status.results }); });
+      await waitFor(() => expect(screen.queryByTestId("cheats-applying")).toBeNull());
+      expect(screen.getByTestId("cheats-summary").textContent).not.toMatch(/applying/);
+    } finally {
+      vi.useRealTimers();
+      runtimeClient.applyRuntimeSelection.mockReset();
+    }
+  });
+
   it("drops the offer once a failed Apply has reconciled the form to the game", async () => {
     const off = { ...liveRuntime().status.results[0], active: false };
     const on = { ...off, active: true, generation: 2 };
@@ -9669,7 +9705,7 @@ describe("Selection and staged-change persistence", () => {
     await waitFor(() => expect(onApplied).toHaveBeenCalledOnce());
     expect(onSaveConfiguredValues).toHaveBeenCalledWith([]);
     expect(onApplied.mock.calls[0][0].find((item: any) => item.record_id === 21)).toBeUndefined();
-    expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalledWith(10, []);
+    expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalledWith(10, [], expect.any(Function));
     expect((within(row).getByLabelText("Value") as HTMLInputElement).value).toBe("");
   });
 
