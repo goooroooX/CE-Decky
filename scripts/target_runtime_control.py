@@ -45,8 +45,24 @@ def validate_actions(actions):
             raise Refused("only explicit set_active 0/1 and set_value mutations are supported")
 
 
-def control(app_id, table_sha, actions, rpc, *, sleep=time.sleep, progress=None):
+MAX_ACK_WAIT_S = 300
+
+
+def control(app_id, table_sha, actions, rpc, *, sleep=time.sleep, progress=None, ack_wait_s=None,
+            clock=time.monotonic):
+    """`ack_wait_s` replaces the default wait of twelve seconds for the whole batch.
+
+    Each acknowledgement is timed from the accepted write to the first status
+    sample that carries it, so a figure is late by up to one poll interval and
+    one status round trip, never early.
+    """
     validate_actions(actions)
+    if ack_wait_s is None:
+        attempts = target_runtime_query.ACK_POLL_ATTEMPTS
+    elif isinstance(ack_wait_s, bool) or not isinstance(ack_wait_s, (int, float)) or not 0 < ack_wait_s <= MAX_ACK_WAIT_S:
+        raise Refused(f"the acknowledgement wait must be above 0 and at most {MAX_ACK_WAIT_S} seconds")
+    else:
+        attempts = max(1, int(-(-ack_wait_s // target_runtime_query.ACK_POLL_INTERVAL_S)))
     if not isinstance(table_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", table_sha):
         raise Refused("give the exact selected table SHA-256")
     before = rpc("get_runtime_status", [app_id])
@@ -68,6 +84,7 @@ def control(app_id, table_sha, actions, rpc, *, sleep=time.sleep, progress=None)
     if (not isinstance(receipt, dict) or receipt.get("ok") is not True or receipt.get("count") != len(commands)
             or receipt.get("next_generation") != start + len(commands)):
         raise Refused("the backend did not acknowledge this exact mutation batch receipt")
+    written_at = clock()
     if progress is not None:
         progress["phase"] = "awaiting_mutation_ack"
 
@@ -86,10 +103,17 @@ def control(app_id, table_sha, actions, rpc, *, sleep=time.sleep, progress=None)
 
     acknowledged = None
     by_generation = {}
+    seconds = {}
     wanted = {command["generation"]: command for command in commands}
-    for attempt in range(target_runtime_query.ACK_POLL_ATTEMPTS):
+
+    def timings():
+        return [{"generation": c["generation"], "record_id": c["record_id"], "seconds": seconds[c["generation"]]}
+                for c in commands if c["generation"] in seconds]
+
+    for attempt in range(attempts):
         envelope = rpc("get_runtime_status", [app_id])
         require_same_target(envelope, require_fresh=False)
+        sampled_at = clock()
         results = (envelope.get("status") or {}).get("results") or []
         seen_in_sample = set()
         for result in results:
@@ -102,14 +126,17 @@ def control(app_id, table_sha, actions, rpc, *, sleep=time.sleep, progress=None)
             if generation in by_generation and by_generation[generation] != result:
                 raise Refused("mutation acknowledgement changed between samples")
             by_generation[generation] = result
+            seconds.setdefault(generation, round(sampled_at - written_at, 3))
         if progress is not None:
             progress["observed_acknowledgements"] = [by_generation[c["generation"]] for c in commands
                                                       if c["generation"] in by_generation]
+            progress["acknowledgement_seconds"] = timings()
+            progress["waited_seconds"] = round(sampled_at - written_at, 3)
         if len(by_generation) == len(commands) and envelope.get("connected"):
             require_same_target(envelope)
             acknowledged = [by_generation[command["generation"]] for command in commands]
             break
-        if attempt + 1 < target_runtime_query.ACK_POLL_ATTEMPTS:
+        if attempt + 1 < attempts:
             sleep(target_runtime_query.ACK_POLL_INTERVAL_S)
     if acknowledged is None:
         raise Refused("mutation ACK timed out; mutation may have happened, inspect its exact runtime log")
@@ -134,8 +161,10 @@ def control(app_id, table_sha, actions, rpc, *, sleep=time.sleep, progress=None)
                 ok = False
     return {"schema": 1, "app_id": app_id, "table_sha256": table_sha,
             "session_id": before["prepared"]["session_id"], "ok": ok,
-            "commands": commands, "acknowledged": acknowledged, "readback": readback,
-            "limits": "Exact command ACK and record readback; gameplay effect and restoration are separate tests."}
+            "commands": commands, "acknowledged": acknowledged, "acknowledgement_seconds": timings(),
+            "readback": readback,
+            "limits": "Exact command ACK and record readback; gameplay effect and restoration are separate tests. "
+                      "Acknowledgement seconds run from the accepted write to the first status sample carrying it."}
 
 
 def main(argv=None):
@@ -144,6 +173,8 @@ def main(argv=None):
     parser.add_argument("--table-sha", required=True)
     parser.add_argument("--commands", required=True, help="JSON array; this executes mutations in the running game")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--ack-wait-seconds", type=float,
+                        help=f"wait this long for the whole batch instead of twelve seconds, at most {MAX_ACK_WAIT_S}")
     args = parser.parse_args(argv)
     try:
         host_platform.require("The exact runtime control helper", needs_procfs=False)
@@ -160,7 +191,7 @@ def main(argv=None):
             stream = args.out.open("x", encoding="utf-8")
         report = control(args.appid, args.table_sha, actions,
                          lambda method, values: target_plugin_rpc.call(method, values, target_plugin_rpc.DEFAULT_DECKY_URL, 15),
-                         progress=progress)
+                         progress=progress, ack_wait_s=args.ack_wait_seconds)
         encoded = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if stream:
             stream.write(encoded)

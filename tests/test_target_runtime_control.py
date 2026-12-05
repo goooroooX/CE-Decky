@@ -101,6 +101,39 @@ def test_timeout_preserves_partial_acks_without_assuming_other_actions_did_not_r
     assert len(backend.written) == 1 and len(backend.written[0]) == 2
 
 
+def test_a_longer_wait_times_each_ack_past_the_default_window():
+    # An acknowledgement the bridge gives after twelve seconds: the default
+    # wait gives up on it, and a longer one times it.
+    def run(**options):
+        backend = Backend()
+        now = [0.0]
+        def sleep(seconds):
+            now[0] += seconds
+        def rpc(method, args):
+            if method == "write_runtime_commands":
+                answer = backend(method, args)
+                backend.waits = 120 if len(backend.written) == 1 else 0
+                return answer
+            return backend(method, args)
+        progress = {}
+        return tool.control(42, SHA, [{"record_id": 7, "kind": "set_active", "value": "1"}], rpc,
+                            sleep=sleep, clock=lambda: now[0], progress=progress, **options), progress
+
+    with pytest.raises(tool.Refused, match="ACK timed out"):
+        run()
+    answer, _ = run(ack_wait_s=30)
+    assert answer["ok"]
+    assert answer["acknowledgement_seconds"] == [{"generation": 1, "record_id": 7, "seconds": 15.0}]
+
+
+@pytest.mark.parametrize("wait", [0, -1, 301, True])
+def test_the_ack_wait_is_bounded(wait):
+    backend = Backend()
+    with pytest.raises(tool.Refused, match="acknowledgement wait"):
+        tool.control(42, SHA, [{"record_id": 7, "kind": "set_active", "value": "1"}], backend, ack_wait_s=wait)
+    assert backend.written == []
+
+
 @pytest.mark.parametrize("options", [{"wrong_record": True}, {"changed_session": True}])
 def test_changed_session_or_wrong_record_never_earns_success(options):
     backend = Backend(**options)
