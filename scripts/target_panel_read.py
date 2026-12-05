@@ -850,6 +850,57 @@ def _row_text(answer: dict[str, Any], testid: str) -> str | None:
     return None
 
 
+def _control_enabled(answer: dict[str, Any], testid: str, name: str) -> bool | None:
+    """Whether a control of that name in that row is on screen and enabled; None where there is none."""
+    seen = None
+    for surface in answer.get("surfaces") or []:
+        for row in surface.get("rows") or []:
+            if row.get("testid") != testid:
+                continue
+            for control in row.get("controls") or []:
+                if control.get("label") == name:
+                    if not control.get("disabled"):
+                        return True
+                    seen = False
+        deeper = _control_enabled(surface, testid, name)
+        if deeper:
+            return True
+        if deeper is False:
+            seen = False
+    return seen
+
+
+def wait_on_pages(
+    endpoint: str, pages: list[dict[str, Any]], timeout: float, seconds: float,
+    look: Callable[[dict[str, Any]], tuple[bool, Any]],
+) -> tuple[bool, Any]:
+    """Read every page once a second until `look` says done, for at most `seconds`.
+
+    Returns whether it was done, and the last thing `look` saw, which is what
+    a wait that ran out says the screen showed instead.
+    """
+    deadline = time.monotonic() + seconds
+    while True:
+        seen = None
+        for page in pages:
+            try:
+                answer = read_page(endpoint, page, timeout)
+            except (ProbeError, TimeoutError, OSError):
+                continue
+            if not answer:
+                continue
+            done, observed = look(answer)
+            if observed is not None:
+                seen = observed
+            if done:
+                return True, observed
+        if time.monotonic() >= deadline:
+            return False, seen
+        # Long enough that this is not a busy loop on the device, short
+        # enough that a state it is waiting for is not sat on.
+        time.sleep(1.0)
+
+
 def choose(pages: list[dict[str, Any]], label: str, timeout: float) -> dict[str, Any]:
     """Pick one option of a dropdown, through Steam's own menu.
 
@@ -1182,8 +1233,13 @@ def main() -> int:
         help="wait until that row says that, then stop; for a screen that is still doing something",
     )
     parser.add_argument(
+        "--wait-enabled", metavar="TESTID:NAME",
+        help="wait until that control is on screen and enabled, then stop; for an action that greys"
+             " its screen while it runs, such as Apply, whose words do not change when it ends",
+    )
+    parser.add_argument(
         "--wait-seconds", type=float, default=30.0,
-        help="how long --wait-for may wait, at most 300",
+        help="how long --wait-for or --wait-enabled may wait, at most 300",
     )
     parser.add_argument(
         "--find", metavar="TESTID",
@@ -1211,6 +1267,8 @@ def main() -> int:
         parser.error("--timeout must be between 1 and 120 seconds")
     if args.find and args.find_text:
         parser.error("--find and --find-text each turn the pages; name one")
+    if args.wait_for and args.wait_enabled:
+        parser.error("--wait-for and --wait-enabled each wait for one thing; name one")
     if args.find_text is not None and not args.find_text.strip():
         parser.error("--find-text needs the words to look for")
     if args.wait_seconds < 1 or args.wait_seconds > 300:
@@ -1371,29 +1429,41 @@ def main() -> int:
         scope, wanted = press_target(args.wait_for)
         if scope is None:
             parser.error("--wait-for is written <data-testid>:<text the row has to carry>")
-        deadline = time.monotonic() + args.wait_seconds
-        while True:
-            saw = None
-            for page in pages:
-                try:
-                    answer = read_page(args.endpoint, page, args.timeout)
-                except (ProbeError, TimeoutError, OSError):
-                    continue
-                if answer and _row_text(answer, scope) is not None:
-                    saw = _row_text(answer, scope)
-                    if wanted in saw:
-                        print(f"{scope} says {saw!r}")
-                        return 0
-            if time.monotonic() >= deadline:
-                print(
-                    f"panel read: {scope} did not say {wanted!r} within {args.wait_seconds:.0f}s"
-                    + (f"; it says {saw!r}" if saw is not None else "; that row is not on screen"),
-                    file=sys.stderr,
-                )
-                return 1
-            # Long enough that this is not a busy loop on the device, short
-            # enough that a state it is waiting for is not sat on.
-            time.sleep(1.0)
+
+        def says(answer: dict[str, Any]) -> tuple[bool, Any]:
+            text = _row_text(answer, scope)
+            return text is not None and wanted in text, text
+
+        done, saw = wait_on_pages(args.endpoint, pages, args.timeout, args.wait_seconds, says)
+        if done:
+            print(f"{scope} says {saw!r}")
+            return 0
+        print(
+            f"panel read: {scope} did not say {wanted!r} within {args.wait_seconds:.0f}s"
+            + (f"; it says {saw!r}" if saw is not None else "; that row is not on screen"),
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.wait_enabled:
+        scope, name = press_target(args.wait_enabled)
+        if scope is None:
+            parser.error("--wait-enabled is written <data-testid>:<name of the control>")
+
+        def enabled(answer: dict[str, Any]) -> tuple[bool, Any]:
+            state = _control_enabled(answer, scope, name)
+            return state is True, state
+
+        done, state = wait_on_pages(args.endpoint, pages, args.timeout, args.wait_seconds, enabled)
+        if done:
+            print(f"{scope}:{name} is enabled")
+            return 0
+        print(
+            f"panel read: {scope}:{name} was not enabled within {args.wait_seconds:.0f}s"
+            + ("; it is still disabled" if state is False else "; that control is not on screen"),
+            file=sys.stderr,
+        )
+        return 1
 
     found: list[dict[str, Any]] = []
     # A page that could not be read at all is kept, because "no surface here" and

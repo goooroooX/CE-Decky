@@ -191,3 +191,33 @@ def test_every_steam_dialog_the_plugin_opens_carries_the_mark_the_reader_looks_f
             assert "className={PLUGIN_DIALOG_CLASS}" in tag, f"{path.relative_to(ROOT)}:{line} opens a dialog without the mark"
     # The five there are today; a scan that found none would pass by reading nothing.
     assert len(found) >= 5, found
+
+
+def _answer(*controls, testid="cheat-footer"):
+    return {"surfaces": [{"rows": [{"testid": testid, "controls": list(controls)}]}]}
+
+
+def test_a_control_is_enabled_only_when_it_is_on_screen_and_not_greyed():
+    assert panel_read._control_enabled(_answer({"label": "Apply"}), "cheat-footer", "Apply") is True
+    assert panel_read._control_enabled(_answer({"label": "Apply", "disabled": True}), "cheat-footer", "Apply") is False
+    assert panel_read._control_enabled(_answer({"label": "Cancel"}), "cheat-footer", "Apply") is None
+    assert panel_read._control_enabled(_answer({"label": "Apply"}, testid="modal-actions"), "cheat-footer", "Apply") is None
+    # A screen in a page of its own is found where it is, as a row's words are.
+    nested = {"surfaces": [{"rows": [], "surfaces": [_answer({"label": "Apply"})["surfaces"][0]]}]}
+    assert panel_read._control_enabled(nested, "cheat-footer", "Apply") is True
+
+
+def test_waiting_reads_until_the_screen_says_done_and_says_what_it_saw_when_it_never_does(monkeypatch):
+    # Apply greys its own button while it runs and its words never change, so
+    # the end of one is the button coming back.
+    answers = iter([_answer({"label": "Apply", "disabled": True})] * 2 + [_answer({"label": "Apply"})])
+    monkeypatch.setattr(panel_read, "read_page", lambda endpoint, page, timeout: next(answers))
+    monkeypatch.setattr(panel_read.time, "sleep", lambda _seconds: None)
+    look = lambda answer: (panel_read._control_enabled(answer, "cheat-footer", "Apply") is True,
+                           panel_read._control_enabled(answer, "cheat-footer", "Apply"))
+    assert panel_read.wait_on_pages("ws", [{}], 1.0, 30.0, look) == (True, True)
+
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(panel_read.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(panel_read, "read_page", lambda endpoint, page, timeout: _answer({"label": "Apply", "disabled": True}))
+    assert panel_read.wait_on_pages("ws", [{}], 1.0, 30.0, look) == (False, False)
