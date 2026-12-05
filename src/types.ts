@@ -547,6 +547,13 @@ export interface RuntimeEnvelope {
   status: RuntimeStatus | null;
   /** `null` when the mutable control log cannot be parsed, so no batch may be issued. */
   next_generation: number | null;
+  /**
+   * The highest generation the bridge has answered, `0` for none; `null` or
+   * absent without a status. The live writer refuses a batch that does not
+   * start right after it, so a gap below `next_generation` is an earlier batch
+   * Cheat Engine is still working through.
+   */
+  answered_generation?: number | null;
   status_age_ms: number | null;
   status_fresh: boolean;
   status_clock_skew: boolean;

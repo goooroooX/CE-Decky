@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from .atomic import fsync_directory
-from .service import PluginService
+from .service import PluginService, answered_generation
 from .session_protocol import RuntimeCommand
 
 MAX_RUNTIME_RPC_COMMANDS = 64
@@ -36,16 +36,9 @@ class GuardedPluginService(PluginService):
 
             parsed = [self._runtime_command(item) for item in commands]
             runtime = self.get_runtime_status(app_id)
-            status = runtime.get("status")
-            results = status.get("results") if isinstance(status, dict) else None
-            acknowledged = 0
-            if isinstance(results, (list, tuple)):
-                for result in results:
-                    if not isinstance(result, dict):
-                        continue
-                    generation = result.get("generation")
-                    if isinstance(generation, int) and not isinstance(generation, bool) and generation > acknowledged:
-                        acknowledged = generation
+            # The same number the status publishes as `answered_generation`, which
+            # is what the panel waits on before it sends the next batch.
+            acknowledged = answered_generation(runtime.get("status")) or 0
 
             if parsed[0].generation != acknowledged + 1:
                 raise ValueError(

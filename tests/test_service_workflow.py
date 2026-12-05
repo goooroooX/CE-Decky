@@ -428,6 +428,14 @@ def test_runtime_record_commands_require_attached_target_but_process_controls_do
 
     process_receipt = service.write_runtime_commands(87, [{"generation": 1, "kind": "list_processes"}])
     assert process_receipt["next_generation"] == 2
+    # Written and not yet answered: the panel waits on exactly this gap.
+    from dataclasses import replace
+    from ce_decky.session_protocol import RuntimeResult
+    runtime = service.get_runtime_status(87)
+    assert (runtime["next_generation"], runtime["answered_generation"]) == (2, 0)
+    answered = replace(status, results=(RuntimeResult(1, None, True, None, None, None),))
+    Path(prepared["status_path"]).write_bytes(render_status(answered))
+    assert service.get_runtime_status(87)["answered_generation"] == 1
     with pytest.raises(ValueError, match="not attached"):
         service.write_runtime_commands(87, [{"generation": 2, "kind": "query", "record_id": 1}])
 

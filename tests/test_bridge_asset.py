@@ -57,6 +57,41 @@ def test_bridge_patterns_avoid_syntax_lua_patterns_do_not_support():
             assert token not in outside, f"regex-only syntax in a Lua string: {literal!r}"
 
 
+def _lua_constant(name: str) -> int:
+    import re
+
+    bridge = (Path(__file__).parents[1] / "py_modules" / "ce_decky" / "ce_decky_bridge.lua").read_text(encoding="utf-8")
+    match = re.search(rf"^local {name} = (\d+)$", bridge, re.MULTILINE)
+    assert match is not None, f"{name} is no longer declared as a plain Lua constant"
+    return int(match.group(1))
+
+
+def test_frontend_command_wait_covers_the_bridge_per_command_budget():
+    """The panel must not give up on a batch while the bridge is still within its
+    own bound for the one command it is working on.
+
+    The bridge answers a batch one command after another and every answer earns
+    the next command the panel's budget again, so the budget is for one command:
+    a tick before the bridge reads it, an asynchronous activation it holds while
+    the wait is at most `MAX_ACTIVATION_WAIT_TICKS` (one tick past it), a refusal
+    held for `REFUSAL_GRACE_TICKS`, and the heartbeat that publishes the answer.
+    """
+    import re
+
+    poll_ms = _lua_constant("POLL_MS")
+    required_ms = poll_ms * (
+        1 + _lua_constant("MAX_ACTIVATION_WAIT_TICKS") + 1 + _lua_constant("REFUSAL_GRACE_TICKS")
+    ) + _lua_constant("HEARTBEAT_MS")
+
+    client = (Path(__file__).parents[1] / "src" / "runtimeClient.ts").read_text(encoding="utf-8")
+    match = re.search(r"^const BRIDGE_COMMAND_BUDGET_MS = ([\d_]+);$", client, re.MULTILINE)
+    assert match is not None, "the runtime client no longer declares a per-command budget"
+    budget_ms = int(match.group(1).replace("_", ""))
+    assert budget_ms >= required_ms, (
+        f"the panel allows {budget_ms} ms per command while the bridge may take {required_ms} ms"
+    )
+
+
 def test_frontend_startup_wait_covers_the_bridge_per_action_budget():
     """The panel must not call a startup failed while the bridge is still within
     its own declared budget for one action.
@@ -68,29 +103,22 @@ def test_frontend_startup_wait_covers_the_bridge_per_action_budget():
     """
     import re
 
-    root = Path(__file__).parents[1]
-    bridge = (root / "py_modules" / "ce_decky" / "ce_decky_bridge.lua").read_text(encoding="utf-8")
-    panel = (root / "src" / "index.tsx").read_text(encoding="utf-8")
+    panel = (Path(__file__).parents[1] / "src" / "index.tsx").read_text(encoding="utf-8")
 
-    def lua_constant(name: str) -> int:
-        match = re.search(rf"^local {name} = (\d+)$", bridge, re.MULTILINE)
-        assert match is not None, f"{name} is no longer declared as a plain Lua constant"
-        return int(match.group(1))
-
-    poll_ms = lua_constant("POLL_MS")
+    poll_ms = _lua_constant("POLL_MS")
     # One action can spend each of these in turn without publishing progress:
     # its record appears late, a module it names loads late (a wait bounded
     # across the whole startup, so at most once), its activation runs
     # asynchronously, and a refusal is held while the game is asked about.
     worst_action_ms = poll_ms * (
-        lua_constant("MAX_STARTUP_WAIT_TICKS")
-        + lua_constant("MAX_STARTUP_MODULE_WAIT_TICKS")
-        + lua_constant("MAX_ACTIVATION_WAIT_TICKS")
-        + lua_constant("REFUSAL_GRACE_TICKS")
+        _lua_constant("MAX_STARTUP_WAIT_TICKS")
+        + _lua_constant("MAX_STARTUP_MODULE_WAIT_TICKS")
+        + _lua_constant("MAX_ACTIVATION_WAIT_TICKS")
+        + _lua_constant("REFUSAL_GRACE_TICKS")
     )
     # The outcome is only visible once the bridge publishes it, so allow for one
     # further heartbeat period on top of the wait itself.
-    required_ms = worst_action_ms + lua_constant("HEARTBEAT_MS")
+    required_ms = worst_action_ms + _lua_constant("HEARTBEAT_MS")
 
     match = re.search(r"const BRIDGE_STARTUP_ACTION_BUDGET_MS = ([\d_]+);", panel)
     assert match is not None, "the panel no longer declares a per-action startup budget"

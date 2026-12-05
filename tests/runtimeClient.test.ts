@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({
   getRuntimeStatus: vi.fn(),
@@ -7,7 +7,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../src/api", () => api);
 
-import { MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeOutcomeUnknownError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControls, queryRuntimeControlsPartial, sendRuntimeCommandAndWait } from "../src/runtimeClient";
+import { MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeOutcomeUnknownError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControls, queryRuntimeControlsPartial, sendRuntimeBatchAndWait, sendRuntimeCommandAndWait } from "../src/runtimeClient";
 
 const prepared = {
   session_id: "session",
@@ -237,6 +237,105 @@ describe("runtime ACK client", () => {
     expect(result.result.active).toBe(true);
   });
 
+
+  describe("a batch Cheat Engine answers one cheat after another", () => {
+    // Twelve switch-ons the bridge refuses, which it answers in order, each
+    // about a second and a half after the last. Polls stand in for time: the
+    // panel gives up after this many in a row with no new answer.
+    const IDLE_POLLS = 96;
+    const specs = Array.from({ length: 12 }, (_, index) => (
+      { kind: "set_active" as const, record_id: 100 + index, value: "1" }
+    ));
+    const refusal = (index: number) => ({
+      generation: 5 + index, record_id: 100 + index, ok: false, active: false, value: null,
+      error: "activation did not settle", error_code: "activation_rejected",
+    });
+    const answering = (count: number, nextGeneration = 17) => ({
+      ...envelope(nextGeneration, Array.from({ length: count }, (_, index) => refusal(index))),
+      answered_generation: 4 + count,
+    });
+    let timeout: ReturnType<typeof vi.spyOn>;
+    beforeEach(() => {
+      timeout = vi.spyOn(window, "setTimeout").mockImplementation(((handler: () => void) => {
+        handler();
+        return 0 as unknown as ReturnType<typeof window.setTimeout>;
+      }) as typeof window.setTimeout);
+    });
+    afterEach(() => timeout.mockRestore());
+
+    it("keeps waiting while the answers keep coming, past what one wait for the whole batch allowed", async () => {
+      // A fixed wait for the whole batch reported these twelve as a batch still
+      // pending, and every Apply after it sent the same twelve again.
+      let polls = 0;
+      api.getRuntimeStatus
+        .mockResolvedValueOnce(envelope(5))
+        .mockImplementation(async () => answering(Math.min(12, Math.floor(polls++ / 12))));
+      api.writeRuntimeCommands.mockResolvedValue({ ok: true, count: 12, next_generation: 17 });
+
+      const batch = await sendRuntimeBatchAndWait(10, specs);
+      expect(batch.results.map((result) => result.error_code)).toEqual(Array(12).fill("activation_rejected"));
+      expect(polls).toBeGreaterThan(IDLE_POLLS);
+    });
+
+    it("gives up only after a whole budget with no new answer, and says how far it got", async () => {
+      let polls = 0;
+      api.getRuntimeStatus
+        .mockResolvedValueOnce(envelope(5))
+        .mockImplementation(async () => { polls += 1; return answering(3); });
+      api.writeRuntimeCommands.mockResolvedValue({ ok: true, count: 12, next_generation: 17 });
+
+      const failure = await sendRuntimeBatchAndWait(10, specs).catch((cause) => cause);
+      expect(failure).toBeInstanceOf(RuntimeOutcomeUnknownError);
+      expect(failure.message).toMatch(/3 of 12 steps answered/);
+      expect(failure.message).not.toMatch(/generation/i);
+      expect(failure.pendingGenerations).toEqual(specs.map((_, index) => 5 + index));
+      // The poll that saw the third answer, then a whole budget of silence.
+      expect(polls).toBe(1 + IDLE_POLLS);
+    });
+
+    it("says a change nothing answered was not answered, without a count of none", async () => {
+      api.getRuntimeStatus.mockResolvedValueOnce(envelope(5)).mockResolvedValue(envelope(6));
+      api.writeRuntimeCommands.mockResolvedValue({ ok: true, count: 1, next_generation: 6 });
+
+      const failure = await sendRuntimeCommandAndWait(10, { kind: "retry_attach", value: "game.exe", target_pid: 42 })
+        .catch((cause) => cause);
+      expect(failure).toBeInstanceOf(RuntimeOutcomeUnknownError);
+      expect(failure.message).toMatch(/has not answered this change for 12s/);
+      expect(failure.message).not.toMatch(/0 of|cheats/);
+    });
+
+    it("waits for the batch before to finish instead of sending one the writer refuses", async () => {
+      // The read after a batch given up on, and the next press, were refused at
+      // once while the earlier batch was still running.
+      let polls = 0;
+      api.getRuntimeStatus.mockImplementation(async () => {
+        if (api.writeRuntimeCommands.mock.calls.length > 0) {
+          return { ...envelope(18, [{ generation: 17, record_id: 7, ok: true, active: true, value: "1", error: null }]), answered_generation: 17 };
+        }
+        return answering(Math.min(12, Math.floor(polls++ / 12)));
+      });
+      api.writeRuntimeCommands.mockResolvedValue({ ok: true, count: 1, next_generation: 18 });
+
+      const { result } = await sendRuntimeCommandAndWait(10, { kind: "query", record_id: 7 });
+      expect(result.value).toBe("1");
+      expect(api.writeRuntimeCommands).toHaveBeenCalledTimes(1);
+      expect(api.writeRuntimeCommands.mock.calls[0][1][0].generation).toBe(17);
+      expect(polls).toBeGreaterThan(IDLE_POLLS);
+    });
+
+    it("sends nothing when the batch before stops being answered", async () => {
+      api.getRuntimeStatus.mockResolvedValue(answering(6));
+      api.writeRuntimeCommands.mockResolvedValue({ ok: true, count: 1, next_generation: 18 });
+
+      const failure = await sendRuntimeCommandAndWait(10, { kind: "query", record_id: 7 }).catch((cause) => cause);
+      expect(failure).toBeInstanceOf(RuntimeOperationError);
+      expect(failure).not.toBeInstanceOf(RuntimeOutcomeUnknownError);
+      expect(failure.message).toMatch(/still finishing an earlier change/);
+      expect(api.writeRuntimeCommands).not.toHaveBeenCalled();
+      // It gave the batch before a whole budget, rather than refusing at once.
+      expect(api.getRuntimeStatus).toHaveBeenCalledTimes(1 + IDLE_POLLS);
+    });
+  });
 
   it("rejects a negative exact ACK while preserving the latest runtime envelope", async () => {
     const failed = { generation: 5, record_id: 7, ok: false, active: false, value: null, error: "activation failed" };

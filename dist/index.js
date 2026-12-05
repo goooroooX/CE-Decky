@@ -8695,10 +8695,23 @@ class RuntimeOutcomeUnknownError extends RuntimeOperationError {
  */
 const MAX_LIVE_CONTROLS = 512;
 const ACK_POLL_INTERVAL_MS = 125;
-// The bridge may intentionally hold an asynchronous Auto Assembler activation
-// pending for up to ten seconds. Wait beyond that bounded bridge deadline so a
-// valid late acknowledgement is not mislabeled as an unknown outcome.
-const ACK_POLL_ATTEMPTS = 96;
+// What one command may take in the bridge before its answer is published: a
+// tick to pick it up, an asynchronous activation held for up to
+// `MAX_ACTIVATION_WAIT_TICKS`, a refusal held for `REFUSAL_GRACE_TICKS` while
+// the game is asked about, then the next heartbeat. `tests/test_bridge_asset.py`
+// holds it to the bridge's own numbers.
+//
+// It bounds one command, never a batch. The bridge answers a batch one command
+// after another, and every answer earns the next command this budget again, as
+// Auto-load's startup wait does: a refused cheat takes about a second and a
+// half, so a fixed wait for the whole batch reported eight refusals in one
+// Apply as a batch still pending, every time the user pressed Apply again.
+const BRIDGE_COMMAND_BUDGET_MS = 12000;
+// Counted in polls rather than on a clock, so no clock correction can stretch or
+// cut it: each poll waits at least the interval, so this many in a row without
+// a new answer is at least the budget.
+const ACK_IDLE_POLLS = Math.ceil(BRIDGE_COMMAND_BUDGET_MS / ACK_POLL_INTERVAL_MS);
+const BUDGET_SECONDS = Math.round(BRIDGE_COMMAND_BUDGET_MS / 1000);
 // Cheat Engine builds a script's records after the script runs, so the first
 // query after an activation can legitimately still find nothing.
 const MATERIALIZATION_ATTEMPTS = 6;
@@ -8878,6 +8891,68 @@ function inRuntimeLane(appId, work) {
     });
     return run;
 }
+/** How many generations this session has issued that the bridge has not answered. */
+function unansweredCommands(envelope) {
+    const answered = envelope.answered_generation;
+    const next = envelope.next_generation;
+    if (typeof answered !== "number" || typeof next !== "number")
+        return 0;
+    return Math.max(0, next - 1 - answered);
+}
+/** The highest generation from `first` to `last` this envelope answers, or `first - 1`. */
+function highestAnsweredIn(envelope, first, last) {
+    let highest = first - 1;
+    for (const result of envelope.status?.results ?? []) {
+        if (result.generation >= first && result.generation <= last && result.generation > highest)
+            highest = result.generation;
+    }
+    return highest;
+}
+/**
+ * Wait for Cheat Engine to finish the batch before this one.
+ *
+ * The live writer takes a batch only when it starts right after the last
+ * generation the bridge answered. A press made while an earlier batch was still
+ * running, and the read that follows a batch given up on, were refused at once
+ * with "wait for exact bridge acknowledgement", so the panel could not even see
+ * what the earlier batch had done. Every answer earns the rest another budget;
+ * nothing has been written here, so giving up is a plain refusal.
+ */
+async function waitForEarlierCommands(appId, before) {
+    let envelope = before;
+    let answered = envelope.answered_generation ?? 0;
+    let idlePolls = 0;
+    logUi("runtime.awaiting_earlier_commands", { app_id: appId, unanswered: unansweredCommands(envelope) });
+    for (;;) {
+        await delay(ACK_POLL_INTERVAL_MS);
+        try {
+            envelope = await getRuntimeStatus(appId);
+        }
+        catch (cause) {
+            throw new RuntimeOperationError(describeError(cause), envelope);
+        }
+        try {
+            assertSameSession(before, envelope, appId, true);
+        }
+        catch (cause) {
+            if (cause instanceof RuntimeOperationError)
+                throw cause;
+            throw new RuntimeOperationError(describeError(cause), envelope);
+        }
+        const unanswered = unansweredCommands(envelope);
+        if (unanswered === 0)
+            return;
+        const now = envelope.answered_generation ?? 0;
+        if (now > answered) {
+            answered = now;
+            idlePolls = 0;
+        }
+        else if (++idlePolls >= ACK_IDLE_POLLS) {
+            logUiWarning("runtime.earlier_commands_unanswered", { app_id: appId, unanswered });
+            throw new RuntimeOperationError(`Cheat Engine is still finishing an earlier change and has not answered for ${BUDGET_SECONDS}s, so nothing new was sent. Wait a moment and try again; if this keeps happening, stop Cheat Engine and start it again.`, envelope);
+        }
+    }
+}
 function sendRuntimeBatchAndWait(appId, specs, expectedEnvelope) {
     return inRuntimeLane(appId, () => sendRuntimeBatchNow(appId, specs, expectedEnvelope));
 }
@@ -8886,22 +8961,32 @@ async function sendRuntimeBatchNow(appId, specs, expectedEnvelope) {
         throw new Error("Runtime command batch is empty.");
     if (specs.length > COMMAND_BATCH_SIZE)
         throw new Error(`Runtime command batch exceeds ${COMMAND_BATCH_SIZE} commands.`);
-    let before;
-    try {
-        before = await readConnectedEnvelope(appId);
-    }
-    catch (cause) {
-        throw new RuntimeOperationError(describeError(cause), null);
-    }
-    try {
-        assertConnected(before, appId);
-        if (expectedEnvelope)
-            assertSameSession(expectedEnvelope, before, appId);
-    }
-    catch (cause) {
-        if (cause instanceof RuntimeOperationError)
-            throw cause;
-        throw new RuntimeOperationError(describeError(cause), before);
+    const readValidated = async () => {
+        let envelope;
+        try {
+            envelope = await readConnectedEnvelope(appId);
+        }
+        catch (cause) {
+            throw new RuntimeOperationError(describeError(cause), null);
+        }
+        try {
+            assertConnected(envelope, appId);
+            if (expectedEnvelope)
+                assertSameSession(expectedEnvelope, envelope, appId);
+        }
+        catch (cause) {
+            if (cause instanceof RuntimeOperationError)
+                throw cause;
+            throw new RuntimeOperationError(describeError(cause), envelope);
+        }
+        return envelope;
+    };
+    let before = await readValidated();
+    if (unansweredCommands(before) > 0) {
+        await waitForEarlierCommands(appId, before);
+        // Finishing may have kept Cheat Engine from writing its heartbeat, so the
+        // session is read and checked again as any press reads it.
+        before = await readValidated();
     }
     const start = before.next_generation;
     if (typeof start !== "number") {
@@ -8932,8 +9017,14 @@ async function sendRuntimeBatchNow(appId, specs, expectedEnvelope) {
         throw new RuntimeOperationError("Runtime command write receipt does not match the requested generation batch.", before);
     }
     const generations = commands.map((command) => command.generation);
+    const last = generations[generations.length - 1];
     let lastEnvelope = before;
-    for (let attempt = 0; attempt < ACK_POLL_ATTEMPTS; attempt += 1) {
+    // The highest generation of this batch answered so far. The bridge answers in
+    // order, and this stays put even when its result window lets an earlier
+    // answer go, so it only ever counts progress.
+    let answered = start - 1;
+    let idlePolls = 0;
+    for (;;) {
         let envelope;
         try {
             envelope = await getRuntimeStatus(appId);
@@ -8947,16 +9038,29 @@ async function sendRuntimeBatchNow(appId, specs, expectedEnvelope) {
         // The batch is already durably accepted, and running it is the very thing
         // that stops Cheat Engine writing its heartbeat. Abandoning the wait on a
         // silent heartbeat reported a disconnected bridge for a session that was
-        // executing the user's own command; the poll's own deadline below is what
+        // executing the user's own command; the poll's own bound below is what
         // bounds it, and its outcome is "unknown", not "disconnected".
         assertSameSession(before, envelope, appId, true);
         const results = resultsForCommands(envelope, commands);
         if (results)
             return { envelope, results };
-        if (attempt + 1 < ACK_POLL_ATTEMPTS)
-            await delay(ACK_POLL_INTERVAL_MS);
+        const highest = highestAnsweredIn(envelope, start, last);
+        if (highest > answered) {
+            answered = highest;
+            idlePolls = 0;
+        }
+        else if (++idlePolls >= ACK_IDLE_POLLS) {
+            break;
+        }
+        await delay(ACK_POLL_INTERVAL_MS);
     }
-    throw new RuntimeOutcomeUnknownError(`Runtime generation ${generations[0]}–${generations[generations.length - 1]} is still pending; wait for bridge reconciliation before retrying.`, lastEnvelope, generations);
+    const done = answered - start + 1;
+    logUiWarning("runtime.batch_unanswered", {
+        app_id: appId, first: start, last, answered: done, total: commands.length,
+    });
+    throw new RuntimeOutcomeUnknownError(done > 0
+        ? `Cheat Engine stopped answering partway through this change: ${done} of ${commands.length} steps answered, then nothing for ${BUDGET_SECONDS}s. The rest may still take effect, so look again in a moment to see what it did.`
+        : `Cheat Engine has not answered this change for ${BUDGET_SECONDS}s. It may still take effect, so look again in a moment to see what it did.`, lastEnvelope, generations);
 }
 async function sendRuntimeCommandAndWait(appId, spec) {
     const batch = await sendRuntimeBatchAndWait(appId, [spec]);

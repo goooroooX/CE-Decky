@@ -237,6 +237,25 @@ def _runtime_protocol_reason(exc: ValueError) -> str:
     return f"runtime protocol state is unreadable: {str(exc)[:448]}"
 
 
+def answered_generation(status: object) -> int | None:
+    """The highest runtime generation this status answers, 0 for none; None without a status.
+
+    The live writer accepts a batch only when it starts right after this, so the
+    panel reads the same number to wait for the bridge to finish the batch before
+    it rather than send one the writer is bound to refuse.
+    """
+    if not isinstance(status, dict):
+        return None
+    results = status.get("results")
+    answered = 0
+    if isinstance(results, (list, tuple)):
+        for result in results:
+            generation = result.get("generation") if isinstance(result, dict) else None
+            if isinstance(generation, int) and not isinstance(generation, bool) and generation > answered:
+                answered = generation
+    return answered
+
+
 def _disconnected_bridge_reason(runtime: dict[str, object]) -> str:
     """Which of the four things a bridge that is not connected actually is.
 
@@ -4444,6 +4463,7 @@ class PluginService:
                     "prepared": None,
                     "status": None,
                     "next_generation": 1,
+                    "answered_generation": None,
                     "status_age_ms": None,
                     "status_fresh": False,
                     "status_clock_skew": False,
@@ -4457,6 +4477,7 @@ class PluginService:
                 "prepared": None,
                 "status": None,
                 "next_generation": 1,
+                "answered_generation": None,
                 "status_age_ms": None,
                 "status_fresh": False,
                 "status_clock_skew": False,
@@ -4483,6 +4504,7 @@ class PluginService:
                 "prepared": prepared.as_dict(),
                 "status": None,
                 "next_generation": None,
+                "answered_generation": None,
                 "status_age_ms": None,
                 "status_fresh": False,
                 "status_clock_skew": False,
@@ -4512,10 +4534,12 @@ class PluginService:
             status_fresh = False
             status_clock_skew = False
             terminal_reason = "owned_bridge_process_exited"
+        status_dict = None if status is None else asdict(status)
         return {
             "prepared": prepared.as_dict(),
-            "status": None if status is None else asdict(status),
+            "status": status_dict,
             "next_generation": next_generation,
+            "answered_generation": answered_generation(status_dict),
             "status_age_ms": status_age_ms,
             "status_fresh": status_fresh,
             "status_clock_skew": status_clock_skew,
