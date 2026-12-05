@@ -2262,6 +2262,115 @@ def test_bridge_reports_a_startup_activation_that_never_settles_as_failed(tmp_pa
     assert result.error_code == "activation_rejected"
 
 
+def _publications(run: BridgeRun) -> list[tuple[int, int, int]]:
+    """Each status the bridge published: its tick, highest answer and runtime answer count."""
+    line = next(item for item in run.stdout.splitlines() if item.startswith("#PUBLISHED#\t"))
+    entries = line.split("\t", 1)[1]
+    return [tuple(int(part) for part in entry.split(":")) for entry in entries.split(",") if entry]
+
+
+def test_bridge_publishes_an_answer_on_the_tick_that_produced_it(tmp_path: Path):
+    # The heartbeat falls on odd ticks here, so a query read on tick 4 waited
+    # for tick 5 to be seen at all: half a second of every exchange a press
+    # makes, spent on nothing.
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "tick_clock": True,
+            "records": {1: {"active": False}},
+            "steps": [{"ticks": 3}, {"control": "probe.txt", "ticks": 2}],
+        },
+        controls={"probe.txt": _control(RuntimeCommand(generation=1, kind="query", record_id=1, value=None))},
+    )
+    first = next(tick for tick, highest, _ in _publications(run) if highest >= 1)
+    assert first == 4
+
+
+def test_bridge_publishes_nothing_extra_while_no_answer_comes(tmp_path: Path):
+    # Idle, the heartbeat alone: every other tick, as before. And while an
+    # activation is still running there is no answer, so nothing beyond it.
+    idle = _run(
+        tmp_path / "idle",
+        descriptor=_descriptor(),
+        scenario={"target_process": "game.exe", "target_pid": 4321, "tick_clock": True, "steps": [{"ticks": 20}]},
+    )
+    assert len([tick for tick, _, _ in _publications(idle) if 1 <= tick <= 20]) == 10
+
+    busy = _run(
+        tmp_path / "busy",
+        descriptor=_descriptor(),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "tick_clock": True,
+            "records": {1: {"active": False, "activation_async_ticks": 6}},
+            "steps": [{"ticks": 3}, {"control": "switch.txt", "ticks": 12}],
+        },
+        controls={"switch.txt": _control(RuntimeCommand(generation=1, kind="set_active", record_id=1, value="1"))},
+    )
+    published = _publications(busy)
+    answered = next(tick for tick, highest, _ in published if highest >= 1)
+    assert answered > 5
+    waiting = [tick for tick, _, _ in published if 4 <= tick < answered]
+    assert waiting and all(tick % 2 == 1 for tick in waiting), published
+
+
+def test_bridge_runs_the_next_switch_while_a_refusal_is_held(tmp_path: Path):
+    # Cheat 1 is refused on tick 4 and held for two ticks while the game is
+    # asked about. Cheat 2 takes two ticks of its own: started beside the hold
+    # it is answered on tick 6 with the refusal, and started after the hold, as
+    # it was, not before tick 8.
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "tick_clock": True,
+            "records": {
+                1: {"active": False, "activation_never_settles": True},
+                2: {"active": False, "activation_async_ticks": 2},
+            },
+            "steps": [{"ticks": 3}, {"control": "switch.txt", "ticks": 8}],
+        },
+        controls={"switch.txt": _control(
+            RuntimeCommand(generation=1, kind="set_active", record_id=1, value="1"),
+            RuntimeCommand(generation=2, kind="set_active", record_id=2, value="1"),
+        )},
+    )
+    assert next(tick for tick, highest, _ in _publications(run) if highest >= 2) == 6
+    results = {item.generation: item for item in run.status().results}
+    assert results[1].ok is False and results[1].error_code == "activation_rejected"
+    assert results[2].ok is True and results[2].active is True
+
+
+def test_bridge_publishes_an_answer_ready_first_only_after_the_refusal_before_it(tmp_path: Path):
+    # Cheat 2 switches on at once, while cheat 1's refusal is still held: its
+    # answer waits, so no status ever answers 2 without answering 1, which is
+    # what the live writer reads the highest answer as.
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "tick_clock": True,
+            "records": {1: {"active": False, "activation_never_settles": True}, 2: {"active": False}},
+            "steps": [{"ticks": 3}, {"control": "switch.txt", "ticks": 6}],
+        },
+        controls={"switch.txt": _control(
+            RuntimeCommand(generation=1, kind="set_active", record_id=1, value="1"),
+            RuntimeCommand(generation=2, kind="set_active", record_id=2, value="1"),
+        )},
+    )
+    published = _publications(run)
+    assert all(answered == max(highest, 0) for _, highest, answered in published), published
+    assert next(tick for tick, highest, _ in published if highest >= 2) == 6
+
+
 def test_bridge_waits_for_async_startup_activation_before_continuing(tmp_path: Path):
     descriptor = _descriptor(startup=(
         StartupAction(record_id=1, kind="active", value="1", path=()),

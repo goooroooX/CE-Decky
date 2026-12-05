@@ -758,6 +758,16 @@ local state = {
   last_attach_tick = 0,
   last_status_tick = 0,
   results = {},
+  -- An answer is published on the tick that produced it rather than on the
+  -- next heartbeat: a press waited up to half a second for nothing but the
+  -- heartbeat, every exchange of it. Set only by `result`, so a tick with no
+  -- answer writes nothing it would not have written anyway.
+  results_unpublished = false,
+  -- Refusals held while the game is asked whether it is still running, in the
+  -- order their commands came, and the answers of the commands run after them,
+  -- which wait to be published until every refusal before them has answered.
+  held_refusals = {},
+  buffered_results = {},
   startup_active_ids = {},
   processes = {},
 }
@@ -771,12 +781,29 @@ local function boundedStatusText(value)
 end
 
 local function result(generation, recordId, ok, active, value, err, errorCode)
-  state.results[#state.results + 1] = {
+  local entry = {
     generation = generation, record_id = recordId, ok = ok,
     active = active, value = boundedStatusText(value), error = boundedStatusText(err),
     error_code = errorCode,
   }
+  -- Published in the order the commands came. A refusal held while the game is
+  -- asked about no longer holds up the commands after it, so their answers can
+  -- be ready first; they wait here for it, and the highest answer published is
+  -- still one with every command before it answered, which is what the live
+  -- writer and the panel both read it as.
+  local held = state.held_refusals[1]
+  if held and generation > held.command.generation then
+    state.buffered_results[#state.buffered_results + 1] = entry
+    return
+  end
+  state.results[#state.results + 1] = entry
+  -- And what was waiting for this answer, up to the next refusal still held.
+  local limit = held and held.command.generation or math.huge
+  while state.buffered_results[1] and state.buffered_results[1].generation < limit do
+    state.results[#state.results + 1] = table.remove(state.buffered_results, 1)
+  end
   while #state.results > 128 do table.remove(state.results, 1) end
+  state.results_unpublished = true
 end
 
 local function matchingPids(target)
@@ -1581,11 +1608,12 @@ local function advanceQuiesce()
       markUnsettled(run, run.records[run.index].name)
     end
     -- A refusal held while the game is checked is not moving: its record has
-    -- already come back the way it went in.
+    -- already come back the way it went in. A command's held refusal is never
+    -- the pending command, so only startup's can be found here.
     if state.startup_pending and state.startup_pending.action and not state.startup_pending.refused then
       markUnsettled(run, state.startup_pending.action.record_id)
     end
-    if state.pending_command and state.pending_command.command and not state.pending_command.refused then
+    if state.pending_command and state.pending_command.command then
       markUnsettled(run, state.pending_command.command.record_id)
     end
     if state.rollback then markUnsettled(run, "rollback") end
@@ -1781,8 +1809,10 @@ local function executeCommand(command)
     if errorCode == "activation_rejected" then
       local heldErr, heldCode = heldRefusal(desired, 0, command.record_id)
       if not heldErr then
-        state.pending_command = {
-          command = command, desired = desired, waits = 0, refused = { actual = actual, value = value },
+        -- Held beside the commands rather than in front of them: see
+        -- `settlePendingCommand`, which advances it.
+        state.held_refusals[#state.held_refusals + 1] = {
+          command = command, desired = desired, waits = 0, actual = actual, value = value,
         }
         return
       end
@@ -1793,19 +1823,35 @@ local function executeCommand(command)
 end
 
 local function settlePendingCommand()
+  -- A switch that came back the way it went in is held for
+  -- `REFUSAL_GRACE_TICKS` while the game is asked whether it is still running,
+  -- beside the commands rather than in front of them: the hold changes nothing
+  -- in the game, so the next command runs at once and Cheat Engine's own scan
+  -- for it overlaps the wait. Held in front, a refused cheat stopped the queue
+  -- for half a second. All are held the same number of ticks from the tick
+  -- they were refused, so the oldest is always ready first, and `result`
+  -- publishes in order whatever is ready; a game that closed or a target that
+  -- detached answers them all at once.
+  for _, held in ipairs(state.held_refusals) do
+    if held.err == nil then
+      if not state.attached then
+        held.err, held.errorCode = "target process is not attached", "target_detached"
+        held.actual, held.value = nil, nil
+      else
+        held.waits = held.waits + 1
+        held.err, held.errorCode = heldRefusal(held.desired, held.waits, held.command.record_id)
+      end
+    end
+  end
+  while state.held_refusals[1] and state.held_refusals[1].err ~= nil do
+    local held = table.remove(state.held_refusals, 1)
+    result(held.command.generation, held.command.record_id, false, held.actual, held.value, held.err, held.errorCode)
+  end
   local pending = state.pending_command
   if not pending then return end
   local command = pending.command
   if not state.attached then
     result(command.generation, command.record_id, false, nil, nil, "target process is not attached", "target_detached")
-    state.pending_command = nil
-    return
-  end
-  if pending.refused then
-    pending.waits = pending.waits + 1
-    local err, errorCode = heldRefusal(pending.desired, pending.waits, command.record_id)
-    if not err then return end
-    result(command.generation, command.record_id, false, pending.refused.actual, pending.refused.value, err, errorCode)
     state.pending_command = nil
     return
   end
@@ -1837,8 +1883,10 @@ local function settlePendingCommand()
   if errorCode == "activation_rejected" then
     local heldErr, heldCode = heldRefusal(pending.desired, 0, command.record_id)
     if not heldErr then
-      pending.waits = 0
-      pending.refused = { actual = actual, value = value }
+      state.held_refusals[#state.held_refusals + 1] = {
+        command = command, desired = pending.desired, waits = 0, actual = actual, value = value,
+      }
+      state.pending_command = nil
       return
     end
     err, errorCode = heldErr, heldCode
@@ -3693,6 +3741,9 @@ local function loadOwnedTable()
 end
 
 local function writeStatus()
+  -- Cleared before the write rather than after it: a write that fails is
+  -- retried by the next heartbeat, as every status has always been.
+  state.results_unpublished = false
   local listCount = addressListCount()
   local lines = {
     STATUS_HEADER,
@@ -3928,7 +3979,7 @@ timer.OnTimer = function()
   -- them, exactly as startup does, so the timer is what advances it.
   advanceQuiesce()
   pollControl()
-  if now - state.last_status_tick >= HEARTBEAT_MS then
+  if state.results_unpublished or now - state.last_status_tick >= HEARTBEAT_MS then
     state.last_status_tick = now
     writeStatus()
   end

@@ -143,7 +143,7 @@ Each prepared session has a unique AppID/UUID directory containing:
 
 - `descriptor.txt`: immutable data-only session description;
 - `control.txt`: backend-owned generation log;
-- `status.txt`: bridge-owned heartbeat, typed command results and optional bounded table-load diagnostics (AddressList count plus exact descriptor-path match);
+- `status.txt`: bridge-owned heartbeat, typed command results and optional bounded table-load diagnostics (AddressList count plus exact descriptor-path match). It is rewritten on every heartbeat, and also on any bridge tick that produced a result, so an answer is visible on the tick it was made rather than at the next heartbeat; a tick with no new result writes nothing extra;
 - `table.ct`: exact verified session snapshot;
 - `session.json`: host metadata and identity.
 

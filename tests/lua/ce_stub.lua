@@ -14,6 +14,7 @@ local state = {
   root = nil,
   tick_count = 0,
   clock = 1000,
+  publications = {},
   target_pid = 0,
   opened_pid = 0,
   processes = {},
@@ -382,7 +383,22 @@ function stub.install(scenario)
     -- Keyed on the source, so a scenario can refuse to promote one staged file
     -- without also refusing the restore that puts the displaced one back.
     if state.rename_failures and state.rename_failures[from] then return nil, "refused by scenario" end
-    return real_os_rename(translate(from), translate(to))
+    local renamed, err = real_os_rename(translate(from), translate(to))
+    -- Every status that reached its path: the tick it did, and the highest
+    -- runtime answer it carried, which is what says when an answer became
+    -- visible to the backend.
+    if renamed and translate(to) == state.root .. "/status.txt" then
+      -- And how many runtime answers it carried: answers published in order
+      -- number exactly as many as the highest of them.
+      local highest, answered = -1, 0
+      for generation in read_all(state.root .. "/status.txt"):gmatch("\nR\t(%d+)\t") do
+        highest = math.max(highest, tonumber(generation))
+        if tonumber(generation) > 0 then answered = answered + 1 end
+      end
+      state.publications[#state.publications + 1] =
+        tostring(state.tick_count) .. ":" .. tostring(highest) .. ":" .. tostring(answered)
+    end
+    return renamed, err
   end
 
   _G.print = function(...)
@@ -405,6 +421,10 @@ function stub.install(scenario)
   end
 
   _G.getTickCount = function()
+    -- `tick_clock` keeps the device's time: a tick is 250 ms however often the
+    -- bridge asks, which is what a question about when something is published
+    -- turns on. Otherwise every call moves the clock, as it always has.
+    if scenario.tick_clock then return 1000 + state.tick_count * 250 end
     state.clock = state.clock + 250
     return state.clock
   end
@@ -1296,6 +1316,7 @@ function stub.report()
       tostring(state.file_stream_destroyed),
     -- Whether a heartbeat was already published when the table was opened.
     "#LOADORDER#\t" .. tostring(state.status_before_load),
+    "#PUBLISHED#\t" .. table.concat(state.publications, ","),
   }
   -- What the bridge did about a 32-bit game's modules: the names registered
   -- now, sorted, then how often it registered, unregistered, allocated,
