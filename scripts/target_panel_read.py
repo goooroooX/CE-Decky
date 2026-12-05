@@ -42,10 +42,11 @@ ends with the list of what it pressed, in order. A report from a run that drove
 the device repeats that list: a press nobody was told about is the defect this
 rule exists to prevent, not the press itself.
 
-Only controls that are actually drawn are reachable: a modal Steam has closed
-can stay in the document with its handlers intact, and a press that landed on
-one of those would run a screen nobody is looking at while reporting itself as
-a press that worked.
+Only controls that are actually drawn and on top are reachable: a modal Steam
+has closed can stay in the document with its handlers intact, and a screen left
+under a dialog is drawn with every handler too, and a press that landed on
+either would run a screen nobody is looking at while reporting itself as a
+press that worked.
 
 A modal's screen is its whole dialog, so a way out it keeps outside its block,
 such as **Close** at the foot of Advanced, is read and pressed like any row.
@@ -120,8 +121,10 @@ MAX_DEPTH = 12
 # What is in front is asked of the page rather than of the document's order.
 # Steam puts a modal opened over another wherever its own container is, and
 # the last block in the document was once the window behind the one on screen.
-# Both questions fall back to the document's order where the page has no
-# layout to ask, which is what the component tests run in.
+# Which screen a read calls the one in front falls back to the document's
+# order where the page has no layout to ask. A press never does: with no
+# control of that name on top it presses nothing and says another screen
+# covers it, and the component tests give it the layout a device has.
 #
 # A surface is a dense block this plugin draws, or a Steam dialog it opens,
 # which it marks `ce-decky-dialog` because a `ConfirmModal` is Steam's own markup
@@ -581,10 +584,25 @@ _PRESS = r"""
   }
   const matched = Array.from(byButton.values());
   if (matched.length === 0) return JSON.stringify({ pressed: false, reason: "no control with that name is on screen" });
-  // The ones a user could press now, where the page can say. A screen left
-  // under another is drawn and has every handler, and is not the one meant.
-  const reachable = matched.filter((match) => onTop(match.button));
-  const found = reachable.length ? reachable : matched;
+  // The ones a user could press now. A screen left under another is drawn and
+  // has every handler, and is not the one meant; with none on top, a press
+  // that fell back to the document's order clicked **Apply** behind a dialog
+  // and reported a press nobody at the device could have made.
+  // A button by its own state, Steam's `Disabled` class or ARIA; a switch by
+  // the mark this plugin puts on it, since Steam's div says nothing it keeps.
+  const isDisabled = (match) => match.button.disabled || match.button.classList.contains("Disabled")
+    || match.button.getAttribute("aria-disabled") === "true"
+    || Boolean(match.mark && match.mark.getAttribute("data-disabled") === "true");
+  const found = matched.filter((match) => onTop(match.button));
+  if (found.length === 0) {
+    // On the device a disabled Steam button is not what the page names at its
+    // own middle either, so one that is disabled is said to be, not covered.
+    const deepest = matched.reduce((best, match) => (match.depth > best.depth ? match : best));
+    if (isDisabled(deepest)) {
+      return JSON.stringify({ pressed: false, disabled: true, where: deepest.where, reason: "that control is disabled right now" });
+    }
+    return JSON.stringify({ pressed: false, covered: true, where: deepest.where, reason: "another screen covers that control" });
+  }
   // The screen in front of the reader, and only that one. Opening a modal
   // leaves the one under it in the document and drawn, so the same row exists
   // once per screen that is open: a press has to mean the one on top, which is
@@ -601,22 +619,10 @@ _PRESS = r"""
     });
   }
   const only = facing[0];
-  // A button by its own state, Steam's `Disabled` class or ARIA; a switch by
-  // the mark this plugin puts on it, since Steam's div says nothing it keeps.
-  if (only.button.disabled || only.button.classList.contains("Disabled")
-      || only.button.getAttribute("aria-disabled") === "true"
-      || (only.mark && only.mark.getAttribute("data-disabled") === "true")) {
+  if (isDisabled(only)) {
     return JSON.stringify({ pressed: false, disabled: true, where: only.where, reason: "that control is disabled right now" });
   }
-  if (dryRun) {
-    // Stricter than a press, which falls back to the document's order where the
-    // page cannot say what is on top: a wait that called a covered control
-    // ready would send the next step at a screen still behind another.
-    if (!reachable.includes(only)) {
-      return JSON.stringify({ pressed: false, covered: true, where: only.where, reason: "another screen covers that control" });
-    }
-    return JSON.stringify({ pressed: false, ready: true, label: wanted, where: only.where });
-  }
+  if (dryRun) return JSON.stringify({ pressed: false, ready: true, label: wanted, where: only.where });
   only.button.click();
   return JSON.stringify({ pressed: true, label: wanted, where: only.where });
 })()

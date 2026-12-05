@@ -23,15 +23,22 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// `front` is whatever the page says is on top at any point, and a control is
+// pressed only where it is: a page that can name nothing on top presses nothing.
+const layout = (front: Element | null) => {
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => front ?? document.body });
+  vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
+    return this.hidden ? [] as unknown as DOMRectList : [new DOMRect()] as unknown as DOMRectList;
+  });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 100, 40));
+};
+
 describe("target panel reader's modal navigation", () => {
   it.each(["modal-actions", "table-code-footer"])("reads and presses the external %s", (id) => {
     document.body.innerHTML = `<main><div class="ce-decky-dense"><div data-testid="table-code-summary">Table</div></div>
       <div data-testid="${id}"><button>Back</button></div></main>`;
-    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => document.body });
-    vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
-      return this.hidden ? [] as unknown as DOMRectList : [new DOMRect()] as unknown as DOMRectList;
-    });
     const button = document.querySelector("button")!;
+    layout(button);
     const click = vi.fn();
     button.addEventListener("click", click);
     const report = JSON.parse(window.eval(read));
@@ -47,8 +54,7 @@ describe("target panel reader's modal navigation", () => {
   it("does not let a footer inside the block hide the one outside it", () => {
     document.body.innerHTML = `<main><div class="ce-decky-dense"><div data-testid="catalog-footer"><button>Next</button></div></div>
       <div data-testid="modal-actions"><button>Use</button></div></main>`;
-    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => document.body });
-    vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(() => [new DOMRect()] as unknown as DOMRectList);
+    layout(document.querySelector('[data-testid="modal-actions"] button'));
     const use = vi.fn();
     document.querySelector('[data-testid="modal-actions"] button')!.addEventListener("click", use);
     const rows = JSON.parse(window.eval(read)).surfaces[0].rows.map((row: { testid: string }) => row.testid);
@@ -61,20 +67,11 @@ describe("target panel reader's modal navigation", () => {
 });
 
 describe("target panel reader's screens", () => {
-  // `front` is whatever the page says is on top at any point; null is a page
-  // with no layout to ask, which must fall back to the document's order.
-  const layout = (front: Element | null) => {
-    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => front ?? document.body });
-    vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
-      return this.hidden ? [] as unknown as DOMRectList : [new DOMRect()] as unknown as DOMRectList;
-    });
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 100, 40));
-  };
 
   it("reads and presses a modal's own way out that sits outside its block", () => {
     document.body.innerHTML = `<form role="dialog"><div class="ce-decky-dense"><div data-testid="update-state">Up to date</div></div>
       <div><button>Close</button></div></form>`;
-    layout(null);
+    layout(document.querySelector("button"));
     const close = vi.fn();
     document.querySelector("button")!.addEventListener("click", close);
     const rows = JSON.parse(window.eval(read)).surfaces[0].rows;
@@ -92,10 +89,10 @@ describe("target panel reader's screens", () => {
       <div>Keeping it changes nothing.</div><button>Stop using it</button><button>Keep it</button></form></div>`],
   ])("reads and answers a Steam dialog this plugin marked %s", (_where, markup) => {
     document.body.innerHTML = markup;
-    layout(null);
     const keep = vi.fn();
     const stop = vi.fn();
     const [stopButton, keepButton] = Array.from(document.querySelectorAll("button"));
+    layout(keepButton);
     stopButton.addEventListener("click", stop);
     keepButton.addEventListener("click", keep);
     const rows = JSON.parse(window.eval(read)).surfaces[0].rows;
@@ -165,11 +162,44 @@ describe("target panel reader's screens", () => {
     expect(clicked).not.toHaveBeenCalled();
   });
 
-  it("does not call a control under another screen ready, though a press would fall back to it", () => {
+  // A press and the wait for one agree: neither reaches a control behind
+  // another screen, nor a disabled one, and both reach the one in front.
+  it("neither presses nor calls ready a control another screen covers", () => {
     document.body.innerHTML = `<main><div class="ce-decky-dense"><div data-testid="cheat-footer"><button>Apply</button></div></div></main>
       <form role="dialog"><div class="ce-decky-dense"><div data-testid="review-findings">A finding</div></div></form>`;
     layout(document.querySelector('[data-testid="review-findings"]'));
+    const applied = vi.fn();
+    document.querySelector("button")!.addEventListener("click", applied);
     expect(JSON.parse(window.eval(checking("Apply", "cheat-footer")))).toMatchObject({ covered: true });
+    expect(JSON.parse(window.eval(pressing("Apply", "cheat-footer")))).toMatchObject({ pressed: false, covered: true });
+    expect(applied).not.toHaveBeenCalled();
+  });
+
+  // On the device a disabled Steam button is not what the page names at its
+  // middle, so it fails the hit test too, and is still called disabled.
+  it("calls a disabled control the page does not name on top disabled, not covered", () => {
+    document.body.innerHTML = `<main><div class="ce-decky-dense">
+      <div data-testid="panel-actions"><button class="Disabled">Disable all</button></div></div></main>`;
+    layout(document.querySelector(".ce-decky-dense"));
+    expect(JSON.parse(window.eval(checking("Disable all", "panel-actions")))).toMatchObject({ disabled: true });
+    expect(JSON.parse(window.eval(pressing("Disable all", "panel-actions")))).toMatchObject({ pressed: false, disabled: true });
+  });
+
+  it("presses a control in front only once it is enabled, as the wait says", () => {
+    document.body.innerHTML = `<form role="dialog"><div class="ce-decky-dense">
+      <div data-testid="cheat-footer"><button class="Disabled">Apply</button></div></div></form>`;
+    const apply = document.querySelector("button")!;
+    layout(apply);
+    const applied = vi.fn();
+    apply.addEventListener("click", applied);
+    expect(JSON.parse(window.eval(checking("Apply", "cheat-footer")))).toMatchObject({ disabled: true });
+    expect(JSON.parse(window.eval(pressing("Apply", "cheat-footer")))).toMatchObject({ pressed: false, disabled: true });
+    expect(applied).not.toHaveBeenCalled();
+    apply.classList.remove("Disabled");
+    expect(JSON.parse(window.eval(checking("Apply", "cheat-footer")))).toMatchObject({ ready: true });
+    expect(applied).not.toHaveBeenCalled();
+    expect(JSON.parse(window.eval(pressing("Apply", "cheat-footer")))).toMatchObject({ pressed: true });
+    expect(applied).toHaveBeenCalledOnce();
   });
 
   it("reads and waits on a switch the plugin marked as disabled", () => {
