@@ -592,6 +592,10 @@ if not descriptor then
   return
 end
 
+-- This file's main chunk holds as many locals as Lua allows, two hundred, and
+-- one more stops the bridge loading at all, with "too many local variables"
+-- and no status. New state goes in this table, and a new step goes inside a
+-- function that already exists, or into a `do` block whose locals end with it.
 local state = {
   descriptor = descriptor,
   descriptor_sha256 = descriptorSha,
