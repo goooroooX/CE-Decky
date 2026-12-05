@@ -27,13 +27,30 @@ order is fixed and was being rediscovered by hand on every switch:
    running under, then `get_runtime_status` until the bridge reports this
    exact table loaded and attached. Without consent, or after a step that
    failed once Cheat Engine was stopped, the hold stays, so nothing starts a
-   table by itself until a launch is pressed.
+   table by itself until a launch is pressed. A launch whose answer was lost
+   on the way back is decided by that same wait rather than reported failed.
 
 Every step is the production RPC, and each answer is in the report. A failed
 or unconfirmed step stops the switch and says which one, and nothing is
 retried: a stop or launch that timed out may still have happened. Remembered
 cheats, pins and values are never copied from another SHA, and no record is
 switched on; `target_runtime_control.py` does that afterwards.
+
+`--snapshot <new file>` records, before anything is changed, the game's profile
+and the tables the store holds; given alone, without `--table-sha`, it records
+and changes nothing, which is the form to take before the test imports a table,
+since a table imported for the game joins its library at once and a snapshot
+taken after that counts it as the game's own. `--restore <snapshot>` puts the
+game back the way it records: it stops this game's Cheat Engine with the same
+proof as a switch and retires the test's session, withdraws the test's consent,
+selects the table the snapshot had with its consent and Auto-load, and deletes
+the tables that are new both to the store and to this game's library, unless
+some profile selects one. What the backend offers no call to put back, the table a game had before and
+the tables its library and history remember, is compared and named in the
+report rather than claimed restored. Its stop holds Auto-load for the rest of
+that run of the game, as every stop here does, and the snapshot neither
+records nor lifts that. The game itself is left running: ending it is
+`target_game_launch.py stop`.
 """
 from __future__ import annotations
 
@@ -76,6 +93,124 @@ def _profile(rpc, app_id):
     return matches[0]
 
 
+def _owned_cheat_engine(app_id, rpc):
+    """Whether this game has a Cheat Engine to stop, the table its session holds, and the launcher's answer."""
+    runtime = rpc("get_runtime_status", [app_id]) or {}
+    current = (runtime.get("prepared") or {}).get("table_sha256")
+    # Ownership is the launcher's answer, which also covers a Cheat Engine
+    # recovered from its record after a reload and not connected to a bridge.
+    capability = rpc("get_ce_launch_capability", [app_id]) or {}
+    if capability.get("ownership_state_error"):
+        raise SwitchRefused(f"Cheat Engine ownership cannot be read ({capability['ownership_state_error']})")
+    owners = [owner for owner in capability.get("owned_launch_owners") or []
+              if isinstance(owner, dict) and owner.get("app_id") == app_id]
+    if any(owner.get("state") in {"invalid", "unreadable"} for owner in owners):
+        raise SwitchRefused("this game's Cheat Engine ownership record cannot be trusted; repair it in Advanced first")
+    return bool(owners or runtime.get("connected")), current, capability
+
+
+def _stop(app_id, current, rpc, steps):
+    # Auto-load is held, or an open panel can start the old table again
+    # between this stop and the selection; the explicit launch lifts it.
+    stopped = rpc("stop_ce_for_game", [app_id, current, True]) or {}
+    quiesce = stopped.get("quiesce")
+    steps.append({"step": "stop", "table_sha256": current, "stopped": stopped.get("stopped"),
+                  "recovered": stopped.get("recovered"),
+                  "state": (stopped.get("operation") or {}).get("state"), "quiesce": quiesce})
+    if stopped.get("stopped") is not True:
+        raise SwitchRefused("Cheat Engine was not proven stopped; inspect it before switching")
+    if (not isinstance(quiesce, dict) or quiesce.get("cleanup_confirmed") is not True
+            or quiesce.get("records_unsettled")):
+        raise SwitchRefused("the stop did not confirm that every active record was put down, so the game "
+                            "is held from every start until it exits; nothing was selected")
+
+
+def _held_tables(rpc):
+    status = rpc("get_status", []) or {}
+    return sorted({table["sha256"] for table in status.get("tables") or []
+                   if isinstance(table, dict) and isinstance(table.get("sha256"), str)})
+
+
+#: What a snapshot keeps of a profile, and what of it `restore` can put back.
+RESTORED_FIELDS = ("table_sha256", "execution_consent_sha256", "autoload_enabled")
+#: Recorded too, and compared afterwards, because no backend call sets them.
+COMPARED_FIELDS = ("previous_table_sha256", "table_library", "table_history")
+
+
+def snapshot(app_id, rpc):
+    """The game's profile and the store's tables, before a test changes either."""
+    if type(app_id) is not int or not 0 < app_id <= 0xFFFFFFFF:
+        raise SwitchRefused("give the exact AppID")
+    profile = _profile(rpc, app_id)
+    kept = {field: profile.get(field) for field in ("name", "is_shortcut", "target_process") + RESTORED_FIELDS}
+    kept["previous_table_sha256"] = profile.get("previous_table_sha256")
+    kept["table_library"] = list(profile.get("table_library") or [])
+    kept["table_history"] = sorted(profile.get("table_history") or {})
+    return {"schema": 1, "app_id": app_id, "profile": kept, "tables_held": _held_tables(rpc)}
+
+
+def restore(app_id, recorded, rpc, *, steps=None):
+    """Put a game back the way `snapshot` recorded it, and say what could not be."""
+    steps = [] if steps is None else steps
+    if not isinstance(recorded, dict) or recorded.get("schema") != 1 or recorded.get("app_id") != app_id:
+        raise SwitchRefused("the snapshot is not one this helper wrote for this AppID")
+    before = recorded.get("profile") or {}
+    held_before = set(recorded.get("tables_held") or [])
+
+    running, current, _ = _owned_cheat_engine(app_id, rpc)
+    if running:
+        _stop(app_id, current, rpc, steps)
+    prepared = (rpc("get_runtime_status", [app_id]) or {}).get("prepared") or {}
+    if prepared.get("session_id") and prepared.get("table_sha256") != before.get("table_sha256"):
+        retired = rpc("retire_session", [app_id, prepared["session_id"]]) or {}
+        steps.append({"step": "retire", "session_id": prepared["session_id"], "retired": retired.get("retired")})
+
+    profile = _profile(rpc, app_id)
+    consent = profile.get("execution_consent_sha256")
+    if consent and consent != before.get("execution_consent_sha256"):
+        rpc("set_execution_consent", [app_id, consent, False])
+        steps.append({"step": "withdraw consent", "table_sha256": consent})
+    if profile.get("table_sha256") != before.get("table_sha256"):
+        rpc("save_profile", [app_id, profile["name"], bool(profile.get("is_shortcut")), before.get("table_sha256"),
+                             before.get("target_process") or profile.get("target_process")])
+        steps.append({"step": "select", "table_sha256": before.get("table_sha256")})
+    profile = _profile(rpc, app_id)
+    wanted_consent = before.get("execution_consent_sha256")
+    if wanted_consent and profile.get("execution_consent_sha256") != wanted_consent:
+        # The maintainer's own consent from before the test, given back to the
+        # table it was for, which is the only one it can be for.
+        rpc("set_execution_consent", [app_id, wanted_consent, True])
+        steps.append({"step": "consent", "table_sha256": wanted_consent})
+    if before.get("table_sha256") and bool(profile.get("autoload_enabled")) != bool(before.get("autoload_enabled")):
+        rpc("set_autoload", [app_id, before["table_sha256"], bool(before.get("autoload_enabled"))])
+        steps.append({"step": "autoload", "enabled": bool(before.get("autoload_enabled"))})
+
+    # A table this test brought is new to the store and new to this game's
+    # library; one the maintainer imported meanwhile, for another game or for
+    # none, is not in it, and is never touched.
+    brought = set(profile.get("table_library") or []) - set(before.get("table_library") or [])
+    selected = {item.get("table_sha256") for item in rpc("list_profiles", []) or [] if isinstance(item, dict)}
+    for digest in _held_tables(rpc):
+        if digest in held_before or digest not in brought:
+            continue
+        if digest in selected:
+            steps.append({"step": "kept", "table_sha256": digest, "reason": "a profile selects it"})
+            continue
+        rpc("delete_table", [digest])
+        steps.append({"step": "delete", "table_sha256": digest})
+
+    after = _profile(rpc, app_id)
+    now = {field: after.get(field) for field in RESTORED_FIELDS}
+    now["previous_table_sha256"] = after.get("previous_table_sha256")
+    now["table_library"] = list(after.get("table_library") or [])
+    now["table_history"] = sorted(after.get("table_history") or {})
+    differs = {field: {"before": before.get(field), "after": now[field]}
+               for field in RESTORED_FIELDS + COMPARED_FIELDS if before.get(field) != now[field]}
+    return {"schema": 1, "app_id": app_id, "ok": not any(field in differs for field in RESTORED_FIELDS),
+            "restored": [field for field in RESTORED_FIELDS if field not in differs],
+            "not_restored": differs, "steps": steps}
+
+
 def switch(app_id, table_sha, rpc, *, consent=False, sleep=time.sleep, steps=None):
     if type(app_id) is not int or not 0 < app_id <= 0xFFFFFFFF:
         raise SwitchRefused("give the exact AppID")
@@ -103,35 +238,12 @@ def switch(app_id, table_sha, rpc, *, consent=False, sleep=time.sleep, steps=Non
                for row in blocked.get("tables") or []):
             raise SwitchRefused("the destination table is marked as not working; clear that mark first")
 
-    runtime = rpc("get_runtime_status", [app_id]) or {}
-    current = (runtime.get("prepared") or {}).get("table_sha256")
-    # Ownership is the launcher's answer, which also covers a Cheat Engine
-    # recovered from its record after a reload and not connected to a bridge.
-    capability = rpc("get_ce_launch_capability", [app_id]) or {}
-    if capability.get("ownership_state_error"):
-        raise SwitchRefused(f"Cheat Engine ownership cannot be read ({capability['ownership_state_error']})")
-    owners = [owner for owner in capability.get("owned_launch_owners") or []
-              if isinstance(owner, dict) and owner.get("app_id") == app_id]
-    if any(owner.get("state") in {"invalid", "unreadable"} for owner in owners):
-        raise SwitchRefused("this game's Cheat Engine ownership record cannot be trusted; repair it in Advanced first")
-    running = bool(owners or runtime.get("connected"))
+    running, current, capability = _owned_cheat_engine(app_id, rpc)
     tool = capability.get("observed_proton_tool") or {}
     if (running or consent) and not tool.get("tool_id"):
         raise SwitchRefused("the backend observes no Proton build for the running game, so nothing was stopped")
     if running:
-        # Auto-load is held, or an open panel can start the old table again
-        # between this stop and the selection; the explicit launch lifts it.
-        stopped = rpc("stop_ce_for_game", [app_id, current, True]) or {}
-        quiesce = stopped.get("quiesce")
-        steps.append({"step": "stop", "table_sha256": current, "stopped": stopped.get("stopped"),
-                      "recovered": stopped.get("recovered"),
-                      "state": (stopped.get("operation") or {}).get("state"), "quiesce": quiesce})
-        if stopped.get("stopped") is not True:
-            raise SwitchRefused("Cheat Engine was not proven stopped; inspect it before switching")
-        if (not isinstance(quiesce, dict) or quiesce.get("cleanup_confirmed") is not True
-                or quiesce.get("records_unsettled")):
-            raise SwitchRefused("the stop did not confirm that every active record was put down, so the game "
-                                "is held from every start until it exits; nothing was selected")
+        _stop(app_id, current, rpc, steps)
 
     selected = rpc("save_profile", [app_id, profile["name"], bool(profile.get("is_shortcut")), table_sha,
                                     profile["target_process"]])
@@ -149,14 +261,27 @@ def switch(app_id, table_sha, rpc, *, consent=False, sleep=time.sleep, steps=Non
 
     if not tool.get("tool_id"):
         raise SwitchRefused("the backend observes no Proton build for the running game")
-    launch = rpc("launch_ce_for_game", [app_id, tool["tool_id"], False])
-    steps.append({"step": "launch", "tool": tool.get("name"), "session_id": (launch or {}).get("session_id"),
-                  "state": (launch or {}).get("state"), "error": (launch or {}).get("error")})
-    if (launch or {}).get("error"):
-        raise SwitchRefused(f"the launch was refused: {launch['error']}")
+    try:
+        launch = rpc("launch_ce_for_game", [app_id, tool["tool_id"], False])
+    except target_plugin_rpc.DeckyWebSocketClosed as exc:
+        # The answer was lost, not the launch. The socket has closed under this
+        # very call, the first launch after a package install, while Cheat
+        # Engine went on to start, and the switch reported a failure for a table
+        # that was loaded. Whether it started is what the wait below reads, so
+        # the lost answer is recorded and the wait decides.
+        steps.append({"step": "launch", "tool": tool.get("name"), "answer_lost": str(exc)})
+    else:
+        steps.append({"step": "launch", "tool": tool.get("name"), "session_id": (launch or {}).get("session_id"),
+                      "state": (launch or {}).get("state"), "error": (launch or {}).get("error")})
+        if (launch or {}).get("error"):
+            raise SwitchRefused(f"the launch was refused: {launch['error']}")
 
     for attempt in range(WAIT_ATTEMPTS):
-        envelope = rpc("get_runtime_status", [app_id]) or {}
+        try:
+            envelope = rpc("get_runtime_status", [app_id]) or {}
+        except target_plugin_rpc.DeckyWebSocketClosed:
+            # One lost reading is one wait spent, not a verdict on the launch.
+            envelope = {}
         status = envelope.get("status") or {}
         if status.get("table_load_state") == "failed":
             raise SwitchRefused(f"Cheat Engine could not load the table: {status.get('table_load_error')}")
@@ -174,11 +299,23 @@ def switch(app_id, table_sha, rpc, *, consent=False, sleep=time.sleep, steps=Non
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--appid", type=int, required=True)
-    parser.add_argument("--table-sha", required=True)
+    parser.add_argument("--table-sha")
     parser.add_argument("--consent", action="store_true",
                         help="grant execution consent to this exact SHA; only inside an agreed device test")
+    parser.add_argument("--snapshot", type=Path,
+                        help="first record the game's profile and the store's tables in this new file, for --restore")
+    parser.add_argument("--restore", type=Path,
+                        help="put the game back the way this snapshot records it, instead of switching")
     parser.add_argument("--out", type=Path, help="also write the report to this new file")
     args = parser.parse_args(argv)
+    if args.restore is not None and args.table_sha is not None:
+        parser.error("give --table-sha to switch, or --restore to put a snapshot back, and not both")
+    if args.restore is None and args.table_sha is None and args.snapshot is None:
+        parser.error("give --table-sha to switch, --snapshot to record the game first, or --restore to put it back")
+    if args.consent and args.table_sha is None:
+        parser.error("--consent goes with the --table-sha it grants")
+    if args.restore is not None and (args.consent or args.snapshot is not None):
+        parser.error("--restore takes no --consent and no --snapshot")
     try:
         host_platform.require("The table switch helper", needs_procfs=False)
     except host_platform.UnsupportedHost as exc:
@@ -188,10 +325,25 @@ def main(argv=None):
     try:
         if args.out:
             stream = args.out.open("x", encoding="utf-8")
-        report = switch(args.appid, args.table_sha,
-                        lambda method, values: target_plugin_rpc.call(method, values, target_plugin_rpc.DEFAULT_DECKY_URL, 60),
-                        consent=args.consent, steps=steps)
-        code = 0
+        rpc = lambda method, values: target_plugin_rpc.call(method, values, target_plugin_rpc.DEFAULT_DECKY_URL, 60)  # noqa: E731
+        if args.restore is not None:
+            report = restore(args.appid, json.loads(args.restore.read_text(encoding="utf-8")), rpc, steps=steps)
+            code = 0 if report["ok"] else 1
+        else:
+            if args.snapshot is not None:
+                # Written before the switch changes anything, and never over
+                # an earlier one: that one may be the only record of the game.
+                # Read first, so a backend that cannot answer leaves no empty
+                # file behind for the next attempt to refuse.
+                taken = snapshot(args.appid, rpc)
+                with args.snapshot.open("x", encoding="utf-8") as recorded:
+                    json.dump(taken, recorded, indent=2)
+                    recorded.write("\n")
+            if args.table_sha is None:
+                report = {"schema": 1, "app_id": args.appid, "ok": True, "snapshot": str(args.snapshot)}
+            else:
+                report = switch(args.appid, args.table_sha, rpc, consent=args.consent, steps=steps)
+            code = 0
     except (OSError, ValueError, RuntimeError, TypeError) as exc:
         report = {"schema": 1, "app_id": args.appid, "table_sha256": args.table_sha, "ok": False,
                   "error": str(exc), "steps": steps}
