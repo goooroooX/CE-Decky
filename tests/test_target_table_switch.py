@@ -268,6 +268,9 @@ class RestoreBackend:
         self.store = {P, M, T, X, OTHER_TABLE}
         self.prepared = {"session_id": "s-test", "table_sha256": T}
         self.running = True
+        # What a stop with Auto-load held leaves for the rest of the game's run.
+        self.autoload_held = False
+        self.holds_unreadable = False
         self.before = {"name": "A game", "is_shortcut": True, "target_process": "game.exe",
                        "table_sha256": before_table, "execution_consent_sha256": before_consent,
                        "autoload_enabled": before_autoload, "previous_table_sha256": P,
@@ -291,9 +294,11 @@ class RestoreBackend:
             return {"connected": self.running, "prepared": self.prepared}
         if method == "get_ce_launch_capability":
             owners = [{"app_id": APP, "state": "matched"}] if self.running else []
-            return {"observed_proton_tool": {"tool_id": TOOL}, "owned_launch_owners": owners, "ownership_state_error": None}
+            return {"observed_proton_tool": {"tool_id": TOOL}, "owned_launch_owners": owners, "ownership_state_error": None,
+                    "run_holds": {"autoload_held": self.autoload_held, "unreadable": self.holds_unreadable}}
         if method == "stop_ce_for_game":
             self.running = False
+            self.autoload_held = self.autoload_held or args[2] is True
             return {"stopped": True, "operation": {"state": "stopped"}, "quiesce": CLEAN}
         if method == "retire_session":
             self.prepared = None
@@ -310,6 +315,9 @@ class RestoreBackend:
             return dict(game)
         if method == "set_autoload":
             game["autoload_enabled"] = args[2]
+            if args[2]:
+                # The backend's own answer to switching it on: the Stop is lifted.
+                self.autoload_held = False
             return dict(game)
         if method == "delete_table":
             self.store.discard(args[0])
@@ -319,7 +327,7 @@ class RestoreBackend:
 
 def test_restore_stops_withdraws_deselects_and_deletes_only_what_the_test_brought():
     backend = RestoreBackend()
-    report = switcher.restore(APP, backend.recorded(), backend)
+    report = switcher.restore(APP, backend.recorded(), backend, test_tables=[T])
 
     assert report["ok"] is True
     assert report["restored"] == list(switcher.RESTORED_FIELDS)
@@ -331,13 +339,16 @@ def test_restore_stops_withdraws_deselects_and_deletes_only_what_the_test_brough
     # another game selects stay.
     assert [args for method, args in backend.calls if method == "delete_table"] == [[T]]
     assert backend.store == {P, M, X, OTHER_TABLE}
+    assert {"step": "kept", "table_sha256": X, "reason": "not named as one the test produced"} in report["steps"]
     # What no call can put back is named rather than claimed.
     assert set(report["not_restored"]) == {"previous_table_sha256", "table_library", "table_history"}
     assert report["not_restored"]["previous_table_sha256"] == {"before": P, "after": T}
 
 
 def test_restore_gives_the_maintainers_consent_and_auto_load_back_to_their_table():
+    # The game has exited since the test, so no stop holds Auto-load any more.
     backend = RestoreBackend(before_table=P, before_consent=P, before_autoload=True)
+    backend.running = False
     report = switcher.restore(APP, backend.recorded(), backend)
 
     assert report["ok"] is True
@@ -358,7 +369,7 @@ def test_a_snapshot_of_another_game_restores_nothing():
 def test_a_table_the_test_brought_that_a_profile_now_selects_is_kept():
     backend = RestoreBackend()
     backend.profiles[99]["table_sha256"] = T
-    report = switcher.restore(APP, backend.recorded(), backend)
+    report = switcher.restore(APP, backend.recorded(), backend, test_tables=[T])
 
     assert "delete_table" not in backend.methods()
     assert {"step": "kept", "table_sha256": T, "reason": "a profile selects it"} in report["steps"]
@@ -415,3 +426,56 @@ def test_a_snapshot_put_straight_back_changes_nothing():
     assert report == {**report, "ok": True, "not_restored": {}}
     assert not {"stop_ce_for_game", "retire_session", "set_execution_consent", "save_profile",
                 "set_autoload", "delete_table"} & set(backend.methods())
+
+
+@pytest.mark.parametrize("holds", ["stopped", "unreadable"])
+def test_restore_leaves_auto_load_off_while_a_stop_holds_it(holds):
+    # Switching it on would answer the stop, and the panel could start Cheat
+    # Engine again in the game that is still running.
+    backend = RestoreBackend(before_table=P, before_consent=P, before_autoload=True)
+    if holds == "unreadable":
+        backend.running = False
+        backend.holds_unreadable = True
+    report = switcher.restore(APP, backend.recorded(), backend)
+
+    assert "set_autoload" not in backend.methods()
+    assert backend.profiles[APP]["autoload_enabled"] is False
+    assert backend.autoload_held is (holds == "stopped")
+    assert report["ok"] is True and "autoload_enabled" not in report["restored"]
+    assert report["not_restored"]["autoload_enabled"]["after"] is False
+    assert "once the game exits" in report["not_restored"]["autoload_enabled"]["reason"]
+
+
+def test_restore_deletes_only_a_named_test_table_nobody_else_holds():
+    # After the snapshot the maintainer imported X for this game, which puts it
+    # in this game's library exactly as the test's own table T is; Y is a test
+    # table another game's library has since taken in, though it selects none.
+    y = "6" * 64
+    backend = RestoreBackend()
+    backend.store |= {y}
+    backend.profiles[APP]["table_library"] = [P, T, X]
+    backend.profiles[99]["table_library"] = [OTHER_TABLE, y]
+    gone = "7" * 64
+    report = switcher.restore(APP, backend.recorded(), backend, test_tables=[T, y, M, gone])
+
+    assert [args for method, args in backend.calls if method == "delete_table"] == [[T]]
+    kept = {step["table_sha256"]: step["reason"] for step in report["steps"] if step["step"] == "kept"}
+    assert kept == {
+        X: "not named as one the test produced",
+        y: "another game's library holds it",
+        M: "the store held it before the test",
+        gone: "the store does not hold it",
+    }
+
+
+def test_restore_without_named_test_tables_deletes_nothing():
+    backend = RestoreBackend()
+    switcher.restore(APP, backend.recorded(), backend)
+    assert "delete_table" not in backend.methods()
+
+
+def test_a_test_table_is_named_only_with_restore_and_by_its_exact_sha():
+    with pytest.raises(SystemExit):
+        switcher.main(["--appid", str(APP), "--table-sha", NEW, "--test-table", T])
+    with pytest.raises(switcher.SwitchRefused, match="exact SHA-256"):
+        switcher.restore(APP, RestoreBackend().recorded(), RestoreBackend(), test_tables=["T"])

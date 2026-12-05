@@ -132,10 +132,12 @@ const ACK_POLL_INTERVAL_MS = 125;
 // holds it to the bridge's own numbers.
 //
 // It bounds one command, never a batch. The bridge answers a batch one command
-// after another, and every answer earns the next command this budget again, as
-// Auto-load's startup wait does: a refused cheat takes about a second and a
-// half, so a fixed wait for the whole batch reported eight refusals in one
-// Apply as a batch still pending, every time the user pressed Apply again.
+// after another, ending its tick after any switch that ran past one so the
+// answer is published before the next switch starts, and every answer earns
+// the next command this budget again, as Auto-load's startup wait does: a
+// refused cheat takes about a second and a half, so a fixed wait for the whole
+// batch reported eight refusals in one Apply as a batch still pending, every
+// time the user pressed Apply again.
 const BRIDGE_COMMAND_BUDGET_MS = 12_000;
 // Counted in polls rather than on a clock, so no clock correction can stretch or
 // cut it. Every poll but the first after a write follows a wait of at least the

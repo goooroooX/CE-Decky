@@ -1481,7 +1481,7 @@ export function AdvancedModal(props: Props) {
           )}
           {onSetUpdateAutoCheck && (
             <PanelSectionRow>
-              <SwitchBox name="auto-check" testId="update-auto-check" checked={Boolean(updateView?.auto_check)} style={CONTENTS_ONLY}><ToggleField
+              <SwitchBox name="auto-check" testId="update-auto-check" checked={Boolean(updateView?.auto_check)} disabled={blocked} style={CONTENTS_ONLY}><ToggleField
                 label="Check for updates automatically"
                 description="Once a day at most, on a day you open this panel or search for a table. Switched off, nothing is checked and nothing is offered; Check now still asks when pressed."
                 checked={Boolean(updateView?.auto_check)}
@@ -1553,7 +1553,7 @@ export function AdvancedModal(props: Props) {
           <SectionHeading>Panel appearance</SectionHeading>
           {onSetMascotVisible && (
             <PanelSectionRow>
-              <SwitchBox name="mascot" testId="panel-mascot" checked={mascotVisible} style={CONTENTS_ONLY}><ToggleField
+              <SwitchBox name="mascot" testId="panel-mascot" checked={mascotVisible} disabled={blocked} style={CONTENTS_ONLY}><ToggleField
                 label="Show the mascot"
                 description="HexPaw, above the first section of the CE Decky panel. Switching it off gives that height back to the cheats."
                 checked={mascotVisible}

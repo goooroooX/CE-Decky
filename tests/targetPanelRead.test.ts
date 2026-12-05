@@ -6,7 +6,11 @@ const source = readFileSync("scripts/target_panel_read.py", "utf8");
 const screen = source.match(/_SCREEN = r"""([\s\S]*?)"""/)![1];
 const read = source.match(/_READ = """([\s\S]*?)"""/)![1]
   .replaceAll("\\\\", "\\").replace("%(depth)d", "12").replace("%(screen)s", screen);
-const press = source.match(/_PRESS = r"""([\s\S]*?)"""/)![1].replace("%(screen)s", screen);
+const pressSource = source.match(/_PRESS = r"""([\s\S]*?)"""/)![1].replace("%(screen)s", screen);
+const press = pressSource.replace("%(dry)s", "false");
+// The same search a press makes, asked without pressing: what `--wait-enabled` runs.
+const checking = (label: string, scope: string | null = null) => pressSource.replace("%(dry)s", "true")
+  .replace("%(label)s", JSON.stringify(label)).replace("%(scope)s", JSON.stringify(scope));
 const choose = source.match(/_CHOOSE = r"""([\s\S]*?)"""/)![1].replace("%(screen)s", screen);
 const pressing = (label: string, scope: string | null = null) =>
   press.replace("%(label)s", JSON.stringify(label)).replace("%(scope)s", JSON.stringify(scope));
@@ -138,6 +142,50 @@ describe("target panel reader's screens", () => {
     expect(JSON.parse(window.eval(pressing("Use this game")))).toMatchObject({ pressed: true });
     expect(pressedFront).toHaveBeenCalledOnce();
     expect(pressedBehind).not.toHaveBeenCalled();
+  });
+
+  // What `--wait-enabled` is told: ready only for the control a press would land
+  // on, enabled and on top, and never by pressing it to find out.
+  it("calls a control ready only when it is enabled and on the screen in front", () => {
+    document.body.innerHTML = `<form role="dialog" id="stale"><div class="ce-decky-dense">
+        <div data-testid="cheat-footer"><button hidden>Apply</button></div></div></form>
+      <form role="dialog" id="front"><div class="ce-decky-dense">
+        <div data-testid="cheat-footer"><button class="Disabled">Apply</button></div></div></form>`;
+    const [stale, front] = Array.from(document.querySelectorAll("button"));
+    layout(front);
+    const clicked = vi.fn();
+    stale.addEventListener("click", clicked);
+    front.addEventListener("click", clicked);
+    // A closed screen left in the document with an enabled duplicate is not it.
+    const greyed = JSON.parse(window.eval(checking("Apply", "cheat-footer")));
+    expect(greyed).toMatchObject({ disabled: true });
+    expect(greyed.ready).toBeUndefined();
+    front.classList.remove("Disabled");
+    expect(JSON.parse(window.eval(checking("Apply", "cheat-footer")))).toMatchObject({ ready: true, where: "cheat-footer" });
+    expect(clicked).not.toHaveBeenCalled();
+  });
+
+  it("does not call a control under another screen ready, though a press would fall back to it", () => {
+    document.body.innerHTML = `<main><div class="ce-decky-dense"><div data-testid="cheat-footer"><button>Apply</button></div></div></main>
+      <form role="dialog"><div class="ce-decky-dense"><div data-testid="review-findings">A finding</div></div></form>`;
+    layout(document.querySelector('[data-testid="review-findings"]'));
+    expect(JSON.parse(window.eval(checking("Apply", "cheat-footer")))).toMatchObject({ covered: true });
+  });
+
+  it("reads and waits on a switch the plugin marked as disabled", () => {
+    document.body.innerHTML = `<main><div class="ce-decky-dense"><div data-testid="cheat-row-7">
+      <div data-switch="active" data-checked="false" data-disabled="true"><div role="checkbox"></div></div></div></div></main>`;
+    const toggle = document.querySelector<HTMLElement>('[role="checkbox"]')!;
+    layout(toggle);
+    const row = JSON.parse(window.eval(read)).surfaces[0].rows.find((item: { testid: string }) => item.testid === "cheat-row-7");
+    expect(row.controls[0]).toMatchObject({ kind: "switch", label: "active", disabled: true });
+    expect(JSON.parse(window.eval(checking("active", "cheat-row-7")))).toMatchObject({ disabled: true });
+    const flipped = vi.fn();
+    toggle.addEventListener("click", flipped);
+    expect(JSON.parse(window.eval(pressing("active", "cheat-row-7"))).pressed).toBe(false);
+    expect(flipped).not.toHaveBeenCalled();
+    toggle.parentElement!.removeAttribute("data-disabled");
+    expect(JSON.parse(window.eval(checking("active", "cheat-row-7")))).toMatchObject({ ready: true });
   });
 
   const dropdowns = () => {

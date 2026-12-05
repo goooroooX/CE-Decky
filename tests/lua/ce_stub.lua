@@ -14,6 +14,8 @@ local state = {
   root = nil,
   tick_count = 0,
   clock = 1000,
+  -- Time Cheat Engine spent inside a synchronous switch, which no tick hides.
+  busy_ms = 0,
   publications = {},
   target_pid = 0,
   opened_pid = 0,
@@ -198,6 +200,12 @@ local function record_proxy(definition)
     end,
     __newindex = function(object, key, value)
       if key == "Active" then
+        -- A script with no `{$async}`: Cheat Engine runs it, scan and all,
+        -- inside the assignment, and the bridge's timer callback with it.
+        if value and definition.activation_ms then
+          state.busy_ms = state.busy_ms + definition.activation_ms
+          state.clock = state.clock + definition.activation_ms
+        end
         if definition.activation_error then error("activation refused", 0) end
         -- A record that switches on but cannot be switched back off is what a
         -- rollback has to be able to report honestly.
@@ -424,7 +432,7 @@ function stub.install(scenario)
     -- `tick_clock` keeps the device's time: a tick is 250 ms however often the
     -- bridge asks, which is what a question about when something is published
     -- turns on. Otherwise every call moves the clock, as it always has.
-    if scenario.tick_clock then return 1000 + state.tick_count * 250 end
+    if scenario.tick_clock then return 1000 + state.tick_count * 250 + state.busy_ms end
     state.clock = state.clock + 250
     return state.clock
   end

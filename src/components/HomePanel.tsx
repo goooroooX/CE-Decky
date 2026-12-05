@@ -366,6 +366,9 @@ export function HomePanel(props: Props) {
     table && !runtimeReady && !launchPending && !startRuntimeAvailable && startRuntimeBlockedReason,
   );
   const gameChangeBlocked = Boolean(game) && selectedGameRunning;
+  // Switching automatic execution off always reduces authority, so a refusal
+  // only ever blocks switching it on.
+  const autoloadToggleDisabled = workflowBlocked || (autoloadBlockedReason !== null && !autoloadEnabled);
   const gameDetail = game
     ? [game.isShortcut ? "Non-Steam" : "Steam", targetProcess || `AppID ${game.appId}`].join(" · ")
     : runningDetectionAvailable
@@ -711,14 +714,14 @@ export function HomePanel(props: Props) {
               and the old intent came back the moment the table was repaired.
               Switching automatic execution off always reduces authority. */}
           {/* Marked so a device session can read and press it by name. */}
-          <SwitchBox name="Auto-load" checked={autoloadEnabled} testId="autoload-row" style={CONTENTS_ONLY}><ToggleField
+          <SwitchBox name="Auto-load" checked={autoloadEnabled} disabled={autoloadToggleDisabled} testId="autoload-row" style={CONTENTS_ONLY}><ToggleField
             label="Load last table & cheats"
             description={autoloadBlockedReason
               ?? (autoloadWaitSeconds !== null && autoloadEnabled
                 ? `Auto-load starts in ${autoloadWaitSeconds} s, once the game has had time to load.`
                 : "This exact game and table SHA only.")}
             checked={autoloadEnabled}
-            disabled={workflowBlocked || (autoloadBlockedReason !== null && !autoloadEnabled)}
+            disabled={autoloadToggleDisabled}
             onChange={traceUiAction("home_panel.load_last_table_cheats", onAutoloadChange, (enabled) => ({ app_id: game?.appId, table_sha: table?.sha256, enabled }))}
             bottomSeparator="none"
           /></SwitchBox>

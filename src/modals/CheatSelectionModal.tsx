@@ -1283,7 +1283,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
                     box while the knob keeps its geometry and the switch is
                     painted clipped against the row's right edge. */}
                 <div style={toggleBoxStyle}>
-                  <SwitchBox name="scripts" checked={showScripts} style={CONTENTS_ONLY}>
+                  <SwitchBox name="scripts" checked={showScripts} disabled={applying} style={CONTENTS_ONLY}>
                     <Toggle
                       value={showScripts}
                       disabled={applying}
@@ -1591,7 +1591,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
                               disabled={applying || pinning}
                             />
                           )}
-                          <SwitchBox name="pinned" checked={isPinned} style={CONTENTS_ONLY}><ToggleField
+                          <SwitchBox name="pinned" checked={isPinned} disabled={applying || pinning} style={CONTENTS_ONLY}><ToggleField
                             label="Pinned"
                             description="Show this control directly on the CE Decky panel for this exact table."
                             checked={isPinned}

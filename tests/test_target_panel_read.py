@@ -193,31 +193,46 @@ def test_every_steam_dialog_the_plugin_opens_carries_the_mark_the_reader_looks_f
     assert len(found) >= 5, found
 
 
-def _answer(*controls, testid="cheat-footer"):
-    return {"surfaces": [{"rows": [{"testid": testid, "controls": list(controls)}]}]}
+def test_a_wait_for_a_control_ends_only_on_one_a_press_would_land_on():
+    # What the dry press says, read the way the wait reads it. A name on several
+    # controls ends the wait unready: waiting never makes it one.
+    assert panel_read.control_ready({"pressed": False, "ready": True}) == (True, "enabled")
+    assert panel_read.control_ready({"pressed": False, "matches": ["a", "b"]}) == (True, "ambiguous")
+    assert panel_read.control_ready({"pressed": False, "disabled": True}) == (False, "disabled")
+    assert panel_read.control_ready({"pressed": False, "covered": True}) == (False, "covered")
+    assert panel_read.control_ready({"pressed": False, "reason": "no page answered"}) == (False, "absent")
 
 
-def test_a_control_is_enabled_only_when_it_is_on_screen_and_not_greyed():
-    assert panel_read._control_enabled(_answer({"label": "Apply"}), "cheat-footer", "Apply") is True
-    assert panel_read._control_enabled(_answer({"label": "Apply", "disabled": True}), "cheat-footer", "Apply") is False
-    assert panel_read._control_enabled(_answer({"label": "Cancel"}), "cheat-footer", "Apply") is None
-    assert panel_read._control_enabled(_answer({"label": "Apply"}, testid="modal-actions"), "cheat-footer", "Apply") is None
-    # A screen in a page of its own is found where it is, as a row's words are.
-    nested = {"surfaces": [{"rows": [], "surfaces": [_answer({"label": "Apply"})["surfaces"][0]]}]}
-    assert panel_read._control_enabled(nested, "cheat-footer", "Apply") is True
+def test_a_dry_press_presses_nothing_and_is_asked_for_by_name(monkeypatch):
+    sent = []
+
+    class Socket:
+        def __init__(self, url, timeout):
+            pass
+
+        def send(self, method, params):
+            sent.append(params["expression"])
+            return 1
+
+        def await_reply(self, request, deadline):
+            return {"result": {"result": {"value": '{"pressed": false, "ready": true, "where": "cheat-footer"}'}}}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(panel_read, "DevToolsSocket", Socket)
+    answer = panel_read.press([{"webSocketDebuggerUrl": "ws://page"}], "cheat-footer:Apply", 1.0, dry=True)
+    assert answer["ready"] is True
+    assert "const dryRun = true;" in sent[0] and "%(" not in sent[0]
+    panel_read.press([{"webSocketDebuggerUrl": "ws://page"}], "cheat-footer:Apply", 1.0)
+    assert "const dryRun = false;" in sent[1]
 
 
-def test_waiting_reads_until_the_screen_says_done_and_says_what_it_saw_when_it_never_does(monkeypatch):
-    # Apply greys its own button while it runs and its words never change, so
-    # the end of one is the button coming back.
-    answers = iter([_answer({"label": "Apply", "disabled": True})] * 2 + [_answer({"label": "Apply"})])
-    monkeypatch.setattr(panel_read, "read_page", lambda endpoint, page, timeout: next(answers))
+def test_waiting_asks_until_done_and_says_what_it_saw_when_it_never_is(monkeypatch):
     monkeypatch.setattr(panel_read.time, "sleep", lambda _seconds: None)
-    look = lambda answer: (panel_read._control_enabled(answer, "cheat-footer", "Apply") is True,
-                           panel_read._control_enabled(answer, "cheat-footer", "Apply"))
-    assert panel_read.wait_on_pages("ws", [{}], 1.0, 30.0, look) == (True, True)
+    answers = iter([(False, "disabled"), (False, "disabled"), (True, "enabled")])
+    assert panel_read.wait_until(30.0, lambda: next(answers)) == (True, "enabled")
 
     clock = iter(range(0, 1000, 10))
     monkeypatch.setattr(panel_read.time, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(panel_read, "read_page", lambda endpoint, page, timeout: _answer({"label": "Apply", "disabled": True}))
-    assert panel_read.wait_on_pages("ws", [{}], 1.0, 30.0, look) == (False, False)
+    assert panel_read.wait_until(30.0, lambda: (False, "covered")) == (False, "covered")

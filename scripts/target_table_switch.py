@@ -43,14 +43,17 @@ since a table imported for the game joins its library at once and a snapshot
 taken after that counts it as the game's own. `--restore <snapshot>` puts the
 game back the way it records: it stops this game's Cheat Engine with the same
 proof as a switch and retires the test's session, withdraws the test's consent,
-selects the table the snapshot had with its consent and Auto-load, and deletes
-the tables that are new both to the store and to this game's library, unless
-some profile selects one. What the backend offers no call to put back, the table a game had before and
-the tables its library and history remember, is compared and named in the
-report rather than claimed restored. Its stop holds Auto-load for the rest of
-that run of the game, as every stop here does, and the snapshot neither
-records nor lifts that. The game itself is left running: ending it is
-`target_game_launch.py stop`.
+and selects the table the snapshot had with its consent and Auto-load. It
+deletes only the tables named with `--test-table <sha>` as the test's own, and
+only those the store did not hold before, no profile selects and no other
+game's library holds; every other table new since the snapshot is named in the
+report and left. What the backend offers no call to put back, the table a game
+had before and the tables its library and history remember, is compared and
+named in the report rather than claimed restored. Its stop holds Auto-load for
+the rest of that run of the game, as every stop here does, and switching
+Auto-load on would release that hold, so while a stop holds it Auto-load is left
+off and named under `not_restored` with the reason, outside what `ok` speaks
+for. The game itself is left running: ending it is `target_game_launch.py stop`.
 """
 from __future__ import annotations
 
@@ -149,11 +152,19 @@ def snapshot(app_id, rpc):
     return {"schema": 1, "app_id": app_id, "profile": kept, "tables_held": _held_tables(rpc)}
 
 
-def restore(app_id, recorded, rpc, *, steps=None):
-    """Put a game back the way `snapshot` recorded it, and say what could not be."""
+def restore(app_id, recorded, rpc, *, test_tables=(), steps=None):
+    """Put a game back the way `snapshot` recorded it, and say what could not be.
+
+    `test_tables` are the SHAs the test itself produced, the only ones it may
+    delete: a table being new to the store and to the game's library says when
+    it arrived, never who brought it.
+    """
     steps = [] if steps is None else steps
     if not isinstance(recorded, dict) or recorded.get("schema") != 1 or recorded.get("app_id") != app_id:
         raise SwitchRefused("the snapshot is not one this helper wrote for this AppID")
+    named = set(test_tables)
+    if any(not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in named):
+        raise SwitchRefused("name each test table by its exact SHA-256")
     before = recorded.get("profile") or {}
     held_before = set(recorded.get("tables_held") or [])
 
@@ -181,23 +192,46 @@ def restore(app_id, recorded, rpc, *, steps=None):
         # table it was for, which is the only one it can be for.
         rpc("set_execution_consent", [app_id, wanted_consent, True])
         steps.append({"step": "consent", "table_sha256": wanted_consent})
-    if before.get("table_sha256") and bool(profile.get("autoload_enabled")) != bool(before.get("autoload_enabled")):
-        rpc("set_autoload", [app_id, before["table_sha256"], bool(before.get("autoload_enabled"))])
-        steps.append({"step": "autoload", "enabled": bool(before.get("autoload_enabled"))})
+    deferred = {}
+    wanted_autoload = bool(before.get("autoload_enabled"))
+    if before.get("table_sha256") and bool(profile.get("autoload_enabled")) != wanted_autoload:
+        holds = (rpc("get_ce_launch_capability", [app_id]) or {}).get("run_holds")
+        if wanted_autoload and (not isinstance(holds, dict) or holds.get("unreadable")
+                                or holds.get("autoload_held") is not False):
+            # Switching Auto-load on answers the stop that holds it, and the
+            # backend releases that hold: an open panel would then start Cheat
+            # Engine again in the game that is still running. Left off, and said.
+            deferred["autoload_enabled"] = ("a stop holds Auto-load for this run of the game, and switching it on "
+                                            "would release that hold; switch it on in the panel once the game exits")
+            steps.append({"step": "autoload left off", "reason": deferred["autoload_enabled"]})
+        else:
+            rpc("set_autoload", [app_id, before["table_sha256"], wanted_autoload])
+            steps.append({"step": "autoload", "enabled": wanted_autoload})
 
-    # A table this test brought is new to the store and new to this game's
-    # library; one the maintainer imported meanwhile, for another game or for
-    # none, is not in it, and is never touched.
-    brought = set(profile.get("table_library") or []) - set(before.get("table_library") or [])
-    selected = {item.get("table_sha256") for item in rpc("list_profiles", []) or [] if isinstance(item, dict)}
-    for digest in _held_tables(rpc):
-        if digest in held_before or digest not in brought:
+    # Only a table the test is named as having produced is deleted, and only
+    # when the store did not hold it before, no profile selects it and no other
+    # game's library holds it. Every other new table is named and left alone.
+    profiles = [item for item in rpc("list_profiles", []) or [] if isinstance(item, dict)]
+    held_now = _held_tables(rpc)
+    for digest in sorted(named - set(held_now)):
+        # Said, so a mistyped SHA is not read as a table that was cleaned up.
+        steps.append({"step": "kept", "table_sha256": digest, "reason": "the store does not hold it"})
+    for digest in held_now:
+        if digest in held_before:
+            if digest in named:
+                steps.append({"step": "kept", "table_sha256": digest, "reason": "the store held it before the test"})
             continue
-        if digest in selected:
-            steps.append({"step": "kept", "table_sha256": digest, "reason": "a profile selects it"})
+        if digest not in named:
+            reason = "not named as one the test produced"
+        elif any(item.get("table_sha256") == digest for item in profiles):
+            reason = "a profile selects it"
+        elif any(item.get("app_id") != app_id and digest in (item.get("table_library") or []) for item in profiles):
+            reason = "another game's library holds it"
+        else:
+            rpc("delete_table", [digest])
+            steps.append({"step": "delete", "table_sha256": digest})
             continue
-        rpc("delete_table", [digest])
-        steps.append({"step": "delete", "table_sha256": digest})
+        steps.append({"step": "kept", "table_sha256": digest, "reason": reason})
 
     after = _profile(rpc, app_id)
     now = {field: after.get(field) for field in RESTORED_FIELDS}
@@ -206,7 +240,11 @@ def restore(app_id, recorded, rpc, *, steps=None):
     now["table_history"] = sorted(after.get("table_history") or {})
     differs = {field: {"before": before.get(field), "after": now[field]}
                for field in RESTORED_FIELDS + COMPARED_FIELDS if before.get(field) != now[field]}
-    return {"schema": 1, "app_id": app_id, "ok": not any(field in differs for field in RESTORED_FIELDS),
+    for field, reason in deferred.items():
+        if field in differs:
+            differs[field]["reason"] = reason
+    return {"schema": 1, "app_id": app_id,
+            "ok": not any(field in differs and field not in deferred for field in RESTORED_FIELDS),
             "restored": [field for field in RESTORED_FIELDS if field not in differs],
             "not_restored": differs, "steps": steps}
 
@@ -306,6 +344,8 @@ def main(argv=None):
                         help="first record the game's profile and the store's tables in this new file, for --restore")
     parser.add_argument("--restore", type=Path,
                         help="put the game back the way this snapshot records it, instead of switching")
+    parser.add_argument("--test-table", action="append", default=[], metavar="SHA",
+                        help="with --restore, a table the test produced, which it may delete; repeat for each")
     parser.add_argument("--out", type=Path, help="also write the report to this new file")
     args = parser.parse_args(argv)
     if args.restore is not None and args.table_sha is not None:
@@ -316,6 +356,8 @@ def main(argv=None):
         parser.error("--consent goes with the --table-sha it grants")
     if args.restore is not None and (args.consent or args.snapshot is not None):
         parser.error("--restore takes no --consent and no --snapshot")
+    if args.test_table and args.restore is None:
+        parser.error("--test-table names what --restore may delete, so it goes with --restore")
     try:
         host_platform.require("The table switch helper", needs_procfs=False)
     except host_platform.UnsupportedHost as exc:
@@ -327,7 +369,8 @@ def main(argv=None):
             stream = args.out.open("x", encoding="utf-8")
         rpc = lambda method, values: target_plugin_rpc.call(method, values, target_plugin_rpc.DEFAULT_DECKY_URL, 60)  # noqa: E731
         if args.restore is not None:
-            report = restore(args.appid, json.loads(args.restore.read_text(encoding="utf-8")), rpc, steps=steps)
+            report = restore(args.appid, json.loads(args.restore.read_text(encoding="utf-8")), rpc,
+                             test_tables=args.test_table, steps=steps)
             code = 0 if report["ok"] else 1
         else:
             if args.snapshot is not None:

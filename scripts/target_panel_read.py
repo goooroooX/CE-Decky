@@ -179,6 +179,8 @@ _READ = """
     label: el.getAttribute("data-switch") || "switch",
     checked: el.getAttribute("data-checked") === "true",
     unknown: el.getAttribute("data-checked") === "unknown" ? true : undefined,
+    // Steam draws no state on the div a reader could trust, so the mark says it.
+    disabled: el.getAttribute("data-disabled") === "true" ? true : undefined,
   }));
   const control = (el) => {
     const tag = el.tagName.toLowerCase();
@@ -500,6 +502,9 @@ _PRESS = r"""
 (() => {
   const wanted = %(label)s;
   const scope = %(scope)s;
+  // Asked whether the press would land, without pressing: what a wait for a
+  // control to come back takes, so it shares every rule a press is held to.
+  const dryRun = %(dry)s;
 %(screen)s
   const surface = (node) => {
     for (let at = node; at; at = at.parentElement) {
@@ -559,8 +564,9 @@ _PRESS = r"""
           node: node.querySelector('[role="checkbox"], [role="switch"]')
             || node.querySelector('[role], [tabindex], button') || node,
           label: node.getAttribute("data-switch") || "",
+          mark: node,
         })));
-      for (const { node: button, label } of pressable) {
+      for (const { node: button, label, mark } of pressable) {
         if (label !== wanted) continue;
         if (scope === "untagged-controls" && button.closest("[data-testid]")) continue;
         // Only what is actually drawn. A modal Steam has closed can stay in the
@@ -569,7 +575,7 @@ _PRESS = r"""
         // reader is not looking at and report itself as a press that worked.
         if (button.getClientRects().length === 0) continue;
         const held = byButton.get(button);
-        if (held === undefined || depth > held.depth) byButton.set(button, { button, where: surface(button), depth });
+        if (held === undefined || depth > held.depth) byButton.set(button, { button, mark, where: surface(button), depth });
       }
     }
   }
@@ -595,8 +601,21 @@ _PRESS = r"""
     });
   }
   const only = facing[0];
-  if (only.button.disabled || only.button.classList.contains("Disabled")) {
-    return JSON.stringify({ pressed: false, where: only.where, reason: "that control is disabled right now" });
+  // A button by its own state, Steam's `Disabled` class or ARIA; a switch by
+  // the mark this plugin puts on it, since Steam's div says nothing it keeps.
+  if (only.button.disabled || only.button.classList.contains("Disabled")
+      || only.button.getAttribute("aria-disabled") === "true"
+      || (only.mark && only.mark.getAttribute("data-disabled") === "true")) {
+    return JSON.stringify({ pressed: false, disabled: true, where: only.where, reason: "that control is disabled right now" });
+  }
+  if (dryRun) {
+    // Stricter than a press, which falls back to the document's order where the
+    // page cannot say what is on top: a wait that called a covered control
+    // ready would send the next step at a screen still behind another.
+    if (!reachable.includes(only)) {
+      return JSON.stringify({ pressed: false, covered: true, where: only.where, reason: "another screen covers that control" });
+    }
+    return JSON.stringify({ pressed: false, ready: true, label: wanted, where: only.where });
   }
   only.button.click();
   return JSON.stringify({ pressed: true, label: wanted, where: only.where });
@@ -795,16 +814,22 @@ def _refusal_rank(answer: dict[str, Any]) -> int:
     return 0 if answer.get("reason") == "no page answered" else 1
 
 
-def press(pages: list[dict[str, Any]], label: str, timeout: float) -> dict[str, Any]:
+def press(pages: list[dict[str, Any]], label: str, timeout: float, *, dry: bool = False) -> dict[str, Any]:
     """Activate one of this plugin's own controls, and say which one it was.
 
     Any control this plugin draws, including the ones that write: this is a
     testing tool and the screen behind such a press is a screen somebody has to
     look at. What the caller owes in return is the report - the answer names the
     label and the surface it was found on, and the caller prints both.
+
+    `dry` presses nothing: the answer is `ready` where a press would land on a
+    control that is enabled and on top, and otherwise says why not.
     """
     scope, name = press_target(label)
-    expression = _PRESS % {"label": json.dumps(name), "scope": json.dumps(scope or None), "screen": _SCREEN}
+    expression = _PRESS % {
+        "label": json.dumps(name), "scope": json.dumps(scope or None), "screen": _SCREEN,
+        "dry": "true" if dry else "false",
+    }
     last: dict[str, Any] = {"pressed": False, "reason": "no page answered"}
     for page in pages:
         url = str(page.get("webSocketDebuggerUrl", ""))
@@ -827,7 +852,7 @@ def press(pages: list[dict[str, Any]], label: str, timeout: float) -> dict[str, 
             answer = json.loads(value)
         except ValueError:
             continue
-        if answer.get("pressed"):
+        if answer.get("pressed") or answer.get("ready"):
             return answer
         # Several pages answer and most of them draw nothing of this plugin's,
         # so "not on screen" from one of those must not bury "that name is on
@@ -850,55 +875,39 @@ def _row_text(answer: dict[str, Any], testid: str) -> str | None:
     return None
 
 
-def _control_enabled(answer: dict[str, Any], testid: str, name: str) -> bool | None:
-    """Whether a control of that name in that row is on screen and enabled; None where there is none."""
-    seen = None
-    for surface in answer.get("surfaces") or []:
-        for row in surface.get("rows") or []:
-            if row.get("testid") != testid:
-                continue
-            for control in row.get("controls") or []:
-                if control.get("label") == name:
-                    if not control.get("disabled"):
-                        return True
-                    seen = False
-        deeper = _control_enabled(surface, testid, name)
-        if deeper:
-            return True
-        if deeper is False:
-            seen = False
-    return seen
+def wait_until(seconds: float, check: Callable[[], tuple[bool, Any]]) -> tuple[bool, Any]:
+    """Ask `check` once a second until it says done, for at most `seconds`.
 
-
-def wait_on_pages(
-    endpoint: str, pages: list[dict[str, Any]], timeout: float, seconds: float,
-    look: Callable[[dict[str, Any]], tuple[bool, Any]],
-) -> tuple[bool, Any]:
-    """Read every page once a second until `look` says done, for at most `seconds`.
-
-    Returns whether it was done, and the last thing `look` saw, which is what
-    a wait that ran out says the screen showed instead.
+    Returns whether it was done, and the last thing it saw, which is what a
+    wait that ran out says the screen showed instead.
     """
     deadline = time.monotonic() + seconds
     while True:
-        seen = None
-        for page in pages:
-            try:
-                answer = read_page(endpoint, page, timeout)
-            except (ProbeError, TimeoutError, OSError):
-                continue
-            if not answer:
-                continue
-            done, observed = look(answer)
-            if observed is not None:
-                seen = observed
-            if done:
-                return True, observed
+        done, seen = check()
+        if done:
+            return True, seen
         if time.monotonic() >= deadline:
             return False, seen
         # Long enough that this is not a busy loop on the device, short
         # enough that a state it is waiting for is not sat on.
         time.sleep(1.0)
+
+
+def control_ready(answer: dict[str, Any]) -> tuple[bool, str]:
+    """Whether a dry press says the control can be pressed now, and what it saw.
+
+    A name on several controls ends the wait at once: no amount of waiting
+    makes it one, and calling it ready would be choosing among them.
+    """
+    if answer.get("ready"):
+        return True, "enabled"
+    if answer.get("matches"):
+        return True, "ambiguous"
+    if answer.get("disabled"):
+        return False, "disabled"
+    if answer.get("covered"):
+        return False, "covered"
+    return False, "absent"
 
 
 def choose(pages: list[dict[str, Any]], label: str, timeout: float) -> dict[str, Any]:
@@ -1430,11 +1439,21 @@ def main() -> int:
         if scope is None:
             parser.error("--wait-for is written <data-testid>:<text the row has to carry>")
 
-        def says(answer: dict[str, Any]) -> tuple[bool, Any]:
-            text = _row_text(answer, scope)
-            return text is not None and wanted in text, text
+        def says() -> tuple[bool, Any]:
+            seen = None
+            for page in pages:
+                try:
+                    answer = read_page(args.endpoint, page, args.timeout)
+                except (ProbeError, TimeoutError, OSError):
+                    continue
+                text = _row_text(answer, scope) if answer else None
+                if text is not None:
+                    seen = text
+                    if wanted in text:
+                        return True, text
+            return False, seen
 
-        done, saw = wait_on_pages(args.endpoint, pages, args.timeout, args.wait_seconds, says)
+        done, saw = wait_until(args.wait_seconds, says)
         if done:
             print(f"{scope} says {saw!r}")
             return 0
@@ -1449,18 +1468,21 @@ def main() -> int:
         scope, name = press_target(args.wait_enabled)
         if scope is None:
             parser.error("--wait-enabled is written <data-testid>:<name of the control>")
-
-        def enabled(answer: dict[str, Any]) -> tuple[bool, Any]:
-            state = _control_enabled(answer, scope, name)
-            return state is True, state
-
-        done, state = wait_on_pages(args.endpoint, pages, args.timeout, args.wait_seconds, enabled)
-        if done:
+        # The same search a press makes, without the press: visible, on top, on
+        # the screen in front, one control, and enabled, switches included.
+        done, state = wait_until(
+            args.wait_seconds, lambda: control_ready(press(pages, args.wait_enabled, args.timeout, dry=True)),
+        )
+        if done and state == "enabled":
             print(f"{scope}:{name} is enabled")
             return 0
+        if state == "ambiguous":
+            print(f"panel read: {scope}:{name} names more than one control on the screen in front", file=sys.stderr)
+            return 1
+        why = {"disabled": "it is still disabled", "covered": "another screen still covers it"}
         print(
-            f"panel read: {scope}:{name} was not enabled within {args.wait_seconds:.0f}s"
-            + ("; it is still disabled" if state is False else "; that control is not on screen"),
+            f"panel read: {scope}:{name} was not ready within {args.wait_seconds:.0f}s; "
+            + why.get(state, "that control is not on screen"),
             file=sys.stderr,
         )
         return 1

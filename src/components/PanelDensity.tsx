@@ -165,8 +165,9 @@ const floatActionStyle: CSSProperties = { float: "right", marginLeft: 12, margin
  * carries no name, and `scripts/target_panel_read.py` could therefore report
  * every row of a screen and reach none of its switches - which is most of what
  * this product is. The mark is the contract between the two: `data-switch`
- * names the control within its row, and `data-checked` says what it is showing,
- * so a device session presses `<row test id>:<name>` like any button.
+ * names the control within its row, `data-checked` says what it is showing and
+ * `data-disabled` that it cannot be pressed now, so a device session presses
+ * `<row test id>:<name>` like any button and can wait for one to come back.
  *
  * It changes nothing about how the switch is drawn or reached by a controller:
  * where the mark is a box that was already there it keeps that box, and where
@@ -174,14 +175,15 @@ const floatActionStyle: CSSProperties = { float: "right", marginLeft: 12, margin
  * it was and only the attributes are added.
  */
 export function SwitchBox(
-  { name, checked, testId, style, children }:
-  { name: string; checked: boolean | null; testId?: string; style?: CSSProperties; children: ReactNode },
+  { name, checked, disabled, testId, style, children }:
+  { name: string; checked: boolean | null; disabled?: boolean; testId?: string; style?: CSSProperties; children: ReactNode },
 ) {
   return (
     <div
       data-testid={testId}
       data-switch={name}
       data-checked={checked === null ? "unknown" : String(checked)}
+      data-disabled={disabled ? "true" : undefined}
       style={style}
     >{children}</div>
   );

@@ -1905,9 +1905,19 @@ local function pollControl()
   if not data then return end
   local commands = parseControl(data)
   if not commands then return end
+  -- One tick's worth of switching, then the tick ends so what it answered is
+  -- published and the refusals held beside it advance. Cheat Engine runs a
+  -- script with no `{$async}` inside the assignment, scan and all, so a batch
+  -- of them run in one callback was one silence as long as all of them, and
+  -- the panel, which waits only while answers keep coming, gave up on a batch
+  -- Cheat Engine was still working through. Reads run on: they are cheap.
+  local started = getTickCount()
   for _, command in ipairs(commands) do
-    executeCommand(command)
-    if state.pending_command then return end
+    if command.generation > state.last_generation then
+      executeCommand(command)
+      if state.pending_command then return end
+      if command.kind ~= "query" and getTickCount() - started >= POLL_MS then return end
+    end
   end
 end
 

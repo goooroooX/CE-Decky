@@ -73,7 +73,7 @@ export function CheatRow({
     // absolutely positioned inside a fixed 38x22 box, and scaling the box is
     // the only way to shrink it without the knob keeping its own geometry.
     return (
-      <SwitchBox name="active" checked={active} style={panel ? panelToggleBoxStyle : toggleBoxStyle}>
+      <SwitchBox name="active" checked={active} disabled={disabled} style={panel ? panelToggleBoxStyle : toggleBoxStyle}>
         {panel ? <div style={panelToggleScaleStyle}>{control}</div> : control}
       </SwitchBox>
     );
