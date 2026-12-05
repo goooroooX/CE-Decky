@@ -1830,8 +1830,10 @@ local function settlePendingCommand()
   -- A switch that came back the way it went in is held for
   -- `REFUSAL_GRACE_TICKS` while the game is asked whether it is still running,
   -- beside the commands rather than in front of them: the hold changes nothing
-  -- in the game, so the next command runs at once and Cheat Engine's own scan
-  -- for it overlaps the wait. Held in front, a refused cheat stopped the queue
+  -- in the game, so a next switch Cheat Engine runs in the background starts at
+  -- once and its scan overlaps the wait. One it runs inside the assignment
+  -- waits for the hold, because the refusal could not be published until it
+  -- returned; see `pollControl`. Held in front, a refused cheat stopped the queue
   -- for half a second. All are held the same number of ticks from the tick
   -- they were refused, so the oldest is always ready first, and `result`
   -- publishes in order whatever is ready; a game that closed or a target that
@@ -1905,15 +1907,32 @@ local function pollControl()
   if not data then return end
   local commands = parseControl(data)
   if not commands then return end
-  -- One tick's worth of switching, then the tick ends so what it answered is
-  -- published and the refusals held beside it advance. Cheat Engine runs a
-  -- script with no `{$async}` inside the assignment, scan and all, so a batch
-  -- of them run in one callback was one silence as long as all of them, and
-  -- the panel, which waits only while answers keep coming, gave up on a batch
-  -- Cheat Engine was still working through. Reads run on: they are cheap.
+  -- The panel waits only while answers keep coming, so nothing may sit between
+  -- an answer and its publication that can take as long as a switch. Cheat
+  -- Engine runs a script not marked to run asynchronously inside the
+  -- assignment, scan and all, so before any command but a read: what has been
+  -- answered is published first; while a refusal is held, only a switch Cheat
+  -- Engine is declared to run in the background may start beside it, since a
+  -- held refusal is published no sooner than the command after it returns;
+  -- and the tick ends once it has spent a tick's time. Reads run on: they
+  -- are cheap.
   local started = getTickCount()
   for _, command in ipairs(commands) do
     if command.generation > state.last_generation then
+      if command.kind ~= "query" then
+        if state.held_refusals[1] then
+          local inBackground = false
+          if command.kind == "set_active" then
+            local record = memoryRecord(command.record_id)
+            if record then
+              local ok, async = pcall(function() return record.Async end)
+              inBackground = ok and async == true
+            end
+          end
+          if not inBackground then return end
+        end
+        if state.results_unpublished then state.publish() end
+      end
       executeCommand(command)
       if state.pending_command then return end
       if command.kind ~= "query" and getTickCount() - started >= POLL_MS then return end
@@ -3924,6 +3943,13 @@ local function writeStatus()
   end
   os.remove(temp)
   if displaced then os.rename(backup, state.descriptor.status_path) end
+end
+
+-- For `pollControl`, which is defined above this and cannot name it: what has
+-- been answered goes out before a switch that may hold the callback.
+state.publish = function()
+  state.last_status_tick = getTickCount()
+  writeStatus()
 end
 
 local timer = createTimer(nil, false)

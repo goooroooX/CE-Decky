@@ -8713,9 +8713,10 @@ const ACK_POLL_INTERVAL_MS = 125;
 // holds it to the bridge's own numbers.
 //
 // It bounds one command, never a batch. The bridge answers a batch one command
-// after another, ending its tick after any switch that ran past one so the
-// answer is published before the next switch starts, and every answer earns
-// the next command this budget again, as Auto-load's startup wait does: a
+// after another, publishing what it has answered before each switch it starts
+// and starting none that could hold its callback while a refusal waits to be
+// answered, and every answer earns the next command this budget again, as
+// Auto-load's startup wait does: a
 // refused cheat takes about a second and a half, so a fixed wait for the whole
 // batch reported eight refusals in one Apply as a batch still pending, every
 // time the user pressed Apply again.

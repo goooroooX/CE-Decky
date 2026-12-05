@@ -2266,7 +2266,22 @@ def _publications(run: BridgeRun) -> list[tuple[int, int, int]]:
     """Each status the bridge published: its tick, highest answer and runtime answer count."""
     line = next(item for item in run.stdout.splitlines() if item.startswith("#PUBLISHED#\t"))
     entries = line.split("\t", 1)[1]
-    return [tuple(int(part) for part in entry.split(":")) for entry in entries.split(",") if entry]
+    return [tuple(int(part) for part in entry.split(":")[:3]) for entry in entries.split(",") if entry]
+
+
+def _answer_gaps(run: BridgeRun, written_ms: int, last: int) -> list[int]:
+    """How long the panel went without a new answer: from the write, then from each to the next, to `last`."""
+    line = next(item for item in run.stdout.splitlines() if item.startswith("#PUBLISHED#\t"))
+    seen, gaps, since = 0, [], written_ms
+    for entry in line.split("\t", 1)[1].split(","):
+        if not entry:
+            continue
+        _tick, highest, _answered, at = (int(part) for part in entry.split(":"))
+        if highest > seen:
+            gaps.append(at - since)
+            seen, since = highest, at
+    assert seen == last, line
+    return gaps
 
 
 def test_bridge_publishes_an_answer_on_the_tick_that_produced_it(tmp_path: Path):
@@ -2348,9 +2363,9 @@ def test_bridge_runs_the_next_switch_while_a_refusal_is_held(tmp_path: Path):
 
 
 def test_bridge_publishes_an_answer_ready_first_only_after_the_refusal_before_it(tmp_path: Path):
-    # Cheat 2 switches on at once, while cheat 1's refusal is still held: its
-    # answer waits, so no status ever answers 2 without answering 1, which is
-    # what the live writer reads the highest answer as.
+    # Cheat 2 runs in the background and switches on while cheat 1's refusal
+    # is still held: its answer waits, so no status ever answers 2 without
+    # answering 1, which is what the live writer reads the highest answer as.
     run = _run(
         tmp_path,
         descriptor=_descriptor(),
@@ -2358,7 +2373,10 @@ def test_bridge_publishes_an_answer_ready_first_only_after_the_refusal_before_it
             "target_process": "game.exe",
             "target_pid": 4321,
             "tick_clock": True,
-            "records": {1: {"active": False, "activation_never_settles": True}, 2: {"active": False}},
+            "records": {
+                1: {"active": False, "activation_never_settles": True},
+                2: {"active": False, "activation_async_ticks": 1},
+            },
             "steps": [{"ticks": 3}, {"control": "switch.txt", "ticks": 6}],
         },
         controls={"switch.txt": _control(
@@ -2371,61 +2389,80 @@ def test_bridge_publishes_an_answer_ready_first_only_after_the_refusal_before_it
     assert next(tick for tick, highest, _ in published if highest >= 2) == 6
 
 
-def _first_answered(published: list[tuple[int, int, int]], generation: int) -> int:
-    return next(tick for tick, highest, _ in published if highest >= generation)
+#: When the switch command is written in these runs: the third tick, before the fourth.
+_WRITTEN_MS = 1000 + 3 * 250
+#: What the panel tolerates between answers, `BRIDGE_COMMAND_BUDGET_MS` in `src/runtimeClient.ts`.
+_PANEL_BUDGET_MS = 12_000
 
 
-def test_bridge_answers_synchronous_switches_one_tick_at_a_time(tmp_path: Path):
-    # Three scripts with no `{$async}`, five seconds each inside the assignment.
-    # Run in one callback they were fifteen seconds without a status, longer
-    # than the panel waits between answers; each is published before the next.
-    run = _run(
+def _switches(*records: int) -> str:
+    return _control(*(RuntimeCommand(generation=index, kind="set_active", record_id=record, value="1")
+                      for index, record in enumerate(records, start=1)))
+
+
+def _timed_run(tmp_path: Path, records: dict, ticks: int) -> BridgeRun:
+    return _run(
         tmp_path,
         descriptor=_descriptor(),
         scenario={
             "target_process": "game.exe",
             "target_pid": 4321,
             "tick_clock": True,
-            "records": {record: {"active": False, "activation_ms": 5000} for record in (1, 2, 3)},
-            "steps": [{"ticks": 3}, {"control": "switch.txt", "ticks": 6}],
+            "records": records,
+            "steps": [{"ticks": 3}, {"control": "switch.txt", "ticks": ticks}],
         },
-        controls={"switch.txt": _control(*(
-            RuntimeCommand(generation=record, kind="set_active", record_id=record, value="1") for record in (1, 2, 3)
-        ))},
+        controls={"switch.txt": _switches(*sorted(records))},
     )
-    published = _publications(run)
-    assert _first_answered(published, 1) < _first_answered(published, 2) < _first_answered(published, 3), published
+
+
+def test_bridge_answers_synchronous_switches_one_at_a_time(tmp_path: Path):
+    # Three scripts run inside the assignment, five seconds each. Run in one
+    # callback they were fifteen seconds without a status; each is published
+    # before the next starts, so no gap is longer than one of them.
+    run = _timed_run(tmp_path, {record: {"active": False, "activation_ms": 5000} for record in (1, 2, 3)}, 6)
+    assert all(gap <= 5000 + 750 for gap in _answer_gaps(run, _WRITTEN_MS, 3))
     assert all(result.ok and result.active for result in run.status().results)
 
 
-def test_bridge_publishes_a_synchronous_refusal_before_the_switches_after_it_run(tmp_path: Path):
-    # A refused script, one that switches on and another refused one, each run
-    # synchronously. Every answer comes, in order, and the first refusal is
-    # published before the last switch has even been tried.
-    run = _run(
-        tmp_path,
-        descriptor=_descriptor(),
-        scenario={
-            "target_process": "game.exe",
-            "target_pid": 4321,
-            "tick_clock": True,
-            "records": {
-                1: {"active": False, "activation_never_settles": True, "activation_ms": 5000},
-                2: {"active": False, "activation_ms": 5000},
-                3: {"active": False, "activation_never_settles": True, "activation_ms": 5000},
-            },
-            "steps": [{"ticks": 3}, {"control": "switch.txt", "ticks": 10}],
-        },
-        controls={"switch.txt": _control(*(
-            RuntimeCommand(generation=record, kind="set_active", record_id=record, value="1") for record in (1, 2, 3)
-        ))},
-    )
-    published = _publications(run)
-    assert all(answered == max(highest, 0) for _, highest, answered in published), published
-    assert _first_answered(published, 1) < _first_answered(published, 3), published
+def test_bridge_publishes_a_synchronous_refusal_before_the_next_switch_runs(tmp_path: Path):
+    # A refused script, one that switches on and another refused one, five
+    # seconds each. A switch run beside the first refusal's hold kept it
+    # unpublished for both, and the next one held the pair: fifteen seconds
+    # before the first answer. Now no gap is one switch and a hold longer.
+    run = _timed_run(tmp_path, {
+        1: {"active": False, "activation_never_settles": True, "activation_ms": 5000},
+        2: {"active": False, "activation_ms": 5000},
+        3: {"active": False, "activation_never_settles": True, "activation_ms": 5000},
+    }, 16)
+    assert all(gap <= 5000 + 1250 for gap in _answer_gaps(run, _WRITTEN_MS, 3))
+    assert all(answered == max(highest, 0) for _, highest, answered in _publications(run))
     results = {item.generation: item for item in run.status().results}
     assert [results[g].ok for g in (1, 2, 3)] == [False, True, False]
     assert results[1].error_code == results[3].error_code == "activation_rejected"
+
+
+def test_bridge_holds_a_synchronous_switch_until_the_refusal_before_it_is_published(tmp_path: Path):
+    # Seven seconds each, the first refused: together they are past what the
+    # panel waits, so the second may not run while the first is still held.
+    run = _timed_run(tmp_path, {
+        1: {"active": False, "activation_never_settles": True, "activation_ms": 7000},
+        2: {"active": False, "activation_ms": 7000},
+    }, 12)
+    gaps = _answer_gaps(run, _WRITTEN_MS, 2)
+    assert all(gap <= 7000 + 1250 for gap in gaps) and max(gaps) < _PANEL_BUDGET_MS
+
+
+def test_bridge_publishes_a_background_switch_before_a_synchronous_one_runs(tmp_path: Path):
+    # A script Cheat Engine runs in the background for seven seconds, then one
+    # it runs inside the assignment for seven: the first is published on the
+    # tick it finishes, not after the second has run.
+    run = _timed_run(tmp_path, {
+        1: {"active": False, "activation_async_ticks": 28},
+        2: {"active": False, "activation_ms": 7000},
+    }, 40)
+    gaps = _answer_gaps(run, _WRITTEN_MS, 2)
+    assert all(gap <= 7000 + 1250 for gap in gaps) and max(gaps) < _PANEL_BUDGET_MS
+    assert all(result.ok and result.active for result in run.status().results)
 
 
 def test_bridge_waits_for_async_startup_activation_before_continuing(tmp_path: Path):

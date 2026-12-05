@@ -108,6 +108,10 @@ local function record_proxy(definition)
     ID = definition.id,
     Active = definition.active and true or false,
     AsyncProcessing = false,
+    -- What the table marks with `Async="1"`: Cheat Engine runs the script in
+    -- the background, which is the only kind whose activation returns at once.
+    Async = definition.async == true or (definition.async == nil
+      and (definition.activation_async_ticks ~= nil or definition.activation_async_never_settles == true)),
     Value = tostring(definition.value or "0"),
     -- What Cheat Engine's own documentation says a record carries: the script
     -- of an Auto Assembler record, and the tree it sits in. A quiesce has to
@@ -403,8 +407,11 @@ function stub.install(scenario)
         highest = math.max(highest, tonumber(generation))
         if tonumber(generation) > 0 then answered = answered + 1 end
       end
+      -- And when, on the clock the bridge reads, which is what a question about
+      -- how long the panel went without an answer turns on.
+      local at = state.scenario.tick_clock and (1000 + state.tick_count * 250 + state.busy_ms) or state.clock
       state.publications[#state.publications + 1] =
-        tostring(state.tick_count) .. ":" .. tostring(highest) .. ":" .. tostring(answered)
+        tostring(state.tick_count) .. ":" .. tostring(highest) .. ":" .. tostring(answered) .. ":" .. tostring(at)
     end
     return renamed, err
   end
