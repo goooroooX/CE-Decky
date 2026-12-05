@@ -48,3 +48,6 @@ Desktop.ini
 
 # Machine-specific target evidence; a durable conclusion belongs in docs/FIELD_NOTES.md.
 target-snapshot*.json
+
+# An agent's own local entry point. The operating contract is AGENTS.md, which is tracked.
+CLAUDE.md
