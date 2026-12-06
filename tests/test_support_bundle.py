@@ -718,29 +718,30 @@ def test_bundle_carries_the_loader_warning_an_update_left_and_the_attempt_it_set
 def test_the_bundle_says_what_cheat_engine_held_and_what_the_machine_had_left(tmp_path: Path):
     """A report of Cheat Engine growing to gigabytes arrived with neither figure.
 
-    What each launch measured travels on its operation in `ce_launch.json`, and
-    is digested in the summary beside the machine's memory at collection time,
-    which is what a reader of a long-session report needs first.
+    Each launch's memory travels in `ce_launch.json` as the launcher's own
+    snapshot, live and ended, including a Cheat Engine taken over after a
+    reload, whose record only starts there and says so. The summary digests it
+    beside the machine's memory at collection.
     """
     paths = PluginPaths.for_tests(tmp_path)
     paths.ensure()
     gib = 1024 * 1024
-    operation = {
-        "operation_id": "6602cdcb-34fa-4edb-8b46-d32eaff85ded", "app_id": 220, "state": "stopped",
-        "exit_code": 0,
-        "memory": {
-            "samples": 120, "first_at": 1.0, "first_rss_kib": gib // 2, "peak_rss_kib": 6 * gib,
-            "peak_at": 3600.0, "growth_mib_per_hour": 5632.0,
-            "last": {
-                "at": 3600.0, "rss_kib": 6 * gib, "largest_rss_kib": 6 * gib - 1024, "processes": 2,
-                "rss_anon_kib": 5 * gib, "threads": 61,
-            },
-        },
+    ended = {
+        "session": "6602cdcb-34f", "app_id": 220, "window": "launch", "state": "ended",
+        "ended": "exited", "exit_code": 0, "requested": False, "machine_read": "after_exit",
+        "exit_machine": {"mem_total_kib": 16 * gib, "mem_available_kib": 16 * gib // 50},
+        "samples": 120, "first_rss_kib": gib // 2, "peak_rss_kib": 6 * gib, "growth_mib_per_hour": 5632.0,
+        "last": {"rss_kib": 6 * gib, "largest_rss_kib": 6 * gib - 1024, "rss_anon_kib": 5 * gib, "threads": 61},
     }
-    # Every game's capability carries the same operations; one line each.
+    live = {
+        "session": "a1930304-c34", "app_id": 220, "window": "since_reload", "state": "live",
+        "samples": 3, "first_rss_kib": gib, "peak_rss_kib": gib, "growth_mib_per_hour": None,
+        "last": {"rss_kib": gib, "largest_rss_kib": gib, "threads": 40},
+    }
+    # Every game's capability carries the same snapshot; one line each.
     capabilities = [
-        {"app_id": 220, "capability": {"operations": [operation]}},
-        {"app_id": 230, "capability": {"operations": [operation]}},
+        {"app_id": 220, "capability": {"memory": {"live": [live], "ended": [ended]}}},
+        {"app_id": 230, "capability": {"memory": {"live": [live], "ended": [ended]}}},
     ]
 
     result = create_support_bundle(
@@ -754,11 +755,14 @@ def test_the_bundle_says_what_cheat_engine_held_and_what_the_machine_had_left(tm
         machine = json.loads(archive.read("diagnostics/memory.json"))
         assert isinstance(machine["mem_total_kib"], int) and machine["mem_total_kib"] > 0
         launch = json.loads(archive.read("diagnostics/ce_launch.json"))
-        assert launch[0]["capability"]["operations"][0]["memory"]["peak_rss_kib"] == 6 * gib
+        assert launch[0]["capability"]["memory"]["ended"][0]["peak_rss_kib"] == 6 * gib
         summary = archive.read("summary.txt").decode("utf-8")
     assert "\nMemory\n  machine available=" in summary
     rows = [line for line in summary.splitlines() if line.startswith("  ce app ")]
     assert rows == [
-        "  ce app 220 op 6602cdcb state=stopped exit_code=0 rss=6144 MiB (largest 6143 MiB, heap 5120 MiB, threads 61)"
-        " peak=6144 MiB first=512 MiB growth=+5632.0 MiB/h samples=120"
+        "  ce app 220 session a1930304-c34 live (since reload) rss=1024 MiB (largest 1024 MiB, heap ?, threads 40)"
+        " peak=1024 MiB first=1024 MiB growth=? samples=3",
+        "  ce app 220 session 6602cdcb-34f ended (since launch) rss=6144 MiB (largest 6143 MiB, heap 5120 MiB, threads 61)"
+        " peak=6144 MiB first=512 MiB growth=+5632.0 MiB/h samples=120; ended=exited exit_code=0 requested=no"
+        " machine after_exit: available=327 MiB (2.0%) swap_free=?",
     ]

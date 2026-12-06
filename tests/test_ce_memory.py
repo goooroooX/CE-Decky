@@ -155,15 +155,28 @@ def test_a_growth_rate_is_only_stated_over_a_window_long_enough_to_mean_one():
     assert public["first_rss_kib"] == GIB and public["peak_rss_kib"] == 2 * GIB and public["samples"] == 3
 
 
-def test_log_fields_are_mebibytes_and_a_fresh_machine_reading_replaces_the_last():
+def test_log_fields_are_the_last_measurement_and_exit_fields_only_the_exit_reading():
+    """An exit reading that lacks a field must not borrow the last measurement's.
+
+    It used to be laid over the last measurement, so a field the exit reading
+    could not get was reported from up to half a minute before the exit, as if
+    it were the machine at the exit.
+    """
     track = MemoryTrack()
-    track.observe(_process(2 * GIB), {**_system(60), "kernel_oom_kills": 0}, 0.0)
+    track.observe(_process(2 * GIB), {**_system(60), "kernel_oom_kills": 0}, 100.0)
 
-    fields = track.log_fields({**_system(2), "kernel_oom_kills": 1})
-
+    fields = track.log_fields(130.0)
     assert fields["rss_mib"] == 2048 and fields["ce_rss_mib"] == 2048 and fields["peak_rss_mib"] == 2048
-    assert fields["mem_available_percent"] == 2.0
-    assert fields["kernel_oom_kills"] == 1
+    assert fields["mem_available_percent"] == 60.0 and fields["last_sample_age_s"] == 30
+
+    assert ce_memory.exit_fields({**_system(2), "kernel_oom_kills": 1}) == {
+        "exit_mem_available_mib": int(16 * GIB * 0.02) // 1024,
+        "exit_mem_available_percent": 2.0,
+        "exit_swap_free_mib": None,
+        "exit_pressure_full_avg60": None,
+        "exit_kernel_oom_kills": 1,
+    }
+    assert set(ce_memory.exit_fields(None).values()) == {None}
     # A launch that was never measured says so rather than reporting zeroes.
-    empty = MemoryTrack().log_fields(_system(50))
-    assert empty["rss_mib"] is None and empty["peak_rss_mib"] is None
+    empty = MemoryTrack().log_fields(130.0)
+    assert empty["rss_mib"] is None and empty["peak_rss_mib"] is None and empty["last_sample_age_s"] is None

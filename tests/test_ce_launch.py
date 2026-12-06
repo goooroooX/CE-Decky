@@ -4475,18 +4475,24 @@ def test_no_game_is_said_only_of_a_walk_that_finished(tmp_path: Path):
     assert observe_any_running_steam_game(proc_root=tmp_path / "nowhere").available is False
 
 
-# What an owned Cheat Engine holds in memory: measured while it runs, logged
-# when it is news, and read again for the machine when it leaves.
+# What an owned Cheat Engine holds in memory: one record per launch lifetime,
+# measured while it runs and closed exactly once on every way it can end.
 
 SESSION = "b0a3f2c1-1111-4222-8333-444455556666"
-OP_ONE = "11111111-2222-4333-8444-555555555555"
-OP_TWO = "66666666-7777-4888-9999-aaaaaaaaaaaa"
 GIB_KIB = 1024 * 1024
 
 
 def _memory_supervisor(tmp_path: Path) -> CELaunchSupervisor:
     paths = PluginPaths.for_tests(tmp_path)
     return CELaunchSupervisor(paths.user_home, paths.ce_root, paths.state_root, logging.getLogger("ce-memory"))
+
+
+def _machine(available_percent: float) -> dict[str, object]:
+    total = 16 * GIB_KIB
+    return {
+        "mem_total_kib": total, "mem_available_kib": int(total * available_percent / 100),
+        "swap_total_kib": 8 * GIB_KIB, "swap_free_kib": 6 * GIB_KIB, "kernel_oom_kills": 0,
+    }
 
 
 def _fake_measurement(monkeypatch, rss_kib: int, *, available_percent: float = 60.0) -> list[tuple]:
@@ -4502,122 +4508,271 @@ def _fake_measurement(monkeypatch, rss_kib: int, *, available_percent: float = 6
     monkeypatch.setattr(module.ce_memory, "process_memory", lambda found: {
         "rss_kib": rss_kib, "swap_kib": 0, "largest_rss_kib": rss_kib - 1000, "processes": len(found),
     })
-    total = 16 * GIB_KIB
-    monkeypatch.setattr(module.ce_memory, "system_memory", lambda: {
-        "mem_total_kib": total, "mem_available_kib": int(total * available_percent / 100),
-        "swap_total_kib": 8 * GIB_KIB, "swap_free_kib": 6 * GIB_KIB, "kernel_oom_kills": 0,
-    })
+    monkeypatch.setattr(module.ce_memory, "system_memory", lambda: _machine(available_percent))
     return asked
+
+
+def _memory_lines(caplog, reason: str | None = None) -> list[str]:
+    lines = [record.getMessage() for record in caplog.records if "event=ce_launch.memory " in record.getMessage()]
+    return [line for line in lines if reason is None or f"reason={reason} " in line]
 
 
 def test_a_running_cheat_engine_is_measured_by_its_descriptor_and_logged_only_when_it_is_news(
     tmp_path: Path, monkeypatch, caplog,
 ):
-    """A report of Cheat Engine growing over hours arrived with no figure in it.
-
-    The size goes on the launch operation, which is what the support bundle
-    carries, and into the log, which survives the plugin reloading under it.
-    """
-    from ce_decky.ce_memory import MemoryTrack
-
+    """A report of Cheat Engine growing over hours arrived with no figure in it."""
     supervisor = _memory_supervisor(tmp_path)
-    supervisor._operations[OP_ONE] = {"operation_id": OP_ONE, "state": "connected"}
+    supervisor._memory_begin(SESSION, 220, window="launch")
     asked = _fake_measurement(monkeypatch, 3 * GIB_KIB)
-    track = MemoryTrack()
 
     async def sample():
-        await supervisor._sample_memory(track, 220, SESSION, DESCRIPTOR, DIGEST, "/ce/cheatengine-x86_64.exe", OP_ONE)
+        return await supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, "/ce/cheatengine-x86_64.exe")
 
     with caplog.at_level(logging.INFO, logger="ce-memory"):
+        assert asyncio.run(sample()) == "matched"
         asyncio.run(sample())
-        asyncio.run(sample())
-    lines = [record.getMessage() for record in caplog.records if "event=ce_launch.memory" in record.getMessage()]
 
     # Found by the identity a stop relies on, not by the process group.
     assert asked[0] == (DESCRIPTOR, DIGEST, "/ce/cheatengine-x86_64.exe")
-    memory = supervisor.status(OP_ONE)["memory"]
-    assert memory["peak_rss_kib"] == 3 * GIB_KIB and memory["samples"] == 2
-    # The second measurement changed nothing worth a line.
+    live = supervisor._memory_snapshot()["live"]
+    assert len(live) == 1 and live[0]["peak_rss_kib"] == 3 * GIB_KIB and live[0]["samples"] == 2
+    assert live[0]["window"] == "launch" and live[0]["session"] == SESSION[:12]
+    lines = _memory_lines(caplog)
     assert len(lines) == 1
     assert "reason=first" in lines[0] and "rss_mib=3072" in lines[0] and "mem_available_percent=60.0" in lines[0]
-    assert "recovered=false" in lines[0]
 
 
 def test_a_measurement_that_fails_is_logged_and_never_reaches_the_supervisor(tmp_path: Path, monkeypatch, caplog):
-    """The loop around it stops Cheat Engine on any failure of its own.
-
-    A diagnostic that could raise into it would end the user's session to
-    report on it.
-    """
+    """The loop around it stops Cheat Engine on any failure of its own."""
     import ce_decky.ce_launch as module
-    from ce_decky.ce_memory import MemoryTrack
 
     supervisor = _memory_supervisor(tmp_path)
+    supervisor._memory_begin(SESSION, 220, window="launch")
 
     def broken(*args, **kwargs):
         raise RuntimeError("process table walk broke")
 
     monkeypatch.setattr(module, "owned_descriptor_pids", broken)
     with caplog.at_level(logging.INFO, logger="ce-memory"):
-        asyncio.run(supervisor._sample_memory(MemoryTrack(), 220, SESSION, DESCRIPTOR, DIGEST, "", None))
+        assert asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, "")) == "unreadable"
     assert any("ce_launch.memory_unreadable" in record.getMessage() for record in caplog.records)
 
 
-def test_a_scan_that_cannot_be_trusted_measures_nothing(tmp_path: Path, monkeypatch):
+def test_a_scan_that_cannot_be_trusted_measures_nothing_and_says_so(tmp_path: Path, monkeypatch):
     import ce_decky.ce_launch as module
-    from ce_decky.ce_memory import MemoryTrack
 
     supervisor = _memory_supervisor(tmp_path)
-    supervisor._operations[OP_ONE] = {"operation_id": OP_ONE, "state": "connected"}
-    monkeypatch.setattr(module, "owned_descriptor_pids", lambda *args, **kwargs: ("unreadable", ()))
-    track = MemoryTrack()
-    asyncio.run(supervisor._sample_memory(track, 220, SESSION, DESCRIPTOR, DIGEST, "", OP_ONE))
-    assert track.samples == 0 and "memory" not in supervisor.status(OP_ONE)
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    for state in ("unreadable", "gone"):
+        monkeypatch.setattr(module, "owned_descriptor_pids", lambda *args, state=state, **kwargs: (state, ()))
+        assert asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, "")) == state
+    assert supervisor._memory_snapshot()["live"][0]["samples"] == 0
 
 
-def test_a_cheat_engine_that_left_on_its_own_says_so_beside_what_the_machine_had(tmp_path: Path, monkeypatch, caplog):
-    """The case the report turned on: Cheat Engine gone, the game still running.
+def test_an_exit_keeps_the_last_measurement_apart_from_what_was_read_at_the_exit(
+    tmp_path: Path, monkeypatch, caplog,
+):
+    """Memory a killed process held is free again by the time anything reads it.
 
-    Exit code, whether anything here asked for the exit, and the machine's
-    memory at that moment are the three facts that say whether it was killed
-    for memory, and the bundle that reported it carried none of them.
+    So the exit line carries the last measurement before it, with its age, and
+    the reading taken at the exit beside it, labelled with when it was taken.
+    A field the exit reading did not have is absent there, never the last
+    measurement's value presented as current.
     """
-    from ce_decky.ce_memory import MemoryTrack
-
     supervisor = _memory_supervisor(tmp_path)
+    supervisor._memory_begin(SESSION, 220, window="launch")
     _fake_measurement(monkeypatch, 6 * GIB_KIB, available_percent=2.0)
-    track = MemoryTrack()
-    supervisor._operations[OP_ONE] = {
-        "operation_id": OP_ONE, "state": "stopped", "exit_code": 0, "started_at": time.time() - 3600,
-    }
-    supervisor._operations[OP_TWO] = {
-        "operation_id": OP_TWO, "state": "stopped", "exit_code": -15, "started_at": time.time(),
-        "stop_requested": True,
-    }
-
-    async def run():
-        await supervisor._sample_memory(track, 220, SESSION, DESCRIPTOR, DIGEST, "", OP_ONE)
-        plan = _plan(tmp_path, MODE_ATTACHED, 220)
-        await supervisor._log_memory_at_exit(OP_ONE, plan, track, False)
-        await supervisor._log_memory_at_exit(OP_TWO, plan, MemoryTrack(), False)
-        await supervisor._log_memory_at_exit(OP_ONE, plan, track, True)
+    asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, ""))
 
     with caplog.at_level(logging.INFO, logger="ce-memory"):
+        supervisor._memory_finish(
+            SESSION, ended="exited", exit_code=0, requested=False,
+            machine={"mem_total_kib": 16 * GIB_KIB}, machine_read="after_exit",
+        )
+        # Every later path that ends the same launch finds nothing to close.
+        supervisor._memory_finish(
+            SESSION, ended="stopped", exit_code=-15, requested=True, machine=None, machine_read="before_stop",
+        )
+    exits = _memory_lines(caplog, "exit")
+
+    assert len(exits) == 1
+    line = exits[0]
+    assert "ended=exited" in line and "exit_code=0" in line and "requested=false" in line
+    assert "machine_read=after_exit" in line and "window=launch" in line and "measured=1" in line
+    assert "peak_rss_mib=6144" in line and "mem_available_percent=2.0" in line
+    assert "exit_mem_available_percent=none" in line and "exit_swap_free_mib=none" in line
+    assert int(line.split("last_sample_age_s=")[1].split()[0]) >= 0
+    ended = supervisor._memory_snapshot()["ended"]
+    assert len(ended) == 1 and ended[0]["requested"] is False and ended[0]["exit_machine"] == {"mem_total_kib": 16 * GIB_KIB}
+    assert supervisor._memory_snapshot()["live"] == []
+
+
+def test_ended_launches_are_kept_bounded_and_each_launch_is_its_own_record(tmp_path: Path):
+    import ce_decky.ce_launch as module
+
+    supervisor = _memory_supervisor(tmp_path)
+    for number in range(module.MEMORY_ENDED_KEPT + 3):
+        session = f"{number:08d}-1111-4222-8333-444455556666"
+        supervisor._memory_begin(session, 220, window="launch")
+        supervisor._memory_finish(session, ended="stopped", exit_code=-15, requested=True, machine=None, machine_read="before_stop")
+    # A restart in the same game is a new launch, beside the old one's summary.
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    snapshot = supervisor._memory_snapshot()
+    assert len(snapshot["ended"]) == module.MEMORY_ENDED_KEPT
+    assert snapshot["ended"][-1]["session"].startswith(f"{module.MEMORY_ENDED_KEPT + 2:08d}")
+    assert [entry["session"] for entry in snapshot["live"]] == [SESSION[:12]]
+
+
+def _attached_lifetime(tmp_path: Path, monkeypatch, *, bridge: bool = True, target_process: str = ""):
+    """A real attached run, with a real child in its own session standing in for Proton.
+
+    The stop, the group check and the exit code are the production ones; only
+    the spawn, the bridge, and finding the child by its descriptor are faked.
+    """
+    import signal as _signal
+    import ce_decky.ce_launch as module
+
+    monkeypatch.setattr(module, "ATTACHED_SUPERVISION_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(module.ce_memory, "FIRST_SAMPLE_SECONDS", 1)
+    monkeypatch.setattr(module.ce_memory, "SAMPLE_SECONDS", 1)
+    supervisor, _executable = _supervisor(tmp_path)
+    children: list[asyncio.subprocess.Process] = []
+
+    async def spawn(plan, log_path, spawn_gate=None):
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(30)",
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        children.append(child)
+        return child
+
+    async def await_bridge(process, status_path, plan, epoch):
+        if bridge:
+            return {"bridge_phase": "ready", "attached": True}, None
+        return None, None
+
+    def owned(descriptor, digest, **kwargs):
+        alive = tuple(child.pid for child in children if child.returncode is None)
+        return ("matched", alive) if alive else ("gone", ())
+
+    monkeypatch.setattr(supervisor, "_spawn", spawn)
+    monkeypatch.setattr(supervisor, "_await_bridge", await_bridge)
+    monkeypatch.setattr(module, "owned_descriptor_pids", owned)
+    monkeypatch.setattr(module, "game_target_state", lambda *args, **kwargs: "present")
+    plan = _plan(tmp_path, MODE_ATTACHED, app_id=220)
+    published = supervisor._begin(
+        plan, tmp_path / "status.txt", auto_stop=False, observation=None, target_process=target_process,
+    )
+
+    def kill_children():
+        for child in children:
+            if child.returncode is None:
+                try:
+                    os.killpg(child.pid, _signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    return supervisor, str(published["operation_id"]), children, kill_children
+
+
+async def _until(condition, seconds: float = 10.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("the launch never reached the state the test waits for")
+        await asyncio.sleep(0.02)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="owned POSIX process-group launch")
+def test_every_way_an_attached_launch_ends_closes_its_memory_record_once(tmp_path: Path, monkeypatch, caplog):
+    """The exit line was written on one path of five.
+
+    A stop and a table switch end the launch by cancelling its task, and a
+    Cheat Engine that never reached its bridge ended in the failure path; both
+    left no exit record at all. Each path here ends one launch, and each must
+    close its record exactly once, with what ended it.
+    """
+    import signal as _signal
+
+    cases = {}
+
+    async def run_case(name, *, bridge=True, target_process=""):
+        directory = tmp_path / name
+        directory.mkdir()
+        supervisor, operation_id, children, kill_children = _attached_lifetime(
+            directory, monkeypatch, bridge=bridge, target_process=target_process,
+        )
+        try:
+            task = supervisor._tasks[operation_id]
+            if name == "startup_failed":
+                await asyncio.gather(task, return_exceptions=True)
+            else:
+                await _until(lambda: supervisor.status(operation_id)["state"] == "connected")
+                await _until(lambda: any(entry.get("samples") for entry in supervisor._memory_snapshot()["live"]))
+                if name == "exited":
+                    os.kill(children[0].pid, _signal.SIGKILL)
+                elif name == "stopped":
+                    await supervisor.stop(operation_id)
+                await asyncio.gather(task, return_exceptions=True)
+            cases[name] = supervisor._memory_snapshot()
+        finally:
+            kill_children()
+
+    async def all_cases():
+        import ce_decky.ce_launch as module
+        await run_case("exited")
+        await run_case("stopped")
+        await run_case("startup_failed", bridge=False)
+        # The game's program is seen at launch and then gone: the supervisor
+        # stops Cheat Engine for it.
+        original = module.target_liveness
+        module.target_liveness = lambda *args, **kwargs: ("absent", None, "running")
+        try:
+            await run_case("game_left", target_process="Game.exe")
+        finally:
+            module.target_liveness = original
+
+    with caplog.at_level(logging.INFO, logger="ce-launch"):
+        asyncio.run(all_cases())
+
+    exits = _memory_lines(caplog, "exit")
+    by_end = {line.split("ended=")[1].split()[0]: line for line in exits}
+    assert len(exits) == 4 and set(by_end) == {"exited", "stopped", "startup_failed", "game_left"}
+    assert "requested=false" in by_end["exited"] and "machine_read=after_exit" in by_end["exited"]
+    assert "exit_code=-9" in by_end["exited"]
+    assert "requested=true" in by_end["stopped"] and "machine_read=before_stop" in by_end["stopped"]
+    assert "requested=true" in by_end["game_left"] and "machine_read=before_stop" in by_end["game_left"]
+    assert "requested=false" in by_end["startup_failed"] and "measured=0" in by_end["startup_failed"]
+    for name, snapshot in cases.items():
+        assert snapshot["live"] == [], name
+        assert [entry["ended"] for entry in snapshot["ended"]] == [name], name
+
+
+@pytest.mark.skipif(os.name != "posix", reason="owned POSIX process-group launch")
+def test_an_unload_that_leaves_cheat_engine_running_is_not_an_exit(tmp_path: Path, monkeypatch, caplog):
+    """Cheat Engine outlives the plugin on purpose; its record is not closed for it."""
+    snapshots = []
+
+    async def run():
+        supervisor, operation_id, children, kill_children = _attached_lifetime(tmp_path, monkeypatch)
+        try:
+            await _until(lambda: supervisor.status(operation_id)["state"] == "connected")
+            await supervisor.close()
+            snapshots.append((supervisor._memory_snapshot(), children[0].returncode))
+        finally:
+            kill_children()
+
+    with caplog.at_level(logging.INFO, logger="ce-launch"):
         asyncio.run(run())
-    exits = [record.getMessage() for record in caplog.records if "reason=exit" in record.getMessage()]
-
-    assert len(exits) == 3
-    on_its_own, asked_by_user, stopped_for_the_game = exits
-    assert "exit_code=0" in on_its_own and "requested=false" in on_its_own
-    assert "peak_rss_mib=6144" in on_its_own and "mem_available_percent=2.0" in on_its_own
-    uptime = int(on_its_own.split("uptime_s=")[1].split()[0])
-    assert 3599 <= uptime <= 3660
-    assert "requested=true" in asked_by_user and "measured=0" in asked_by_user
-    assert "requested=true" in stopped_for_the_game
+    assert _memory_lines(caplog, "exit") == []
+    snapshot, returncode = snapshots[0]
+    # Still running, and still the open record of a live launch.
+    assert returncode is None
+    assert [entry["state"] for entry in snapshot["live"]] == ["live"] and snapshot["ended"] == []
 
 
-def test_a_cheat_engine_that_outlived_a_reload_is_measured_too(tmp_path: Path, monkeypatch):
-    """The long session is the one most likely to have been through a plugin update."""
+def _recovered_lifetime(tmp_path: Path, monkeypatch, *, target_states=("present",), inspected=("matched",)):
+    """Recovered supervision of one launch, with the proofs it consults scripted."""
     import ce_decky.ce_launch as module
 
     monkeypatch.setattr(module.ce_memory, "FIRST_SAMPLE_SECONDS", 1)
@@ -4629,33 +4784,116 @@ def test_a_cheat_engine_that_outlived_a_reload_is_measured_too(tmp_path: Path, m
         "pid": 4242, "pgid": 4242, "tool_id": "a" * 64, "executable": "/ce/cheatengine-x86_64.exe",
         "descriptor_windows_path": DESCRIPTOR, "descriptor_sha256": DIGEST,
         "baseline_game_pids": [351], "bridge_sha256": "e" * 64,
-        "target_process": "Game-Win64-Shipping.exe", "started_at": 1.0,
+        "target_process": "Game-Win64-Shipping.exe", "target_seen": True, "started_at": time.time() - 600,
     }
-    supervisor.recover_owned_launch = lambda app_id: {**record, "app_id": app_id}  # type: ignore[method-assign]
-    measured: list[tuple] = []
+    (supervisor.launch_record_root / "10.json").write_text(json.dumps(record), encoding="utf-8")
+    answers = iter(inspected)
+    last = [inspected[-1]]
 
-    async def sample(track, app_id, session_id, descriptor, digest, executable, operation_id):
-        measured.append((app_id, session_id, descriptor, digest, executable, operation_id))
+    def inspect(app_id, **kwargs):
+        last[0] = next(answers, last[0])
+        if last[0] == "absent":
+            return {"state": "absent", "record": None}
+        return {"state": last[0], "record": dict(record)}
 
-    supervisor._sample_memory = sample  # type: ignore[method-assign]
+    states = iter(target_states)
+    terminated: list[dict] = []
+    monkeypatch.setattr(supervisor, "inspect_owned_launch_record", inspect)
+    monkeypatch.setattr(supervisor, "_terminate_recovered", lambda item: (terminated.append(item), True)[1])
+    monkeypatch.setattr(module, "game_process_state", lambda pid, app_id, **kwargs: "matched")
+    monkeypatch.setattr(
+        module, "target_liveness", lambda *args, **kwargs: (next(states, target_states[-1]), None, "running"),
+    )
+    monkeypatch.setattr(module.ce_memory, "system_memory", lambda: _machine(3.0))
+    return supervisor, terminated
 
+
+def _run_recovered(supervisor, action=None) -> None:
     async def scenario():
-        original_baseline, original_target = module.game_process_state, module.target_liveness
-        module.game_process_state = lambda pid, app_id, **kwargs: "matched"
-        module.target_liveness = lambda app_id, target, **kwargs: ("present", None, "running")
-        try:
-            assert await supervisor.resume_recovered_supervision(10) is True
-            for _ in range(200):
-                if len(measured) >= 3:
-                    break
-                await asyncio.sleep(SUPERVISION_TICK)
-        finally:
-            module.game_process_state, module.target_liveness = original_baseline, original_target
+        assert await supervisor.resume_recovered_supervision(10) is True
+        if action is not None:
+            await action()
+        await _until(lambda: not supervisor._recovered_supervision)
         await supervisor.close()
 
     asyncio.run(scenario())
-    assert len(measured) >= 3
-    assert measured[0] == (10, SESSION, DESCRIPTOR, DIGEST, "/ce/cheatengine-x86_64.exe", None)
+
+
+def test_a_cheat_engine_that_outlived_a_reload_and_then_left_on_its_own_is_one_exit(
+    tmp_path: Path, monkeypatch, caplog,
+):
+    """The case the report turned on, after a plugin update: Cheat Engine gone, the game still there.
+
+    Nothing noticed it: the recovered supervisor watched only the game, so the
+    exit had no record and the supervisor went on watching a game for a Cheat
+    Engine that no longer existed.
+    """
+    import ce_decky.ce_launch as module
+
+    supervisor, terminated = _recovered_lifetime(tmp_path, monkeypatch, inspected=("matched", "gone_or_reused"))
+    monkeypatch.setattr(module, "owned_descriptor_pids", lambda *args, **kwargs: ("gone", ()))
+    with caplog.at_level(logging.INFO, logger="ce-memory"):
+        _run_recovered(supervisor)
+
+    exits = _memory_lines(caplog, "exit")
+    assert len(exits) == 1
+    assert "ended=exited" in exits[0] and "requested=false" in exits[0] and "exit_code=none" in exits[0]
+    assert "window=since_reload" in exits[0] and "machine_read=after_proof" in exits[0]
+    assert "exit_mem_available_percent=3.0" in exits[0]
+    assert terminated == [] and not (supervisor.launch_record_root / "10.json").exists()
+    assert any("ce_launch.recovered_supervision_retired" in record.getMessage() for record in caplog.records)
+
+
+def test_stopping_a_recovered_cheat_engine_ends_its_record_and_its_supervisor(tmp_path: Path, monkeypatch, caplog):
+    import ce_decky.ce_launch as module
+
+    supervisor, terminated = _recovered_lifetime(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "owned_descriptor_pids", lambda *args, **kwargs: ("matched", (4242,)))
+    monkeypatch.setattr(module.ce_memory, "process_memory", lambda found: {
+        "rss_kib": GIB_KIB, "swap_kib": 0, "largest_rss_kib": GIB_KIB, "processes": 1,
+    })
+
+    async def put_down(app_id):
+        return None
+
+    monkeypatch.setattr(supervisor, "_put_records_down", put_down)
+
+    async def stop():
+        await _until(lambda: any(entry.get("samples") for entry in supervisor._memory_snapshot()["live"]))
+        result = await supervisor.stop_for_app(10)
+        assert result["stopped"] is True and result["recovered"] is True
+
+    with caplog.at_level(logging.INFO, logger="ce-memory"):
+        _run_recovered(supervisor, stop)
+
+    exits = _memory_lines(caplog, "exit")
+    assert len(exits) == 1
+    assert "ended=stopped" in exits[0] and "requested=true" in exits[0] and "machine_read=before_stop" in exits[0]
+    assert "window=since_reload" in exits[0] and "rss_mib=1024" in exits[0]
+    assert len(terminated) == 1
+    assert [entry["ended"] for entry in supervisor._memory_snapshot()["ended"]] == ["stopped"]
+
+
+def test_a_recovered_cheat_engine_stopped_for_its_game_is_one_exit(tmp_path: Path, monkeypatch, caplog):
+    import ce_decky.ce_launch as module
+
+    supervisor, terminated = _recovered_lifetime(tmp_path, monkeypatch, target_states=("absent",))
+    monkeypatch.setattr(module, "owned_descriptor_pids", lambda *args, **kwargs: ("unreadable", ()))
+    with caplog.at_level(logging.INFO, logger="ce-memory"):
+        _run_recovered(supervisor)
+
+    exits = _memory_lines(caplog, "exit")
+    assert len(exits) == 1 and "ended=game_left" in exits[0] and "requested=true" in exits[0]
+    assert len(terminated) == 1
+
+
+def test_a_proof_reached_for_an_attached_launch_is_not_a_recovered_ones(tmp_path: Path):
+    """A status read proves attached launches gone too; that end belongs to the launch's own task."""
+    supervisor = _memory_supervisor(tmp_path)
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    supervisor._mark_recovered_ended(SESSION, ended="exited", requested=False, machine_read="after_proof")
+    assert supervisor._recovered_ended == {}
+    assert supervisor._finish_recovered_if_ended(220, SESSION) is False
 
 
 def test_memory_is_measured_on_the_tenth_second_and_every_half_minute_after():

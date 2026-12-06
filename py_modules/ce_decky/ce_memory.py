@@ -177,8 +177,8 @@ class MemoryTrack:
     """One owned launch's measurements, and when one of them is worth a line.
 
     `observe` keeps the first, the peak and the latest measurement and says why
-    this one should be logged, or None; `public` is what the launch operation
-    carries, which is how the support bundle gets it.
+    this one should be logged, or None; `public` is what the launch supervisor
+    publishes for it, which is how the support bundle gets it.
     """
 
     def __init__(self) -> None:
@@ -243,13 +243,17 @@ class MemoryTrack:
             "last": dict(self.last),
         }
 
-    def log_fields(self, system: dict[str, object] | None = None) -> dict[str, object]:
-        """The measurement as log fields, in MiB; `system` replaces the last
-        reading of the machine with a fresher one, for a launch that has ended."""
+    def log_fields(self, now: float | None = None) -> dict[str, object]:
+        """The last measurement as log fields, in MiB, and how old it is at `now`.
+
+        Only ever what was measured: a launch that has ended adds its exit
+        observation through `exit_fields`, beside these rather than over them,
+        so a reading that failed at the exit is never filled in from one taken
+        up to half a minute before it.
+        """
         last = dict(self.last or {})
-        if system is not None:
-            last.update(system)
         share = available_percent(last)
+        at = last.get("at")
         return {
             "rss_mib": _mib(last.get("rss_kib")),
             "ce_rss_mib": _mib(last.get("largest_rss_kib")),
@@ -269,4 +273,24 @@ class MemoryTrack:
             "swap_total_mib": _mib(last.get("swap_total_kib")),
             "pressure_full_avg60": last.get("pressure_full_avg60"),
             "kernel_oom_kills": last.get("kernel_oom_kills"),
+            "last_sample_age_s": (
+                int(now - at) if now is not None and isinstance(at, (int, float)) and not isinstance(at, bool) else None
+            ),
         }
+
+
+def exit_fields(system: dict[str, object] | None) -> dict[str, object]:
+    """The machine as it was read when a launch ended, as `exit_`-prefixed log fields.
+
+    Each field is what that one reading returned, or None where the reading
+    did not have it; nothing is carried over from an earlier measurement.
+    """
+    reading = system or {}
+    share = available_percent(reading)
+    return {
+        "exit_mem_available_mib": _mib(reading.get("mem_available_kib")),
+        "exit_mem_available_percent": round(share, 1) if share is not None else None,
+        "exit_swap_free_mib": _mib(reading.get("swap_free_kib")),
+        "exit_pressure_full_avg60": reading.get("pressure_full_avg60"),
+        "exit_kernel_oom_kills": reading.get("kernel_oom_kills"),
+    }

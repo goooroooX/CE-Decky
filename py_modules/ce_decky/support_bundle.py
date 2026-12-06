@@ -538,7 +538,9 @@ def _memory_summary(payload: dict[str, object]) -> list[str]:
 
     A report of Cheat Engine growing over a long session, or of the device
     killing something, is read here first: a launch's first, peak and latest
-    size and the rate between them say whether it grew and how fast.
+    size and the rate between them say whether it grew and how fast, and an
+    ended one says how it ended and what the machine had when it did. A launch
+    taken over after a reload says so, because its record starts there.
     """
     machine = payload.get("memory") if isinstance(payload.get("memory"), dict) else {}
     lines = ["", "Memory"]
@@ -551,34 +553,52 @@ def _memory_summary(payload: dict[str, object]) -> list[str]:
         f" pressure_full_avg60={machine.get('pressure_full_avg60', '?')}"
         f" kernel_oom_kills={machine.get('kernel_oom_kills', '?')}"
     )
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     capabilities = payload.get("launch_capabilities")
     for item in capabilities if isinstance(capabilities, list) else []:
         capability = item.get("capability") if isinstance(item, dict) else None
-        operations = capability.get("operations") if isinstance(capability, dict) else None
-        for operation in operations if isinstance(operations, list) else []:
-            if not isinstance(operation, dict):
-                continue
-            operation_id = str(operation.get("operation_id") or "")
-            if not operation_id or operation_id in seen:
-                continue
-            seen.add(operation_id)
-            memory = operation.get("memory")
-            if not isinstance(memory, dict):
-                continue
-            last = memory.get("last") if isinstance(memory.get("last"), dict) else {}
-            growth = memory.get("growth_mib_per_hour")
-            lines.append(
-                f"  ce app {operation.get('app_id')} op {operation_id[:8]} state={operation.get('state')}"
-                f" exit_code={operation.get('exit_code')}"
-                f" rss={_mib_text(last.get('rss_kib'))} (largest {_mib_text(last.get('largest_rss_kib'))},"
-                f" heap {_mib_text(last.get('rss_anon_kib'))}, threads {last.get('threads', '?')})"
-                f" peak={_mib_text(memory.get('peak_rss_kib'))}"
-                f" first={_mib_text(memory.get('first_rss_kib'))}"
-                f" growth={f'{growth:+.1f} MiB/h' if isinstance(growth, (int, float)) and not isinstance(growth, bool) else '?'}"
-                f" samples={memory.get('samples')}"
-            )
+        snapshot = capability.get("memory") if isinstance(capability, dict) else None
+        if not isinstance(snapshot, dict):
+            continue
+        for kind in ("live", "ended"):
+            entries = snapshot.get(kind)
+            for entry in entries if isinstance(entries, list) else []:
+                if not isinstance(entry, dict):
+                    continue
+                key = (str(entry.get("session")), kind)
+                if key in seen:
+                    continue
+                seen.add(key)
+                lines.append(_memory_row(entry))
     return lines
+
+
+def _memory_row(entry: dict[str, object]) -> str:
+    last = entry.get("last") if isinstance(entry.get("last"), dict) else {}
+    growth = entry.get("growth_mib_per_hour")
+    window = "since reload" if entry.get("window") == "since_reload" else "since launch"
+    row = (
+        f"  ce app {entry.get('app_id')} session {entry.get('session')} {entry.get('state')} ({window})"
+        f" rss={_mib_text(last.get('rss_kib'))} (largest {_mib_text(last.get('largest_rss_kib'))},"
+        f" heap {_mib_text(last.get('rss_anon_kib'))}, threads {last.get('threads', '?')})"
+        f" peak={_mib_text(entry.get('peak_rss_kib'))}"
+        f" first={_mib_text(entry.get('first_rss_kib'))}"
+        f" growth={f'{growth:+.1f} MiB/h' if isinstance(growth, (int, float)) and not isinstance(growth, bool) else '?'}"
+        f" samples={entry.get('samples')}"
+    )
+    if entry.get("state") != "ended":
+        return row
+    requested = entry.get("requested")
+    exit_machine = entry.get("exit_machine") if isinstance(entry.get("exit_machine"), dict) else {}
+    exit_share = ce_memory.available_percent(exit_machine)
+    return (
+        f"{row}; ended={entry.get('ended')} exit_code={entry.get('exit_code')}"
+        f" requested={'unknown' if requested is None else ('yes' if requested else 'no')}"
+        f" machine {entry.get('machine_read')}:"
+        f" available={_mib_text(exit_machine.get('mem_available_kib'))}"
+        f" ({f'{exit_share:.1f}%' if exit_share is not None else '?'})"
+        f" swap_free={_mib_text(exit_machine.get('swap_free_kib'))}"
+    )
 
 
 def _mib_text(value: object) -> str:

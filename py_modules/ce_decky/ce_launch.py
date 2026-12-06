@@ -49,6 +49,7 @@ from dataclasses import asdict, dataclass
 from hashlib import md5, sha256
 from pathlib import Path, PurePosixPath
 import asyncio
+import collections
 import os
 import re
 import signal
@@ -169,6 +170,13 @@ SPAWN_SETTLE_SECONDS = 15.0
 # itself is unchanged: this is a poll against a process table, and nothing about
 # a plugin holding an owned Cheat Engine needs it tighter.
 RECOVERED_SUPERVISION_POLL_SECONDS = 1.0
+# The attached launch's own supervision tick. A module constant for the same
+# reason as the one above: tests drive what a tick decides, not how long it is.
+ATTACHED_SUPERVISION_POLL_SECONDS = 1.0
+# How many ended launches keep their memory summary for diagnostics and the
+# support bundle. One play session holds a few; a long day of restarts holds
+# more, and the oldest fall out rather than growing the snapshot.
+MEMORY_ENDED_KEPT = 8
 # What the unload prologue may spend proving an owned self-test group is gone.
 #
 # The orderly stop waits `STOP_GRACE_SECONDS` and can afford to: it has an event
@@ -2404,6 +2412,18 @@ class CELaunchSupervisor:
         self._processes: dict[str, asyncio.subprocess.Process] = {}
         self._exits: dict[tuple[int | None, str], float] = {}
         self._recovered_supervision: dict[int, asyncio.Task[None]] = {}
+        # Each owned launch's memory, by its exact session: one entry from the
+        # moment Cheat Engine is spawned, or from the moment a reload takes it
+        # over, until its exit is confirmed, and then a terminal summary in
+        # `_memory_ended`. Keyed by session rather than AppID, so a second
+        # launch in the same game is never mistaken for the first.
+        self._memory_live: dict[str, dict[str, object]] = {}
+        self._memory_ended: collections.deque[dict[str, object]] = collections.deque(maxlen=MEMORY_ENDED_KEPT)
+        # A recovered launch proved over, by whichever path proved it - a
+        # status read on a worker thread, or a stop - for its own supervisor to
+        # finish and retire on its next tick. A mark, because those paths may
+        # not run on the event loop and cannot cancel a task from there.
+        self._recovered_ended: dict[str, dict[str, object]] = {}
         # "One Cheat Engine at a time" is a launcher-scope invariant, but the
         # service's reservations are keyed per AppID, so nothing serialized the
         # check against another game's start. Two requests could both observe no
@@ -2442,6 +2462,9 @@ class CELaunchSupervisor:
             "modes": list(LAUNCH_MODES),
             "self_test_prefix": str(self.ce_root / "self-test-prefix"),
             "operations": self._operation_snapshot(),
+            # Each owned launch's memory, live and the last few that ended,
+            # including a Cheat Engine taken over after a reload.
+            "memory": self._memory_snapshot(),
             "game": observation,
             "compat_data": resolution,
             "recovered": recovered,
@@ -2719,6 +2742,10 @@ class CELaunchSupervisor:
             with self._state_lock:
                 self._exits[(app_id, str(record["session_id"]))] = time.time()
             self._clear_record(app_id, str(record["session_id"]))
+            # Nothing here stopped it: a stop records its own end first.
+            self._mark_recovered_ended(
+                str(record["session_id"]), ended="exited", requested=False, machine_read="after_proof",
+            )
             return None
         return dict(record)
 
@@ -3035,11 +3062,16 @@ class CELaunchSupervisor:
         if expected_session_id is not None and recovered["session_id"] != expected_session_id:
             raise ValueError("owned session changed; refresh before revoking it")
         quiesced = await self._put_records_down(app_id)
+        machine_at_stop = self._machine_now()
         stopped = await drained_to_thread(self._terminate_recovered, recovered)
         if stopped:
             with self._state_lock:
                 self._exits[(app_id, str(recovered["session_id"]))] = time.time()
             self._clear_record(app_id, str(recovered["session_id"]))
+            self._mark_recovered_ended(
+                str(recovered["session_id"]), ended="stopped", requested=True,
+                machine_read="before_stop", machine=machine_at_stop,
+            )
         return {"stopped": stopped, "operation": None, "recovered": True, "quiesce": quiesced}
 
     async def _settle_unforked(self, operation_id: str) -> bool:
@@ -3240,23 +3272,39 @@ class CELaunchSupervisor:
             identity: TargetIdentity | None = None
             logged_baseline: bool | None = None
             logged_target: tuple[str, int | None, bool] | None = None
-            # A Cheat Engine that outlived a reload is the long session this
-            # measurement is for, so it is measured here as well. There is no
-            # launch operation to carry it, so the log is where it goes.
-            memory = ce_memory.MemoryTrack()
+            # A Cheat Engine that outlived a reload is the long session the
+            # memory record is for, so it is measured here as well, as a window
+            # that starts at the reload. This launch ends when its exit is
+            # proved, by this loop or by any other path, and the loop ends with
+            # it rather than watching a game for a Cheat Engine that is gone.
+            session_id = str(record.get("session_id") or "")
+            launched_at = record.get("started_at")
+            self._memory_begin(
+                session_id, app_id, window="since_reload",
+                launched_at=float(launched_at) if isinstance(launched_at, (int, float)) and not isinstance(launched_at, bool) else None,
+            )
             while True:
                 await asyncio.sleep(RECOVERED_SUPERVISION_POLL_SECONDS)
                 tick += 1
                 with self._state_lock:
                     if self._closing:
                         return
+                if self._finish_recovered_if_ended(app_id, session_id):
+                    return
                 if ce_memory_due(tick):
-                    await self._sample_memory(
-                        memory, app_id, str(record.get("session_id") or ""),
+                    scanned = await self._sample_memory(
+                        session_id,
                         str(record.get("descriptor_windows_path") or ""),
                         str(record.get("descriptor_sha256") or ""),
-                        str(record.get("executable") or ""), None,
+                        str(record.get("executable") or ""),
                     )
+                    if scanned == "gone":
+                        # No process carries this launch's identity. What proves
+                        # the launch over is the same check a status read makes,
+                        # made here so the end is seen with no panel open.
+                        await asyncio.to_thread(self._prove_recovered_over, app_id, session_id)
+                        if self._finish_recovered_if_ended(app_id, session_id):
+                            return
                 baseline_gone, prover = await asyncio.to_thread(
                     baseline_liveness, baseline, app_id, prefer=prover,
                 )
@@ -3332,11 +3380,16 @@ class CELaunchSupervisor:
                     app_id=app_id, baseline_gone=baseline_gone,
                     target_process=bool(target_process), target_seen=target_seen,
                 )
+                machine_at_stop = self._machine_now()
                 stopped = await drained_to_thread(self._terminate_recovered, record)
                 if stopped:
                     with self._state_lock:
                         self._exits[(app_id, str(record["session_id"]))] = time.time()
                     self._clear_record(app_id, str(record["session_id"]))
+                    self._memory_finish(
+                        session_id, ended="game_left", exit_code=None, requested=True,
+                        machine=machine_at_stop, machine_read="before_stop",
+                    )
                 return
         except asyncio.CancelledError:
             raise
@@ -3346,6 +3399,39 @@ class CELaunchSupervisor:
             with self._state_lock:
                 if self._recovered_supervision.get(app_id) is asyncio.current_task():
                     self._recovered_supervision.pop(app_id, None)
+
+    def _finish_recovered_if_ended(self, app_id: int, session_id: str) -> bool:
+        """Finish a recovered launch's memory record if some path proved it over."""
+        with self._state_lock:
+            mark = self._recovered_ended.get(session_id)
+        if mark is None:
+            return False
+        self._memory_finish(
+            session_id, ended=str(mark["ended"]), exit_code=None,
+            requested=mark["requested"] if isinstance(mark["requested"], bool) else None,
+            machine=mark["machine"] if isinstance(mark["machine"], dict) else None,
+            machine_read=str(mark["machine_read"]),
+        )
+        log_activity(
+            self.logger, "info", "ce_launch.recovered_supervision_retired",
+            app_id=app_id, session=session_id[:12], ended=mark["ended"],
+        )
+        return True
+
+    def _prove_recovered_over(self, app_id: int, session_id: str) -> None:
+        """Whether this recovered launch is over, by the proof ownership itself uses.
+
+        `recover_owned_launch` clears a record whose process is proven gone and
+        marks it; a record that is already gone, or now names a newer launch,
+        means this one ended by another path. Ownership that cannot be re-proved
+        proves nothing, and the launch stays supervised.
+        """
+        try:
+            current = self.recover_owned_launch(app_id)
+        except ValueError:
+            return
+        if current is None or str(current.get("session_id") or "") != session_id:
+            self._mark_recovered_ended(session_id, ended="record_cleared", requested=None, machine_read="after_proof")
 
     def _record_path(self, app_id: int) -> Path:
         return self.launch_record_root / f"{app_id}.json"
@@ -3929,6 +4015,9 @@ class CELaunchSupervisor:
                 self._processes[operation_id] = process
             self._set(operation_id, pid=process.pid, pgid=process.pid)
             if not auto_stop:
+                # From the spawn, so a Cheat Engine that never reaches its
+                # bridge still ends with a record of what the machine had.
+                self._memory_begin(plan.session_id, plan.app_id, window="launch")
                 self.launch_record_root.mkdir(parents=True, exist_ok=True)
                 self._write_record(
                     plan, process.pid,
@@ -3992,13 +4081,10 @@ class CELaunchSupervisor:
                     # exact target to scan, only that scan may end the launch.
                     supervises_target = plan.app_id is not None and bool(target_process)
                     tick = 0
-                    # What this Cheat Engine holds, measured while it runs and
-                    # read again for the machine when it leaves; see `ce_memory`.
-                    memory = ce_memory.MemoryTrack()
                     # Whether this loop ended the launch itself, because the
-                    # game left; with a stop the user asked for, that is every
-                    # way Cheat Engine leaves that CE Decky caused.
+                    # game left, and the machine as it was when it decided to.
                     supervisor_stopped = False
+                    machine_at_stop: dict[str, object] | None = None
                     # Whichever baseline PID last proved the game alive. An
                     # ordering hint only; see `baseline_liveness`.
                     prover: int | None = None
@@ -4009,12 +4095,12 @@ class CELaunchSupervisor:
                     logged_baseline: bool | None = None
                     logged_target: tuple[str, int | None, bool] | None = None
                     while process.returncode is None:
-                        await asyncio.sleep(1.0)
+                        await asyncio.sleep(ATTACHED_SUPERVISION_POLL_SECONDS)
                         tick += 1
                         if ce_memory_due(tick):
                             await self._sample_memory(
-                                memory, plan.app_id, plan.session_id, plan.descriptor_windows_path,
-                                plan.descriptor_sha256, plan.executable, operation_id,
+                                plan.session_id, plan.descriptor_windows_path,
+                                plan.descriptor_sha256, plan.executable,
                             )
                         baseline_gone = False
                         if baseline_pids:
@@ -4028,7 +4114,7 @@ class CELaunchSupervisor:
                             # No target identity to fall back on: the baseline is
                             # all this session has, exactly as before.
                             self._set(operation_id, message="The original game process set exited; stopping owned Cheat Engine")
-                            supervisor_stopped = True
+                            supervisor_stopped, machine_at_stop = True, self._machine_now()
                             await self._stop_process(operation_id)
                             break
                         if not supervises_target:
@@ -4112,15 +4198,27 @@ class CELaunchSupervisor:
                             else:
                                 message = "The game is no longer running; stopping owned Cheat Engine"
                             self._set(operation_id, message=message)
-                            supervisor_stopped = True
+                            supervisor_stopped, machine_at_stop = True, self._machine_now()
                             await self._stop_process(operation_id)
                             break
                     if process.returncode is None:
                         await process.wait()
+                    # Cheat Engine left by itself: the machine is read now, the
+                    # moment its exit was seen, before the group is cleaned up.
+                    machine_at_exit = machine_at_stop if supervisor_stopped else self._machine_now()
                     await self._stop_process(operation_id)
                     self._clear_record(plan.app_id, plan.session_id)
                     self._set(operation_id, state="stopped", message="Cheat Engine exited")
-                    await self._log_memory_at_exit(operation_id, plan, memory, supervisor_stopped)
+                    with self._state_lock:
+                        finished = dict(self._operations.get(operation_id) or {})
+                    self._memory_finish(
+                        plan.session_id,
+                        ended="game_left" if supervisor_stopped else "exited",
+                        exit_code=finished.get("exit_code"),
+                        requested=bool(finished.get("stop_requested")) or supervisor_stopped,
+                        machine=machine_at_exit,
+                        machine_read="before_stop" if supervisor_stopped else "after_exit",
+                    )
             finally:
                 if drain is not None:
                     drain.cancel()
@@ -4136,6 +4234,9 @@ class CELaunchSupervisor:
                     self._processes.pop(operation_id, None)
                 self._set(operation_id, message="Cheat Engine keeps running after CE Decky unloaded")
             else:
+                # A stop or a table switch cancels this task to end the launch,
+                # so this is an exit like any other once the stop is confirmed.
+                machine_at_stop = self._machine_now()
                 try:
                     await self._stop_process(operation_id)
                 except Exception as exc:
@@ -4153,6 +4254,13 @@ class CELaunchSupervisor:
                     return
                 if operation is not None and not operation.get("stop_requested"):
                     self._set(operation_id, state="cancelled", message="Cheat Engine launch was cancelled")
+                with self._state_lock:
+                    finished = dict(self._operations.get(operation_id) or {})
+                self._memory_finish(
+                    plan.session_id, ended="stopped", exit_code=finished.get("exit_code"),
+                    requested=bool(finished.get("stop_requested")),
+                    machine=machine_at_stop, machine_read="before_stop",
+                )
             log_activity(
                 self.logger, "info", "ce_launch.cancelled",
                 operation=operation_id[:12], mode=plan.mode, app_id=plan.app_id,
@@ -4161,6 +4269,14 @@ class CELaunchSupervisor:
             raise
         except Exception as exc:
             cleanup_error: str | None = None
+            # Read before anything is cleaned up; used only if a Cheat Engine
+            # was spawned and its exit is then confirmed. A Cheat Engine that
+            # had already exited, which is how a launch that never reached its
+            # bridge usually fails, was read after its exit.
+            machine_at_stop = self._machine_now()
+            with self._state_lock:
+                spawned = self._processes.get(operation_id)
+            machine_read = "after_exit" if spawned is not None and spawned.returncode is not None else "before_stop"
             try:
                 await self._stop_process(operation_id)
             except Exception as stop_exc:
@@ -4204,6 +4320,16 @@ class CELaunchSupervisor:
                     state="failed",
                     message="Cheat Engine could not be launched",
                     error=_safe_status_text(detail, 512),
+                )
+            if not process_retained:
+                with self._state_lock:
+                    finished = dict(self._operations.get(operation_id) or {})
+                self._memory_finish(
+                    plan.session_id,
+                    ended="failed" if finished.get("bridge") else "startup_failed",
+                    exit_code=finished.get("exit_code"),
+                    requested=bool(finished.get("stop_requested")),
+                    machine=machine_at_stop, machine_read=machine_read,
                 )
         finally:
             tail = bytes(retained) if retained else _tail_file(log_path)
@@ -4433,90 +4559,175 @@ class CELaunchSupervisor:
                     while len(self._exits) > 64:
                         self._exits.pop(next(iter(self._exits)))
 
-    async def _sample_memory(
-        self,
-        track: ce_memory.MemoryTrack,
-        app_id: int | None,
-        session_id: str,
-        descriptor_windows_path: str,
-        descriptor_sha256: str,
-        executable: str,
-        operation_id: str | None,
+    def _memory_begin(
+        self, session_id: str, app_id: int | None, *, window: str, launched_at: float | None = None,
     ) -> None:
+        """Start one launch lifetime's memory record.
+
+        `window` says what the record can cover: `launch` from the spawn, or
+        `since_reload` for a Cheat Engine a reload took over, whose earlier
+        measurements went with the backend that made them.
+        """
+        with self._state_lock:
+            self._memory_live[session_id] = {
+                "track": ce_memory.MemoryTrack(), "app_id": app_id, "window": window,
+                "launched_at": launched_at if launched_at is not None else time.time(),
+            }
+
+    async def _sample_memory(
+        self, session_id: str, descriptor_windows_path: str, descriptor_sha256: str, executable: str,
+    ) -> str:
         """Measure the owned Cheat Engine and the machine, and log it when it is news.
 
         The owned processes are found by the descriptor identity written into
         their environment, the same proof a stop relies on, because a Wine
         client can leave the process group it was started in. A scan that
-        cannot be trusted measures nothing rather than something else.
+        cannot be trusted measures nothing rather than something else. Returns
+        what the scan found, `matched`, `gone` or `unreadable`, so a supervisor
+        that has no process handle of its own can act on a confirmed absence.
         """
-        def measure() -> tuple[dict[str, int] | None, dict[str, object] | None]:
+        with self._state_lock:
+            entry = self._memory_live.get(session_id)
+        if entry is None:
+            return "unreadable"
+        track = entry["track"]
+        assert isinstance(track, ce_memory.MemoryTrack)
+
+        def measure() -> tuple[str, dict[str, int] | None, dict[str, object] | None]:
             with poll_counters.timed(poll_counters.SUPERVISOR_CE_MEMORY):
                 state, pids = owned_descriptor_pids(
                     descriptor_windows_path, descriptor_sha256,
                     expected_executable=executable or None,
                 )
                 if state != "matched":
-                    return None, None
+                    return state, None, None
                 process = ce_memory.process_memory(pids)
                 if process is None:
-                    return None, None
-                return process, ce_memory.system_memory()
+                    return state, None, None
+                return state, process, ce_memory.system_memory()
 
         # A measurement is a diagnostic. Whatever goes wrong in it is logged and
         # never reaches the loop around it, whose own failures stop Cheat Engine.
         try:
-            process, system = await asyncio.to_thread(measure)
+            state, process, system = await asyncio.to_thread(measure)
             if process is None or system is None:
-                return
+                return state
             reason = track.observe(process, system, time.time())
-            if operation_id is not None:
-                self._set(operation_id, memory=track.public())
             if reason is not None:
                 log_activity(
                     self.logger, "info", "ce_launch.memory",
-                    app_id=app_id, session=session_id[:12], reason=reason,
-                    recovered=operation_id is None, **track.log_fields(),
+                    app_id=entry["app_id"], session=session_id[:12], reason=reason,
+                    window=entry["window"], **track.log_fields(time.time()),
                 )
+            return state
         except Exception as exc:
             log_failure(
                 self.logger, "ce_launch.memory_unreadable", exc,
                 expected=isinstance(exc, (OSError, ValueError)),
-                app_id=app_id, session=session_id[:12],
+                app_id=entry["app_id"], session=session_id[:12],
             )
+            return "unreadable"
 
-    async def _log_memory_at_exit(
-        self, operation_id: str, plan: CELaunchPlan, track: ce_memory.MemoryTrack, supervisor_stopped: bool,
-    ) -> None:
-        """The last measurement beside how Cheat Engine left and what the machine had.
+    @staticmethod
+    def _machine_now() -> dict[str, object] | None:
+        """The machine's memory read now, for an exit; None where it cannot be read.
 
-        Whether the machine was out of memory at that moment is the question a
-        Cheat Engine that left on its own during a long session raises, and the
-        reading taken before the exit is up to half a minute old, so the machine
-        is read again now. Cheat Engine itself is gone and is not.
+        Synchronous on purpose: it is three small procfs reads, and it is taken
+        at the moment an exit is observed or a stop is decided, before cleanup
+        frees anything, including inside cancellation handlers.
         """
         try:
-            system = await asyncio.to_thread(ce_memory.system_memory)
-            with self._state_lock:
-                operation = dict(self._operations.get(operation_id) or {})
-            started = operation.get("started_at")
+            return ce_memory.system_memory()
+        except Exception:
+            return None
+
+    def _memory_finish(
+        self,
+        session_id: str,
+        *,
+        ended: str,
+        exit_code: object,
+        requested: bool | None,
+        machine: dict[str, object] | None,
+        machine_read: str,
+    ) -> None:
+        """Close one launch lifetime's memory record, once.
+
+        Called only for an exit that is confirmed. The first call takes the
+        record and every later one finds nothing, so each path that can end a
+        launch may call it without counting the others. `machine` is the
+        reading taken as the exit was observed or the stop decided, and
+        `machine_read` says which, because memory a killed process held is
+        free again by the time anything reads it after the fact: `after_exit`,
+        `before_stop` or `after_proof`. `exit_code` is None where it cannot be
+        observed, as for a Cheat Engine taken over after a reload. `requested`
+        is None where it is not known whether anything asked for the exit.
+        """
+        with self._state_lock:
+            entry = self._memory_live.pop(session_id, None)
+            self._recovered_ended.pop(session_id, None)
+        if entry is None:
+            return
+        try:
+            track = entry["track"]
+            assert isinstance(track, ce_memory.MemoryTrack)
+            now = time.time()
+            launched_at = entry.get("launched_at")
+            uptime = int(now - launched_at) if isinstance(launched_at, (int, float)) else None
             log_activity(
                 self.logger, "info", "ce_launch.memory",
-                app_id=plan.app_id, session=plan.session_id[:12], reason="exit",
-                exit_code=operation.get("exit_code"),
-                # False is a Cheat Engine that left while nothing here had asked
-                # it to, which is the case this line exists for.
-                requested=bool(operation.get("stop_requested")) or supervisor_stopped,
-                uptime_s=int(time.time() - started) if isinstance(started, (int, float)) else None,
-                measured=track.samples,
-                **track.log_fields(system),
+                app_id=entry["app_id"], session=session_id[:12], reason="exit", window=entry["window"],
+                ended=ended, exit_code=exit_code, requested=requested, machine_read=machine_read,
+                uptime_s=uptime, measured=track.samples,
+                **track.log_fields(now), **ce_memory.exit_fields(machine),
             )
+            summary: dict[str, object] = {
+                "session": session_id[:12], "app_id": entry["app_id"], "window": entry["window"],
+                "state": "ended", "ended": ended, "ended_at": now, "uptime_s": uptime,
+                "exit_code": exit_code, "requested": requested, "machine_read": machine_read,
+                "exit_machine": dict(machine) if machine else None,
+                **(track.public() or {"samples": 0}),
+            }
+            with self._state_lock:
+                self._memory_ended.append(summary)
         except Exception as exc:
             log_failure(
                 self.logger, "ce_launch.memory_unreadable", exc,
                 expected=isinstance(exc, (OSError, ValueError)),
-                app_id=plan.app_id, session=plan.session_id[:12],
+                app_id=entry.get("app_id"), session=session_id[:12],
             )
+
+    def _mark_recovered_ended(
+        self, session_id: str, *, ended: str, requested: bool | None, machine_read: str,
+        machine: dict[str, object] | None = None,
+    ) -> None:
+        """Say that a recovered launch is over, from any thread.
+
+        Only a launch a recovered supervisor is measuring is marked; the same
+        proof reached for an attached launch belongs to that launch's own task.
+        The supervisor finishes the record and retires on its next tick.
+        """
+        reading = machine if machine is not None else self._machine_now()
+        with self._state_lock:
+            entry = self._memory_live.get(session_id)
+            if entry is None or entry.get("window") != "since_reload":
+                return
+            self._recovered_ended.setdefault(session_id, {
+                "ended": ended, "requested": requested, "machine_read": machine_read, "machine": reading,
+            })
+
+    def _memory_snapshot(self) -> dict[str, object]:
+        """Every live launch's memory, and the last ended ones, for diagnostics."""
+        with self._state_lock:
+            live = [
+                {
+                    "session": session_id[:12], "app_id": entry["app_id"], "window": entry["window"],
+                    "state": "live", **(entry["track"].public() or {"samples": 0}),  # type: ignore[union-attr]
+                }
+                for session_id, entry in self._memory_live.items()
+            ]
+            ended = [dict(item) for item in self._memory_ended]
+        return {"live": live, "ended": ended}
 
     async def _sweep_escaped_descriptor(
         self,
