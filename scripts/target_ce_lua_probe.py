@@ -39,7 +39,8 @@ probe may read as its own options. `--sample-rss` is for a probe that asks
 whether Cheat Engine's memory grows:
 it records Cheat Engine's resident size once a second in `rss.tsv` beside the
 report and waits for Cheat Engine to exit rather than for the report to stop
-growing. The measurement is taken here, from outside, because inside Wine
+growing. A probe that marks its phases with `phase` and `end` lines gets each
+phase's growth printed beside the summary. The measurement is taken here, from outside, because inside Wine
 `/proc/self` is wineserver rather than Cheat Engine.
 """
 from __future__ import annotations
@@ -327,6 +328,48 @@ class RssSampler:
                 self.rows.append((now, pid, *reading))
                 out.write(f"{now:.1f}\t{pid}\t{reading[0]}\t{reading[1]}\n")
 
+    def phases(self, report: str) -> list[str]:
+        """Resident size at each phase's start and end, for a probe that marks its phases.
+
+        A probe that logs `phase<TAB><name><TAB><epoch>` when a phase starts and
+        `end<TAB><name><TAB><epoch><TAB><operations>` when it ends gets one line
+        per phase: the size at the sample nearest each moment, what it grew by,
+        and that per operation. A phase with no sample near it, or a
+        report with no marks, gives nothing rather than a guess.
+        """
+        starts: dict[str, float] = {}
+        lines: list[str] = []
+        for raw in report.splitlines():
+            parts = raw.split("\t")
+            if len(parts) < 3 or parts[0] not in ("phase", "end"):
+                continue
+            try:
+                at = float(parts[2])
+            except ValueError:
+                continue
+            if parts[0] == "phase":
+                starts[parts[1]] = at
+                continue
+            began = starts.pop(parts[1], None)
+            first, last = self._nearest(began), self._nearest(at)
+            if began is None or first is None or last is None:
+                continue
+            operations = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            grown = last - first
+            per = f"{grown / operations:+.1f} KiB per operation" if operations else "no operations"
+            lines.append(
+                f"{parts[1]}: {at - began:.0f} s, {operations} operations, "
+                f"{first / 1024:.1f} -> {last / 1024:.1f} MiB ({grown / 1024:+.1f} MiB, {per})"
+            )
+        return lines
+
+    def _nearest(self, at: float | None) -> int | None:
+        """The resident size sampled nearest `at`, within two seconds of it."""
+        if at is None or not self.rows:
+            return None
+        row = min(self.rows, key=lambda item: abs(item[0] - at))
+        return row[2] if abs(row[0] - at) <= 2.0 else None
+
     def summary(self) -> str:
         if not self.rows:
             return "no resident size was read"
@@ -441,6 +484,9 @@ def main(argv: list[str] | None = None) -> int:
                                   each_second=sampler.sample if sampler else None)
         if sampler is not None:
             print(f"ce lua probe: {sampler.summary()}; samples in {run / 'rss.tsv'}", file=sys.stderr)
+            marked = report.read_text(encoding="utf-8", errors="replace") if report.is_file() else ""
+            for line in sampler.phases(marked):
+                print(f"ce lua probe: phase {line}", file=sys.stderr)
     except Refused as exc:
         print(f"ce lua probe: refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED

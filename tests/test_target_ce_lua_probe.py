@@ -204,3 +204,33 @@ def test_a_probe_that_measures_memory_waits_for_cheat_engine_to_leave_and_sample
     assert rows[0] == "epoch\tpid\tvmrss_kib\tvmswap_kib"
     assert len(rows) == 1 + 6 and all(row.split("\t")[1:] == ["77", "204800", "1024"] for row in rows[1:])
     assert sampler.summary() == "resident size 6 samples: first 204800 KiB, peak 204800 KiB, last 204800 KiB"
+
+
+def test_a_probe_that_marks_its_phases_gets_each_phases_growth(tmp_path: Path):
+    """Read against `rss.tsv` by hand, every phase cost a script of its own."""
+    sizes = {100: 120 * 1024, 101: 120 * 1024, 220: 245 * 1024, 230: 245 * 1024}
+    rows = iter(sorted(sizes.items()))
+    clock_values = iter(sorted(sizes))
+    proc = tmp_path / "proc"
+    (proc / "77").mkdir(parents=True)
+
+    sampler = probe.RssSampler(tmp_path / "rss.tsv", lambda: [77], proc_root=proc, clock=lambda: next(clock_values))
+    for _at, kib in rows:
+        (proc / "77" / "status").write_text(f"VmRSS:\t{kib} kB\n", encoding="ascii")
+        sampler.sample()
+
+    report = "\n".join([
+        "columns\tevent\tphase\tepoch\toperations\telapsed_ms",
+        "phase\tidle\t100\t0\t0",
+        "end\tidle\t101\t0\t1000",
+        "phase\tmemscan\t101\t0\t0",
+        "end\tmemscan\t220\t5000\t119000",
+        # No sample within two seconds of its end: nothing is said about it.
+        "phase\treopen\t220\t0\t0",
+        "end\treopen\t260\t40\t40000",
+    ])
+
+    assert sampler.phases(report) == [
+        "idle: 1 s, 0 operations, 120.0 -> 120.0 MiB (+0.0 MiB, no operations)",
+        "memscan: 119 s, 5000 operations, 120.0 -> 245.0 MiB (+125.0 MiB, +25.6 KiB per operation)",
+    ]
