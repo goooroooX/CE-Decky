@@ -586,6 +586,10 @@ def _memory_row(entry: dict[str, object]) -> str:
         f" growth={f'{growth:+.1f} MiB/h' if isinstance(growth, (int, float)) and not isinstance(growth, bool) else '?'}"
         f" samples={entry.get('samples')}"
     )
+    startup = entry.get("startup") if isinstance(entry.get("startup"), dict) else None
+    if startup is not None:
+        # Measured before the bridge was ready, while the table loaded.
+        row += f" startup_peak={_mib_text(startup.get('peak_rss_kib'))} ({startup.get('samples')} samples)"
     if entry.get("state") != "ended":
         return row
     requested = entry.get("requested")

@@ -176,28 +176,47 @@ def _mib(value: object) -> int | None:
 class MemoryTrack:
     """One owned launch's measurements, and when one of them is worth a line.
 
-    `observe` keeps the first, the peak and the latest measurement and says why
-    this one should be logged, or None; `public` is what the launch supervisor
-    publishes for it, which is how the support bundle gets it.
+    A measurement belongs to a phase: `startup`, while Cheat Engine is loading
+    and its bridge is not ready yet, or `running`, after. A table that is heavy
+    to load and one that keeps growing are different reports, so the startup
+    phase is summarised on its own and the growth rate is taken only from the
+    running phase. `observe` keeps the peak and the latest measurement of
+    either phase and says why this one should be logged, or None; `public` is
+    what the launch supervisor publishes for it, which is how the support
+    bundle gets it.
     """
 
     def __init__(self) -> None:
         self.first: dict[str, object] | None = None
+        self.last_running: dict[str, object] | None = None
         self.peak_rss_kib = 0
         self.peak_at: float | None = None
         self.last: dict[str, object] | None = None
+        self.last_phase: str | None = None
         self.samples = 0
+        self.startup_samples = 0
+        self.startup_first: dict[str, object] | None = None
+        self.startup_peak_rss_kib = 0
         self._logged_step = 0
         self._logged_at: float | None = None
         self._low = False
 
-    def observe(self, process: dict[str, int], system: dict[str, object], now: float) -> str | None:
+    def observe(
+        self, process: dict[str, int], system: dict[str, object], now: float, phase: str = "running",
+    ) -> str | None:
         sample: dict[str, object] = {"at": now, **process, **system}
         self.samples += 1
-        self.last = sample
-        if self.first is None:
-            self.first = sample
+        self.last, self.last_phase = sample, phase
         rss = process["rss_kib"]
+        if phase == "startup":
+            self.startup_samples += 1
+            if self.startup_first is None:
+                self.startup_first = sample
+            self.startup_peak_rss_kib = max(self.startup_peak_rss_kib, rss)
+        else:
+            if self.first is None:
+                self.first = sample
+            self.last_running = sample
         if rss > self.peak_rss_kib:
             self.peak_rss_kib, self.peak_at = rss, now
         reason: str | None = None
@@ -205,6 +224,10 @@ class MemoryTrack:
         share = available_percent(system)
         if self._logged_at is None:
             reason = "first"
+        elif phase == "running" and self.first is sample:
+            # The first measurement once the bridge is ready, which is where
+            # the size a table settles at is read from.
+            reason = "ready"
         elif share is not None and share < LOW_AVAILABLE_PERCENT and not self._low:
             reason = "machine_low"
         elif step > self._logged_step:
@@ -222,24 +245,36 @@ class MemoryTrack:
         return reason
 
     def growth_mib_per_hour(self) -> float | None:
-        if self.first is None or self.last is None:
+        """Growth across the running phase only, so loading a table is not a leak."""
+        if self.first is None or self.last_running is None:
             return None
-        seconds = float(self.last["at"]) - float(self.first["at"])  # type: ignore[arg-type]
+        seconds = float(self.last_running["at"]) - float(self.first["at"])  # type: ignore[arg-type]
         if seconds < MIN_RATE_SECONDS:
             return None
-        grown = int(self.last["rss_kib"]) - int(self.first["rss_kib"])  # type: ignore[call-overload]
+        grown = int(self.last_running["rss_kib"]) - int(self.first["rss_kib"])  # type: ignore[call-overload]
         return round(grown / _KIB_PER_MIB * 3600.0 / seconds, 1)
 
+    def startup(self) -> dict[str, object] | None:
+        if self.startup_first is None:
+            return None
+        return {
+            "samples": self.startup_samples,
+            "first_rss_kib": self.startup_first["rss_kib"],
+            "peak_rss_kib": self.startup_peak_rss_kib,
+        }
+
     def public(self) -> dict[str, object] | None:
-        if self.last is None or self.first is None:
+        if self.last is None:
             return None
         return {
             "samples": self.samples,
-            "first_at": self.first["at"],
-            "first_rss_kib": self.first["rss_kib"],
+            "first_at": (self.first or {}).get("at"),
+            "first_rss_kib": (self.first or {}).get("rss_kib"),
             "peak_rss_kib": self.peak_rss_kib,
             "peak_at": self.peak_at,
             "growth_mib_per_hour": self.growth_mib_per_hour(),
+            "last_phase": self.last_phase,
+            "startup": self.startup(),
             "last": dict(self.last),
         }
 
@@ -264,6 +299,9 @@ class MemoryTrack:
             "threads": last.get("threads"),
             "peak_rss_mib": _mib(self.peak_rss_kib) if self.last is not None else None,
             "first_rss_mib": _mib((self.first or {}).get("rss_kib")),
+            "phase": self.last_phase,
+            "startup_samples": self.startup_samples,
+            "startup_peak_rss_mib": _mib(self.startup_peak_rss_kib) if self.startup_samples else None,
             "growth_mib_per_hour": self.growth_mib_per_hour(),
             "processes": last.get("processes"),
             "mem_available_mib": _mib(last.get("mem_available_kib")),

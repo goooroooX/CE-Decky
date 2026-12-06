@@ -4623,7 +4623,9 @@ def test_ended_launches_are_kept_bounded_and_each_launch_is_its_own_record(tmp_p
     assert [entry["session"] for entry in snapshot["live"]] == [SESSION[:12]]
 
 
-def _attached_lifetime(tmp_path: Path, monkeypatch, *, bridge: bool = True, target_process: str = ""):
+def _attached_lifetime(
+    tmp_path: Path, monkeypatch, *, bridge: bool = True, target_process: str = "", ready_after: float | None = None,
+):
     """A real attached run, with a real child in its own session standing in for Proton.
 
     The stop, the group check and the exit code are the production ones; only
@@ -4656,7 +4658,21 @@ def _attached_lifetime(tmp_path: Path, monkeypatch, *, bridge: bool = True, targ
         return ("matched", alive) if alive else ("gone", ())
 
     monkeypatch.setattr(supervisor, "_spawn", spawn)
-    monkeypatch.setattr(supervisor, "_await_bridge", await_bridge)
+    if ready_after is None:
+        monkeypatch.setattr(supervisor, "_await_bridge", await_bridge)
+    else:
+        # The production wait, with a bridge that reports itself starting until
+        # `ready_after` seconds have passed, or for ever where that is infinite.
+        began = time.monotonic()
+        monkeypatch.setattr(module, "HEARTBEAT_POLL_SECONDS", 0.02)
+        monkeypatch.setattr(
+            module, "_read_bridge_status",
+            lambda *args, **kwargs: (
+                {"bridge_phase": "ready", "attached": True}
+                if time.monotonic() - began >= ready_after
+                else {"bridge_phase": "starting", "table_load_state": "pending"}
+            ),
+        )
     monkeypatch.setattr(module, "owned_descriptor_pids", owned)
     monkeypatch.setattr(module, "game_target_state", lambda *args, **kwargs: "present")
     plan = _plan(tmp_path, MODE_ATTACHED, app_id=220)
@@ -4887,13 +4903,31 @@ def test_a_recovered_cheat_engine_stopped_for_its_game_is_one_exit(tmp_path: Pat
     assert len(terminated) == 1
 
 
-def test_a_proof_reached_for_an_attached_launch_is_not_a_recovered_ones(tmp_path: Path):
-    """A status read proves attached launches gone too; that end belongs to the launch's own task."""
+def test_a_proof_from_a_status_read_leaves_a_running_launch_to_its_own_task(tmp_path: Path, caplog):
+    """The task can read the exit code; a status read on another thread cannot.
+
+    Once the task is gone - a cleanup that failed ended it - the same proof is
+    what closes the record, so a confirmed exit never stays a live record.
+    """
+    class _Task:
+        finished = False
+
+        def done(self):
+            return self.finished
+
     supervisor = _memory_supervisor(tmp_path)
-    supervisor._memory_begin(SESSION, 220, window="launch")
-    supervisor._mark_recovered_ended(SESSION, ended="exited", requested=False, machine_read="after_proof")
-    assert supervisor._recovered_ended == {}
-    assert supervisor._finish_recovered_if_ended(220, SESSION) is False
+    task = _Task()
+    supervisor._tasks["op"] = task  # type: ignore[assignment]
+    supervisor._memory_begin(SESSION, 220, window="launch", operation_id="op")
+    supervisor._finish_proven_gone(SESSION)
+    assert [entry["state"] for entry in supervisor._memory_snapshot()["live"]] == ["live"]
+
+    task.finished = True
+    with caplog.at_level(logging.INFO, logger="ce-memory"):
+        supervisor._finish_proven_gone(SESSION)
+    exits = _memory_lines(caplog, "exit")
+    assert len(exits) == 1 and "ended=exited" in exits[0] and "machine_read=after_proof" in exits[0]
+    assert supervisor._memory_snapshot()["live"] == []
 
 
 def test_memory_is_measured_on_the_tenth_second_and_every_half_minute_after():
@@ -4901,3 +4935,210 @@ def test_memory_is_measured_on_the_tenth_second_and_every_half_minute_after():
 
     due = [tick for tick in range(1, 101) if ce_memory_due(tick)]
     assert due == [10, 40, 70, 100]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="owned POSIX process-group launch")
+def test_cheat_engine_is_measured_while_its_bridge_is_still_starting(tmp_path: Path, monkeypatch, caplog):
+    """A table heavy to load used to leave nothing but the machine after the exit.
+
+    Measurement began ten ticks after the bridge was ready, and the wait for it
+    can be minutes. It now runs on the same schedule during that wait, as the
+    startup phase, which is summarised apart from the running one so loading a
+    table is not read as a leak.
+    """
+    import signal as _signal
+    import ce_decky.ce_launch as module
+
+    ended: dict[str, dict] = {}
+
+    def running_samples(snapshot) -> int:
+        return max(
+            ((entry.get("samples") or 0) - ((entry.get("startup") or {}).get("samples") or 0) for entry in snapshot["live"]),
+            default=0,
+        )
+
+    async def case(name: str, ready_after: float) -> None:
+        directory = tmp_path / name
+        directory.mkdir()
+        supervisor, operation_id, children, kill_children = _attached_lifetime(
+            directory, monkeypatch, ready_after=ready_after,
+        )
+        try:
+            task = supervisor._tasks[operation_id]
+            if name in ("fast", "slow_ready"):
+                await _until(lambda: supervisor.status(operation_id)["state"] == "connected")
+                await _until(lambda: running_samples(supervisor._memory_snapshot()) >= 1)
+                await supervisor.stop(operation_id)
+            elif name == "exits_starting":
+                await _until(lambda: any(entry.get("samples") for entry in supervisor._memory_snapshot()["live"]))
+                os.kill(children[0].pid, _signal.SIGKILL)
+            await asyncio.gather(task, return_exceptions=True)
+            ended[name] = supervisor._memory_snapshot()["ended"][0]
+        finally:
+            kill_children()
+
+    async def all_cases():
+        await case("fast", 0.0)
+        await case("slow_ready", 1.5)
+        await case("exits_starting", float("inf"))
+        monkeypatch.setattr(module, "SELF_TEST_TIMEOUT_SECONDS", 2.5)
+        await case("timed_out", float("inf"))
+
+    with caplog.at_level(logging.INFO, logger="ce-launch"):
+        asyncio.run(all_cases())
+
+    assert ended["fast"]["startup"] is None and ended["fast"]["first_rss_kib"] is not None
+    assert ended["slow_ready"]["startup"]["samples"] >= 1 and ended["slow_ready"]["first_rss_kib"] is not None
+    for name in ("exits_starting", "timed_out"):
+        assert ended[name]["ended"] == "startup_failed", name
+        assert ended[name]["startup"]["samples"] >= 1, name
+        # Never ready, so there is no running phase to take a growth rate from.
+        assert ended[name]["first_rss_kib"] is None and ended[name]["growth_mib_per_hour"] is None, name
+    assert ended["timed_out"]["startup"]["samples"] >= 2
+    startup_exits = [line for line in _memory_lines(caplog, "exit") if "ended=startup_failed" in line]
+    assert len(startup_exits) == 2 and all("phase=startup" in line and "measured=0" not in line for line in startup_exits)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="owned POSIX process-group launch")
+def test_a_stop_that_confirms_an_exit_after_a_failed_cleanup_closes_the_record(tmp_path: Path, monkeypatch, caplog):
+    """A cleanup that failed ended the launch's task with its record open.
+
+    The stop that later confirms the exit is what closes it, once, and a stop
+    that fails leaves it open because Cheat Engine may still be running.
+    """
+    snapshots = []
+
+    async def run():
+        supervisor, operation_id, _children, kill_children = _attached_lifetime(tmp_path, monkeypatch)
+        real = supervisor._stop_process
+        failures = [2]
+
+        async def flaky(operation):
+            if failures[0] > 0:
+                failures[0] -= 1
+                raise RuntimeError("owned Cheat Engine process group did not stop")
+            await real(operation)
+
+        monkeypatch.setattr(supervisor, "_stop_process", flaky)
+        try:
+            await _until(lambda: supervisor.status(operation_id)["state"] == "connected")
+            await _until(lambda: any(entry.get("samples") for entry in supervisor._memory_snapshot()["live"]))
+            with pytest.raises(RuntimeError):
+                await supervisor.stop(operation_id)
+            snapshots.append(supervisor._memory_snapshot())
+            await supervisor.stop(operation_id)
+            snapshots.append(supervisor._memory_snapshot())
+        finally:
+            kill_children()
+
+    with caplog.at_level(logging.INFO, logger="ce-launch"):
+        asyncio.run(run())
+
+    after_failure, after_retry = snapshots
+    assert [entry["state"] for entry in after_failure["live"]] == ["live"] and after_failure["ended"] == []
+    assert after_retry["live"] == [] and [entry["ended"] for entry in after_retry["ended"]] == ["stopped"]
+    exits = _memory_lines(caplog, "exit")
+    assert len(exits) == 1 and "requested=true" in exits[0] and "machine_read=before_stop" in exits[0]
+
+
+async def _put_nothing_down(app_id):
+    return None
+
+
+def test_a_recovered_launch_its_supervisor_could_not_stop_is_closed_by_the_later_stop(
+    tmp_path: Path, monkeypatch, caplog,
+):
+    import ce_decky.ce_launch as module
+
+    supervisor, terminated = _recovered_lifetime(tmp_path, monkeypatch, target_states=("absent",))
+    monkeypatch.setattr(module, "owned_descriptor_pids", lambda *args, **kwargs: ("unreadable", ()))
+    answers = iter([False, True])
+    monkeypatch.setattr(supervisor, "_terminate_recovered", lambda item: (terminated.append(item), next(answers))[1])
+    monkeypatch.setattr(supervisor, "_put_records_down", _put_nothing_down)
+
+    async def scenario():
+        assert await supervisor.resume_recovered_supervision(10) is True
+        # The game left, the supervisor's stop did not confirm, and it ended.
+        await _until(lambda: not supervisor._recovered_supervision)
+        still_live = [entry["state"] for entry in supervisor._memory_snapshot()["live"]]
+        result = await supervisor.stop_for_app(10)
+        await supervisor.close()
+        return still_live, result
+
+    with caplog.at_level(logging.INFO, logger="ce-memory"):
+        still_live, result = asyncio.run(scenario())
+
+    assert still_live == ["live"] and result["stopped"] is True and len(terminated) == 2
+    exits = _memory_lines(caplog, "exit")
+    assert len(exits) == 1 and "ended=stopped" in exits[0] and "requested=true" in exits[0]
+    assert supervisor._memory_snapshot()["live"] == []
+
+
+def test_a_recovered_stop_is_never_recorded_as_cheat_engine_leaving_by_itself(tmp_path: Path, monkeypatch, caplog):
+    """A status read on another thread can prove the process gone while the stop runs.
+
+    It used to record that as Cheat Engine leaving by itself, with the reading
+    it took afterwards, because the stop recorded its own end only once the
+    termination returned.
+    """
+    import ce_decky.ce_launch as module
+
+    supervisor, _terminated = _recovered_lifetime(
+        tmp_path, monkeypatch, inspected=("matched", "matched", "gone_or_reused"),
+    )
+    monkeypatch.setattr(module, "owned_descriptor_pids", lambda *args, **kwargs: ("unreadable", ()))
+    monkeypatch.setattr(supervisor, "_put_records_down", _put_nothing_down)
+    machine = [3.0]
+    monkeypatch.setattr(module.ce_memory, "system_memory", lambda: _machine(machine[0]))
+
+    def terminate_while_a_status_read_proves_it_gone(item):
+        # The memory is free once the process is: a reading now is not the one
+        # the stop was decided on.
+        machine[0] = 70.0
+        assert supervisor.recover_owned_launch(10) is None
+        return True
+
+    monkeypatch.setattr(supervisor, "_terminate_recovered", terminate_while_a_status_read_proves_it_gone)
+
+    async def scenario():
+        assert await supervisor.resume_recovered_supervision(10) is True
+        await _until(lambda: bool(supervisor._memory_snapshot()["live"]))
+        await supervisor.stop_for_app(10)
+        await _until(lambda: not supervisor._recovered_supervision)
+        await supervisor.close()
+
+    with caplog.at_level(logging.INFO, logger="ce-memory"):
+        asyncio.run(scenario())
+
+    exits = _memory_lines(caplog, "exit")
+    assert len(exits) == 1
+    assert "ended=stopped" in exits[0] and "requested=true" in exits[0] and "machine_read=before_stop" in exits[0]
+    assert "exit_mem_available_percent=3.0" in exits[0]
+
+
+def test_a_failed_recovered_stop_leaves_a_later_exit_its_own(tmp_path: Path, monkeypatch, caplog):
+    import ce_decky.ce_launch as module
+
+    supervisor, _terminated = _recovered_lifetime(
+        tmp_path, monkeypatch, inspected=("matched", "matched", "gone_or_reused"),
+    )
+    monkeypatch.setattr(module, "owned_descriptor_pids", lambda *args, **kwargs: ("unreadable", ()))
+    monkeypatch.setattr(supervisor, "_put_records_down", _put_nothing_down)
+    monkeypatch.setattr(supervisor, "_terminate_recovered", lambda item: False)
+
+    async def scenario():
+        assert await supervisor.resume_recovered_supervision(10) is True
+        await _until(lambda: bool(supervisor._memory_snapshot()["live"]))
+        result = await supervisor.stop_for_app(10)
+        assert result["stopped"] is False
+        # Later, Cheat Engine is found gone by a status read.
+        await asyncio.to_thread(supervisor.recover_owned_launch, 10)
+        await _until(lambda: not supervisor._recovered_supervision)
+        await supervisor.close()
+
+    with caplog.at_level(logging.INFO, logger="ce-memory"):
+        asyncio.run(scenario())
+
+    exits = _memory_lines(caplog, "exit")
+    assert len(exits) == 1
+    assert "ended=exited" in exits[0] and "requested=false" in exits[0] and "machine_read=after_proof" in exits[0]
