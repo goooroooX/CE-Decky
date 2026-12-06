@@ -323,6 +323,35 @@ would otherwise hide it forever.
 
 The runner prints the names of the cases that failed in every stage that failed, read with the terminal's colour codes taken out because `vitest` colours those lines on the CI runner, and, for the first stage that failed and for the first stage that could not run, the runner's own account of the first of them - the assertion, its diff and the file and line it is on - each headed by its stage key and followed by its rerun command. It reads from each runner's own banner rather than from the end of the log: `pytest` finishes with a summary a tail reaches, `vitest` finishes with a count and a footer while the assertion is hundreds of lines earlier, and reading a frontend failure used to mean running the same selection a second time with a filter on the output. A stage that is not a test run, or one that died before it could report, keeps its tail, because there the last thing said is the whole of what happened. Both are needed here: a stage that could not run is what a collection error looks like, its cause is nowhere else in a CI log, and the run directory holding `qa-failures.json` is thrown away with the runner. Reproduce the exact selection through `scripts/qa.py` before editing; do not replace a red required gate with a narrower one. If `gh` is unavailable, use the repository's existing Git credential for read-only GitHub REST calls and never print the token. Documentation-only changes need repository QA, not a CI wait.
 
+### Files in issues and pull requests
+
+`gh` 2.99.0 and later attach a file with `--attach <path>` on `gh issue create`,
+`gh issue edit`, `gh issue comment` and their `gh pr` counterparts, repeatable,
+with the OAuth token `gh auth login` stores; a reference to the same path in the
+body is rewritten to the uploaded URL, and otherwise the file is appended to the
+body. It takes images and video only, PNG, JPEG, GIF, WebP, SVG, MP4, MOV and
+WebM, which is what a screenshot of the panel for an issue needs. On the Steam
+Machine `gh` is unpacked under `~/.local/lib/gh-<version>/` from the
+`gh_<version>_linux_amd64.tar.gz` release asset, checked against that release's
+`gh_<version>_checksums.txt`, and `~/.local/bin/gh` is a link to it, so an
+update is a new directory and a moved link, and the previous one stays to go
+back to.
+
+A ZIP cannot be attached from here. The token route to issue attachments,
+`POST https://uploads.github.com/user-attachments/assets` with the file's name,
+its content type and the numeric repository id as query parameters and the
+token as a bearer, undocumented and described by third-party tools, accepts the
+token and refuses the type: on 2026-12-06, with
+`gh` 2.106.1's token against this repository, a 178-byte `.zip` was answered
+422 `content_type is not included in the list of allowed content types` for
+each of `application/zip`, `application/x-zip-compressed` and
+`application/octet-stream`, and nothing was uploaded. The browser attaches a
+ZIP through a route that, by those tools' own account, takes the session cookie
+and no token; automating it
+would mean keeping the maintainer's GitHub session on the device, which this
+project does not do. A test build therefore reaches an issue the way the
+section on test packages describes.
+
 ## Decky runtime compatibility and upstream watch
 
 `scripts/decky_compat_probe.py` takes an exact plugin ZIP and official Linux
@@ -565,6 +594,16 @@ the test build is offered the release of this version once it is published and
 nothing older in the meantime; stamped with the plain version it would equal
 that release, and an equal version is never offered. It is installed through
 Decky's own install from a ZIP, or with `--expect-version` as above.
+
+It reaches the reporter as an attachment the maintainer drags into the issue in
+the browser, and nowhere else. No token route uploads a ZIP to an issue (see
+**Files in issues and pull requests** below), and the obvious substitute, a
+prerelease in this repository, is refused here: it puts a test build on the
+Releases page, a `v*` tag starts `release.yml`, and its `release` event started
+`readme-badges.yml` until that workflow learned to ignore prereleases. Write the
+issue with a placeholder line for the file, have the maintainer attach the ZIP,
+put the attachment's link where the placeholder was, and confirm the link by
+downloading it and comparing its SHA-256 with the one the helper printed.
 
 From there the run is the real one: open the panel, press **Check now**, take the
 orange button, and confirm. What proves it afterwards is the panel reporting the
