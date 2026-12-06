@@ -24,7 +24,13 @@ concurrency:
 
 jobs:
   build:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # A release event runs at that release's tag, and github-pages accepts only
+    # main and v* tags, so a prerelease or any other tag is left to the schedule:
+    # its deploy would be refused and leave a failed run for nothing.
+    if: >-
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+      && (github.event_name != 'release'
+      || (!github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

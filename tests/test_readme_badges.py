@@ -34,7 +34,43 @@ def release(count: int, *, draft: bool = False, prerelease: bool = False) -> dic
     }
 
 
+def build_condition() -> str:
+    """The build job's `if:` expression, as one line."""
+    block = WORKFLOW.read_text(encoding="utf-8").split("  build:\n", 1)[1].split("    runs-on:", 1)[0]
+    expression = block.split("    if: >-\n", 1)[1]
+    return " ".join(line.strip() for line in expression.splitlines() if line.strip())
+
+
+def runs_for(event_name: str, *, conclusion: str = "success", prerelease: bool = False, tag: str = "") -> bool:
+    """Evaluate that expression the way Actions would, for the shapes it uses."""
+    from types import SimpleNamespace as N
+
+    python = re.sub(r"startsWith\(([^,]+), '([^']*)'\)", r"\1.startswith('\2')", build_condition())
+    python = python.replace("&&", " and ").replace("||", " or ").replace("!github", " not github")
+    github = N(
+        event_name=event_name,
+        event=N(workflow_run=N(conclusion=conclusion), release=N(prerelease=prerelease, tag_name=tag)),
+    )
+    return bool(eval(python, {"__builtins__": {}}, {"github": github}))
+
+
 class ReadmeBadgeTests(unittest.TestCase):
+    def test_a_release_deploys_only_from_a_tag_github_pages_accepts(self):
+        """A prerelease's tag was refused by github-pages and left a failed run.
+
+        github-pages accepts main and v* tags, and a release event runs at its
+        own tag, so only a stable v* release may start the deploy; everything
+        else is left to the daily schedule, which runs on main.
+        """
+        self.assertTrue(runs_for("schedule"))
+        self.assertTrue(runs_for("workflow_dispatch"))
+        self.assertTrue(runs_for("workflow_run", conclusion="success"))
+        self.assertFalse(runs_for("workflow_run", conclusion="failure"))
+        self.assertTrue(runs_for("release", tag="v0.9.39"))
+        self.assertFalse(runs_for("release", tag="v0.9.39-test.1", prerelease=True))
+        self.assertFalse(runs_for("release", tag="test-0.9.39-test.1", prerelease=True))
+        self.assertFalse(runs_for("release", tag="test-0.9.39-test.1"))
+
     def run_count(self, pages, *, api_exit: int = 0, previous: str | None = None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
