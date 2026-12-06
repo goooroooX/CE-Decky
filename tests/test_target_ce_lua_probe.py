@@ -234,3 +234,21 @@ def test_a_probe_that_marks_its_phases_gets_each_phases_growth(tmp_path: Path):
         "idle: 1 s, 0 operations, 120.0 -> 120.0 MiB (+0.0 MiB, no operations)",
         "memscan: 119 s, 5000 operations, 120.0 -> 245.0 MiB (+125.0 MiB, +25.6 KiB per operation)",
     ]
+
+
+def test_a_memory_run_cut_short_is_not_a_finished_one(tmp_path: Path):
+    """A run the bound ended, or a probe that stopped early, printed as a success.
+
+    The bound used to be a minute while the probe's own phases take three, so a
+    default run was ended in its third phase and reported as complete.
+    """
+    report = tmp_path / "report.txt"
+    report.write_text("phase\tidle\t1\t0\t0\n", encoding="utf-8")
+    clock = Clock()
+    # Cheat Engine never leaves inside the bound.
+    assert probe.wait_for_report(report, lambda: True, 20, clock, clock.sleep, until_exit=True) is False
+    assert clock.now >= 20.0
+
+    assert probe.finished_with_done("phase\tidle\t1\nend\tidle\t2\t0\ndone\n") is True
+    assert probe.finished_with_done("phase\tidle\t1\nerror\t2\tboom\n") is False
+    assert probe.finished_with_done("") is False

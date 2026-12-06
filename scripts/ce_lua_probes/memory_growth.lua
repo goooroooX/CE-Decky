@@ -34,7 +34,10 @@
 --
 -- `CE_LUA_PROBE_ARG` (the helper's `--probe-arg`) chooses the phases and how
 -- long each runs, as `<phase>,<phase>,...[@<seconds>]`; `idle` is always
--- first. Without it the first six run at their own lengths.
+-- first. Without it the first six run at their own lengths, about three
+-- minutes with start-up, which fits the helper's 300-second bound for
+-- `--sample-rss`. The report ends with `done` only after the last phase, which
+-- is how the helper tells a finished run from one cut short.
 --
 -- It allocates one byte in the target for the scripts' symbol and writes
 -- nothing else to it.

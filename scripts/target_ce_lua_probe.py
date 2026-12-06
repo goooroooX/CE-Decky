@@ -39,7 +39,9 @@ probe may read as its own options. `--sample-rss` is for a probe that asks
 whether Cheat Engine's memory grows:
 it records Cheat Engine's resident size once a second in `rss.tsv` beside the
 report and waits for Cheat Engine to exit rather than for the report to stop
-growing. A probe that marks its phases with `phase` and `end` lines gets each
+growing, 300 seconds by default. Such a run is complete only when Cheat Engine
+exited inside the bound and the report ends with a `done` line; otherwise what
+was measured is printed and the exit is 1, marked INCOMPLETE. A probe that marks its phases with `phase` and `end` lines gets each
 phase's growth printed beside the summary. The measurement is taken here, from outside, because inside Wine
 `/proc/self` is wineserver rather than Cheat Engine.
 """
@@ -245,8 +247,10 @@ def wait_for_report(report: Path, alive, timeout: float, clock=time.monotonic, s
     """True once the report exists and stopped growing, false at the bound or when the writer is gone.
 
     `until_exit` waits instead for Cheat Engine to leave, for a probe that
-    pauses between writes and ends with `closeCE()`; `each_second` is called
-    once per wait, for a measurement taken while the probe runs.
+    pauses between writes and ends with `closeCE()`, and is true only when it
+    left inside the bound with a report written: a run the bound cut short is
+    not a finished one, whatever it wrote. `each_second` is called once per
+    wait, for a measurement taken while the probe runs.
     """
     deadline = clock() + timeout
     last = -1
@@ -255,7 +259,7 @@ def wait_for_report(report: Path, alive, timeout: float, clock=time.monotonic, s
             each_second()
         if until_exit:
             if not alive():
-                break
+                return report.is_file() and report.stat().st_size > 0
             sleep(1.0)
             continue
         size = report.stat().st_size if report.is_file() else 0
@@ -265,7 +269,18 @@ def wait_for_report(report: Path, alive, timeout: float, clock=time.monotonic, s
             return False
         last = size
         sleep(1.0)
-    return report.is_file() and report.stat().st_size > 0
+    return not until_exit and report.is_file() and report.stat().st_size > 0
+
+
+def finished_with_done(report_text: str) -> bool:
+    """Whether a probe's report ends with its own completion line, `done`.
+
+    A probe that measures over phases writes it only after the last one, so a
+    report without it is a run that stopped early, with its own error line or
+    with none.
+    """
+    lines = [line.strip() for line in report_text.splitlines() if line.strip()]
+    return bool(lines) and lines[-1] == "done"
 
 
 def cleanup(copy: Path, compat: str, ce_exe: str, tutorial: str | None, proton: Path | None,
@@ -395,12 +410,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--proton", help="the installed Proton's name for --tutorial, e.g. 'Proton 11.0'")
     parser.add_argument("--new-wow64", action="store_true", help="PROTON_USE_WOW64=1, for --tutorial")
     parser.add_argument("--ce-exe", choices=CE_EXECUTABLES, default=CE_EXECUTABLES[0], help="which Cheat Engine of the copy to run")
-    parser.add_argument("--timeout", type=float, default=60.0, help="seconds to wait for the report, 10-300")
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="seconds to wait for the report, 10-300; 60 by default, 300 with --sample-rss")
     parser.add_argument("--probe-arg", default="",
                         help="text handed to the probe as CE_LUA_PROBE_ARG, such as the phases to run")
     parser.add_argument("--sample-rss", action="store_true",
                         help="record Cheat Engine's resident size once a second in rss.tsv and wait for it to exit")
     args = parser.parse_args(argv)
+    if args.timeout is None:
+        args.timeout = 300.0 if args.sample_rss else 60.0
     if not 10 <= args.timeout <= 300:
         parser.error("--timeout must be between 10 and 300 seconds")
     if bool(args.appid) == bool(args.tutorial):
@@ -496,10 +514,18 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if compat is not None and copy is not None:
             cleanup(copy, compat, args.ce_exe, args.tutorial, proton, started)
+    text = report.read_text(encoding="utf-8", errors="replace") if report.is_file() else ""
+    if args.sample_rss and text and not (arrived and finished_with_done(text)):
+        # What was measured is kept and shown, but it is not a finished run:
+        # Cheat Engine outlived the bound, or the probe stopped before its last
+        # phase, with an error line of its own or without one.
+        print(text[:MAX_REPORT_PRINT], end="")
+        why = "Cheat Engine was still running at the bound" if not arrived else "the report has no closing `done`"
+        print(f"\nce lua probe: INCOMPLETE, {why}; partial report {report}", file=sys.stderr)
+        return EXIT_NO_REPORT
     if not arrived:
         print(f"ce lua probe: no report within {args.timeout:.0f} s; Cheat Engine's own output is in {run / 'ce.log'}", file=sys.stderr)
         return EXIT_NO_REPORT
-    text = report.read_text(encoding="utf-8", errors="replace")
     print(text[:MAX_REPORT_PRINT], end="")
     print(f"\nce lua probe: report {report}", file=sys.stderr)
     return 0
