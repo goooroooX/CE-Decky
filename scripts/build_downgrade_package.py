@@ -14,6 +14,10 @@ ships: the check, the digest verification, Decky's install, the interface
 restart and the record afterwards. The only difference from a release build is
 the number it compares against GitHub.
 
+`--prerelease test.1` builds the other package that carries a version it is not:
+a test build for a reporter, stamped with this tree's own version and that label,
+which the updater orders between the release before it and this version's own.
+
 The artifact is named so it cannot be mistaken for a release, and the version
 files are restored from what was read before the build, whatever happens. The
 tree must be clean first: a helper that rewrites the two files carrying the
@@ -52,6 +56,12 @@ ARTIFACTS = ROOT / "artifacts"
 # filename in the same directory.
 ARTIFACT_PREFIX = "CE-Decky-downgrade-v"
 VERSION_RE = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,6}$")
+# A test build handed to a reporter before a release: this tree's own version
+# with a pre-release label, which the plugin's updater orders below that version
+# and above the release before it. So the published release is not offered to
+# it as an update, and the real release of this version is.
+TEST_ARTIFACT_PREFIX = "CE-Decky-test-v"
+PRERELEASE_RE = re.compile(r"^[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*$")
 
 
 def _current_version() -> str:
@@ -79,6 +89,15 @@ def _published_version() -> str | None:
 
 def _key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
+
+
+def prerelease_target(current: str, label: str) -> str:
+    """This tree's version with a pre-release label, refused unless the updater reads it."""
+    if not VERSION_RE.fullmatch(current):
+        raise SystemExit(f"this tree's version {current!r} already carries a label")
+    if not PRERELEASE_RE.fullmatch(label) or len(label) > 32:
+        raise SystemExit(f"--prerelease must be dot-separated letters and digits, such as test.1, not {label!r}")
+    return f"{current}-{label}"
 
 
 def _default_target(current: str, published: str | None) -> str:
@@ -122,6 +141,12 @@ def main() -> None:
         help="the version to stamp; defaults to one below the newest release tag this checkout has, so the published release is offered to it",
     )
     parser.add_argument(
+        "--prerelease",
+        metavar="LABEL",
+        help="build this tree's own version with a pre-release label instead, such as test.1, "
+        "for a reporter to try before the release; the updater offers it the release of this version",
+    )
+    parser.add_argument(
         "--allow-dirty",
         action="store_true",
         help="build from a tree with uncommitted changes, restoring the version files afterwards anyway",
@@ -130,11 +155,18 @@ def main() -> None:
 
     current = _current_version()
     published = _published_version()
-    target = args.version or _default_target(current, published)
-    if not VERSION_RE.fullmatch(target):
-        raise SystemExit(f"--version must be a plain released version, not {target!r}")
-    if _key(target) >= _key(current):
-        raise SystemExit(f"{target} is not below this tree's version {current}")
+    if args.prerelease is not None:
+        if args.version is not None:
+            raise SystemExit("--prerelease and --version are two different builds; pass one")
+        target = prerelease_target(current, args.prerelease)
+        prefix = TEST_ARTIFACT_PREFIX
+    else:
+        target = args.version or _default_target(current, published)
+        if not VERSION_RE.fullmatch(target):
+            raise SystemExit(f"--version must be a plain released version, not {target!r}")
+        if _key(target) >= _key(current):
+            raise SystemExit(f"{target} is not below this tree's version {current}")
+        prefix = ARTIFACT_PREFIX
     if not args.allow_dirty and not _tree_is_clean():
         raise SystemExit("the working tree has uncommitted changes; commit them or pass --allow-dirty")
     # The stamp below is re-taken for the rewritten tree, so it would vouch for
@@ -163,7 +195,7 @@ def main() -> None:
         built = ARTIFACTS / f"CE-Decky-v{target}.zip"
         if not built.is_file():
             raise SystemExit(f"the packager did not produce {built.name}")
-        artifact = ARTIFACTS / f"{ARTIFACT_PREFIX}{target}.zip"
+        artifact = ARTIFACTS / f"{prefix}{target}.zip"
         shutil.move(str(built), str(artifact))
     finally:
         for path, text in originals.items():
@@ -177,10 +209,12 @@ def main() -> None:
     with artifact.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    print(f"downgrade package: {artifact}")
+    print(f"{'test' if args.prerelease is not None else 'downgrade'} package: {artifact}")
     print(f"sha256: {digest.hexdigest()}")
     print(f"it reports {target}; this tree is {current}")
-    if published is None:
+    if args.prerelease is not None:
+        print(f"the release of {current} is offered to it once published; no earlier release is")
+    elif published is None:
         print("no release tag in this checkout: fetch the tags to know which release it will be offered")
     elif _key(target) >= _key(published):
         print(f"no update is offered to it until a release newer than {target} is published (newest tag here: v{published})")

@@ -2,6 +2,10 @@
 
 Versions are listed newest first. Entries are concise summaries of notable outcomes; the version-session rules and allowed labels are defined in `AGENTS.md`.
 
+## 0.9.39 — 2026-12-06
+
+- [New] **Report a problem** now says how much memory Cheat Engine held and how much the device had left: while Cheat Engine runs, CE Decky measures it every half minute, including after a plugin update, and logs its size when it settles, each time it grows by another 512 MiB, when the device falls below 10% available memory, every 15 minutes, and when it exits, with the exit code, whether CE Decky asked it to stop, and the device's memory at that moment. The bundle's summary gains a **Memory** block with each launch's first, peak and latest size, its growth rate, how much of it is heap, and its thread count. Which process the system killed for memory is not readable to CE Decky, so a Cheat Engine that left on its own while the device was out of memory is the evidence it gives.
+
 ## 0.9.38 — 2026-12-05
 
 - [Changed] An Apply of several cheats that do not switch on takes about a third less time where the table runs their scripts asynchronously: Cheat Engine goes on to the next such cheat while it checks that a refused one was not the game closing, instead of waiting out that check first. A cheat whose script runs to the end before Cheat Engine answers still waits for that check, so the refusal before it is answered first. Its answer to any press also reaches the panel as soon as it is made rather than on its next half-second heartbeat, and it writes its status more often only while it is answering. A Cheat Engine already running when CE Decky is updated has to be stopped and started again before its cheats can be changed.

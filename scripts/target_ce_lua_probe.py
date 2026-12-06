@@ -33,6 +33,14 @@ It waits for the report, bounded by `--timeout`, then ends Cheat Engine, and
 for a tutorial the tutorial and the scratch prefix's wineserver, by PID and
 prefix only. It prints the report and exits 0 when one arrived, 1 when none
 did, 2 when refused, 3 on a host that is not the device.
+
+`--probe-arg` hands the probe one line of text as `CE_LUA_PROBE_ARG`, which a
+probe may read as its own options. `--sample-rss` is for a probe that asks
+whether Cheat Engine's memory grows:
+it records Cheat Engine's resident size once a second in `rss.tsv` beside the
+report and waits for Cheat Engine to exit rather than for the report to stop
+growing. The measurement is taken here, from outside, because inside Wine
+`/proc/self` is wineserver rather than Cheat Engine.
 """
 from __future__ import annotations
 
@@ -210,11 +218,45 @@ def _end(pids: Iterable[int]) -> list[int]:
     return ended
 
 
-def wait_for_report(report: Path, alive, timeout: float, clock=time.monotonic, sleep=time.sleep) -> bool:
-    """True once the report exists and stopped growing, false at the bound or when the writer is gone."""
+def resident_kib(pid: int, proc_root: Path = Path("/proc")) -> tuple[int, int] | None:
+    """`VmRSS` and `VmSwap` of one process in KiB, or None once it is gone.
+
+    Read from outside: inside Wine `/proc/self` names wineserver, which opens
+    files on its clients' behalf, so a probe cannot measure its own process.
+    """
+    try:
+        text = (proc_root / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    fields = {}
+    for line in text.splitlines():
+        name, _, value = line.partition(":")
+        parts = value.split()
+        if name in ("VmRSS", "VmSwap") and parts and parts[0].isdigit():
+            fields[name] = int(parts[0])
+    if "VmRSS" not in fields:
+        return None
+    return fields["VmRSS"], fields.get("VmSwap", 0)
+
+
+def wait_for_report(report: Path, alive, timeout: float, clock=time.monotonic, sleep=time.sleep,
+                    until_exit: bool = False, each_second=None) -> bool:
+    """True once the report exists and stopped growing, false at the bound or when the writer is gone.
+
+    `until_exit` waits instead for Cheat Engine to leave, for a probe that
+    pauses between writes and ends with `closeCE()`; `each_second` is called
+    once per wait, for a measurement taken while the probe runs.
+    """
     deadline = clock() + timeout
     last = -1
     while clock() < deadline:
+        if each_second is not None:
+            each_second()
+        if until_exit:
+            if not alive():
+                break
+            sleep(1.0)
+            continue
         size = report.stat().st_size if report.is_file() else 0
         if size > 0 and size == last:
             return True
@@ -263,6 +305,36 @@ def cleanup(copy: Path, compat: str, ce_exe: str, tutorial: str | None, proton: 
     return ended
 
 
+class RssSampler:
+    """Cheat Engine's resident size over a run, one tab-separated row a second.
+
+    Columns: wall-clock seconds, pid, `VmRSS` KiB, `VmSwap` KiB. The probe marks
+    its phases with `os.time()`, so the two line up by wall clock.
+    """
+
+    def __init__(self, path: Path, pids, proc_root: Path = Path("/proc"), clock=time.time) -> None:
+        self.path, self.pids, self.proc_root, self.clock = path, pids, proc_root, clock
+        self.rows: list[tuple[float, int, int, int]] = []
+        path.write_text("epoch\tpid\tvmrss_kib\tvmswap_kib\n", encoding="utf-8")
+
+    def sample(self) -> None:
+        now = self.clock()
+        with self.path.open("a", encoding="utf-8") as out:
+            for pid in self.pids():
+                reading = resident_kib(pid, self.proc_root)
+                if reading is None:
+                    continue
+                self.rows.append((now, pid, *reading))
+                out.write(f"{now:.1f}\t{pid}\t{reading[0]}\t{reading[1]}\n")
+
+    def summary(self) -> str:
+        if not self.rows:
+            return "no resident size was read"
+        sizes = [row[2] for row in self.rows]
+        return (f"resident size {len(self.rows)} samples: first {sizes[0]} KiB, "
+                f"peak {max(sizes)} KiB, last {sizes[-1]} KiB")
+
+
 def _authority() -> dict[str, object]:
     if __package__:
         from .target_plugin_install import resolve_install_authority
@@ -281,6 +353,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--new-wow64", action="store_true", help="PROTON_USE_WOW64=1, for --tutorial")
     parser.add_argument("--ce-exe", choices=CE_EXECUTABLES, default=CE_EXECUTABLES[0], help="which Cheat Engine of the copy to run")
     parser.add_argument("--timeout", type=float, default=60.0, help="seconds to wait for the report, 10-300")
+    parser.add_argument("--probe-arg", default="",
+                        help="text handed to the probe as CE_LUA_PROBE_ARG, such as the phases to run")
+    parser.add_argument("--sample-rss", action="store_true",
+                        help="record Cheat Engine's resident size once a second in rss.tsv and wait for it to exit")
     args = parser.parse_args(argv)
     if not 10 <= args.timeout <= 300:
         parser.error("--timeout must be between 10 and 300 seconds")
@@ -349,13 +425,22 @@ def main(argv: list[str] | None = None) -> int:
                 print("ce lua probe: the tutorial never started", file=sys.stderr)
                 return EXIT_NO_REPORT
             time.sleep(4.0)
-        environ = _child_environment({**base, "CE_LUA_PROBE_TARGET": target, "CE_LUA_PROBE_OUT": wine_z_path(report)})
+        environ = _child_environment({
+            **base, "CE_LUA_PROBE_TARGET": target, "CE_LUA_PROBE_OUT": wine_z_path(report),
+            "CE_LUA_PROBE_ARG": args.probe_arg,
+        })
         started.append(_start(proton, "runinprefix", copy / args.ce_exe, environ, run / "ce.log"))
 
         def ce_alive() -> bool:
             return bool(pids_by_program(f"{copy.name}/{args.ce_exe}", compat=compat)) or started[-1].poll() is None
 
-        arrived = wait_for_report(report, ce_alive, args.timeout)
+        sampler = None
+        if args.sample_rss:
+            sampler = RssSampler(run / "rss.tsv", lambda: [pid for pid, _ in pids_by_program(f"{copy.name}/{args.ce_exe}", compat=compat)])
+        arrived = wait_for_report(report, ce_alive, args.timeout, until_exit=args.sample_rss,
+                                  each_second=sampler.sample if sampler else None)
+        if sampler is not None:
+            print(f"ce lua probe: {sampler.summary()}; samples in {run / 'rss.tsv'}", file=sys.stderr)
     except Refused as exc:
         print(f"ce lua probe: refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED

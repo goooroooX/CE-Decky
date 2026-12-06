@@ -170,3 +170,37 @@ def test_it_refuses_a_host_that_is_not_the_device(monkeypatch, capsys):
     code = probe.main(["--lua", "scripts/ce_lua_probes/modules.lua", "--tutorial", "i386", "--proton", "Proton 11.0"])
     assert code == probe.host_platform.EXIT_UNSUPPORTED_HOST
     assert "not this machine" in capsys.readouterr().err
+
+
+def test_a_probe_that_measures_memory_waits_for_cheat_engine_to_leave_and_samples_every_second(tmp_path: Path):
+    """A memory probe pauses between writes, so a report that stopped growing is not a finished one.
+
+    Waiting for that ended Cheat Engine in the middle of a phase. Inside Wine
+    `/proc/self` is wineserver, so the size is read from outside, here.
+    """
+    proc = tmp_path / "proc"
+    (proc / "77").mkdir(parents=True)
+    (proc / "77" / "status").write_text("Name:\tcheatengine\nVmRSS:\t  204800 kB\nVmSwap:\t    1024 kB\n", encoding="ascii")
+    (proc / "78").mkdir()
+    (proc / "78" / "status").write_text("Name:\tzombie\nState:\tZ\n", encoding="ascii")
+    assert probe.resident_kib(77, proc) == (204800, 1024)
+    assert probe.resident_kib(78, proc) is None
+    assert probe.resident_kib(79, proc) is None
+
+    clock = Clock()
+    sampler = probe.RssSampler(tmp_path / "rss.tsv", lambda: [77, 79], proc_root=proc, clock=clock)
+    report = tmp_path / "report.txt"
+    report.write_text("phase\tidle\n", encoding="utf-8")
+    alive = iter([True] * 5 + [False])
+
+    arrived = probe.wait_for_report(
+        report, lambda: next(alive), 60, clock, clock.sleep, until_exit=True, each_second=sampler.sample,
+    )
+
+    # The report stopped growing at once, and the wait went on until the exit.
+    assert arrived is True
+    assert 5.0 <= clock.now < 10.0
+    rows = (tmp_path / "rss.tsv").read_text(encoding="utf-8").splitlines()
+    assert rows[0] == "epoch\tpid\tvmrss_kib\tvmswap_kib"
+    assert len(rows) == 1 + 6 and all(row.split("\t")[1:] == ["77", "204800", "1024"] for row in rows[1:])
+    assert sampler.summary() == "resident size 6 samples: first 204800 KiB, peak 204800 KiB, last 204800 KiB"

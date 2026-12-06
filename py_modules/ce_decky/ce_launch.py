@@ -58,7 +58,7 @@ import time
 import uuid
 from typing import Any, Callable, Collection, Iterable, Sequence
 
-from . import poll_counters
+from . import ce_memory, poll_counters
 from .activity_log import log_activity, log_failure
 from .child_env import child_environment
 from .atomic import (
@@ -1347,6 +1347,16 @@ def baseline_liveness(
         if game_process_state(pid, app_id, proc_root=proc_root) in ALIVE_BASELINE_STATES:
             return False, pid
     return True, None
+
+
+def ce_memory_due(tick: int) -> bool:
+    """Whether this supervisor tick measures Cheat Engine's memory.
+
+    Both supervisors tick once a second, the attached launch and the one that
+    took over a Cheat Engine after a reload, so a tick is a second here.
+    """
+    first = ce_memory.FIRST_SAMPLE_SECONDS
+    return tick == first or (tick > first and (tick - first) % ce_memory.SAMPLE_SECONDS == 0)
 
 
 def scan_is_due(
@@ -3230,12 +3240,23 @@ class CELaunchSupervisor:
             identity: TargetIdentity | None = None
             logged_baseline: bool | None = None
             logged_target: tuple[str, int | None, bool] | None = None
+            # A Cheat Engine that outlived a reload is the long session this
+            # measurement is for, so it is measured here as well. There is no
+            # launch operation to carry it, so the log is where it goes.
+            memory = ce_memory.MemoryTrack()
             while True:
                 await asyncio.sleep(RECOVERED_SUPERVISION_POLL_SECONDS)
                 tick += 1
                 with self._state_lock:
                     if self._closing:
                         return
+                if ce_memory_due(tick):
+                    await self._sample_memory(
+                        memory, app_id, str(record.get("session_id") or ""),
+                        str(record.get("descriptor_windows_path") or ""),
+                        str(record.get("descriptor_sha256") or ""),
+                        str(record.get("executable") or ""), None,
+                    )
                 baseline_gone, prover = await asyncio.to_thread(
                     baseline_liveness, baseline, app_id, prefer=prover,
                 )
@@ -3971,6 +3992,13 @@ class CELaunchSupervisor:
                     # exact target to scan, only that scan may end the launch.
                     supervises_target = plan.app_id is not None and bool(target_process)
                     tick = 0
+                    # What this Cheat Engine holds, measured while it runs and
+                    # read again for the machine when it leaves; see `ce_memory`.
+                    memory = ce_memory.MemoryTrack()
+                    # Whether this loop ended the launch itself, because the
+                    # game left; with a stop the user asked for, that is every
+                    # way Cheat Engine leaves that CE Decky caused.
+                    supervisor_stopped = False
                     # Whichever baseline PID last proved the game alive. An
                     # ordering hint only; see `baseline_liveness`.
                     prover: int | None = None
@@ -3983,6 +4011,11 @@ class CELaunchSupervisor:
                     while process.returncode is None:
                         await asyncio.sleep(1.0)
                         tick += 1
+                        if ce_memory_due(tick):
+                            await self._sample_memory(
+                                memory, plan.app_id, plan.session_id, plan.descriptor_windows_path,
+                                plan.descriptor_sha256, plan.executable, operation_id,
+                            )
                         baseline_gone = False
                         if baseline_pids:
                             baseline_gone, prover = await asyncio.to_thread(
@@ -3995,6 +4028,7 @@ class CELaunchSupervisor:
                             # No target identity to fall back on: the baseline is
                             # all this session has, exactly as before.
                             self._set(operation_id, message="The original game process set exited; stopping owned Cheat Engine")
+                            supervisor_stopped = True
                             await self._stop_process(operation_id)
                             break
                         if not supervises_target:
@@ -4078,6 +4112,7 @@ class CELaunchSupervisor:
                             else:
                                 message = "The game is no longer running; stopping owned Cheat Engine"
                             self._set(operation_id, message=message)
+                            supervisor_stopped = True
                             await self._stop_process(operation_id)
                             break
                     if process.returncode is None:
@@ -4085,6 +4120,7 @@ class CELaunchSupervisor:
                     await self._stop_process(operation_id)
                     self._clear_record(plan.app_id, plan.session_id)
                     self._set(operation_id, state="stopped", message="Cheat Engine exited")
+                    await self._log_memory_at_exit(operation_id, plan, memory, supervisor_stopped)
             finally:
                 if drain is not None:
                     drain.cancel()
@@ -4396,6 +4432,91 @@ class CELaunchSupervisor:
                     self._exits[key] = time.time()
                     while len(self._exits) > 64:
                         self._exits.pop(next(iter(self._exits)))
+
+    async def _sample_memory(
+        self,
+        track: ce_memory.MemoryTrack,
+        app_id: int | None,
+        session_id: str,
+        descriptor_windows_path: str,
+        descriptor_sha256: str,
+        executable: str,
+        operation_id: str | None,
+    ) -> None:
+        """Measure the owned Cheat Engine and the machine, and log it when it is news.
+
+        The owned processes are found by the descriptor identity written into
+        their environment, the same proof a stop relies on, because a Wine
+        client can leave the process group it was started in. A scan that
+        cannot be trusted measures nothing rather than something else.
+        """
+        def measure() -> tuple[dict[str, int] | None, dict[str, object] | None]:
+            with poll_counters.timed(poll_counters.SUPERVISOR_CE_MEMORY):
+                state, pids = owned_descriptor_pids(
+                    descriptor_windows_path, descriptor_sha256,
+                    expected_executable=executable or None,
+                )
+                if state != "matched":
+                    return None, None
+                process = ce_memory.process_memory(pids)
+                if process is None:
+                    return None, None
+                return process, ce_memory.system_memory()
+
+        # A measurement is a diagnostic. Whatever goes wrong in it is logged and
+        # never reaches the loop around it, whose own failures stop Cheat Engine.
+        try:
+            process, system = await asyncio.to_thread(measure)
+            if process is None or system is None:
+                return
+            reason = track.observe(process, system, time.time())
+            if operation_id is not None:
+                self._set(operation_id, memory=track.public())
+            if reason is not None:
+                log_activity(
+                    self.logger, "info", "ce_launch.memory",
+                    app_id=app_id, session=session_id[:12], reason=reason,
+                    recovered=operation_id is None, **track.log_fields(),
+                )
+        except Exception as exc:
+            log_failure(
+                self.logger, "ce_launch.memory_unreadable", exc,
+                expected=isinstance(exc, (OSError, ValueError)),
+                app_id=app_id, session=session_id[:12],
+            )
+
+    async def _log_memory_at_exit(
+        self, operation_id: str, plan: CELaunchPlan, track: ce_memory.MemoryTrack, supervisor_stopped: bool,
+    ) -> None:
+        """The last measurement beside how Cheat Engine left and what the machine had.
+
+        Whether the machine was out of memory at that moment is the question a
+        Cheat Engine that left on its own during a long session raises, and the
+        reading taken before the exit is up to half a minute old, so the machine
+        is read again now. Cheat Engine itself is gone and is not.
+        """
+        try:
+            system = await asyncio.to_thread(ce_memory.system_memory)
+            with self._state_lock:
+                operation = dict(self._operations.get(operation_id) or {})
+            started = operation.get("started_at")
+            log_activity(
+                self.logger, "info", "ce_launch.memory",
+                app_id=plan.app_id, session=plan.session_id[:12], reason="exit",
+                exit_code=operation.get("exit_code"),
+                # False is a Cheat Engine that left while nothing here had asked
+                # it to, which is the case this line exists for.
+                requested=bool(operation.get("stop_requested")) or supervisor_stopped,
+                uptime_s=int(time.time() - started) if isinstance(started, (int, float)) else None,
+                measured=track.samples,
+                **track.log_fields(system),
+            )
+        except Exception as exc:
+            log_failure(
+                self.logger, "ce_launch.memory_unreadable", exc,
+                expected=isinstance(exc, (OSError, ValueError)),
+                app_id=plan.app_id, session=plan.session_id[:12],
+            )
 
     async def _sweep_escaped_descriptor(
         self,

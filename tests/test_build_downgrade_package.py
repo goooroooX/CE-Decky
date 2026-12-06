@@ -33,3 +33,21 @@ def test_a_stale_bundle_is_refused_before_anything_is_rewritten(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["build_downgrade_package.py"])
     with pytest.raises(SystemExit, match="not built from this tree's frontend sources"):
         builder.main()
+
+
+def test_a_test_build_is_this_version_with_a_label_the_updater_orders_between_the_releases():
+    """A reporter's test build must be offered the release it previews, and nothing older.
+
+    Stamped with this tree's own version it would be equal to that release, and
+    an equal version is not offered as an update.
+    """
+    from ce_decky.plugin_update import parse_version
+
+    target = builder.prerelease_target("0.9.39", "test.1")
+    assert target == "0.9.39-test.1"
+    assert parse_version("0.9.38") < parse_version(target) < parse_version("0.9.39")
+    for label in ("", "test..1", "test-1", "a" * 33, "test 1"):
+        with pytest.raises(SystemExit):
+            builder.prerelease_target("0.9.39", label)
+    with pytest.raises(SystemExit, match="already carries a label"):
+        builder.prerelease_target("0.9.39-test.1", "test.2")

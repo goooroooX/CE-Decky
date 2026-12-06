@@ -31,7 +31,7 @@ import time
 import zipfile
 
 from .activity_log import is_sensitive_field, safe_log_text
-from . import frontend_journal, journal_records
+from . import ce_memory, frontend_journal, journal_records
 from .paths import PluginPaths
 
 
@@ -371,7 +371,8 @@ def _readme(archive_name: str) -> bytes:
         "  logs/frontend.json     what the Quick Access panel did in this session\n"
         "  logs/frontend-journal.jsonl  the same, written as it happened, so it\n"
         "                         survives a panel that stopped\n"
-        "  diagnostics/           the backend's own state snapshots and self-test\n"
+        "  diagnostics/           the backend's own state snapshots and self-test;\n"
+        "                         memory.json is how much memory the device had left\n"
         "  state/                 your settings, game profiles, and session records\n"
         "  tables/                the cheat tables currently selected for your games\n"
         "\n"
@@ -512,6 +513,7 @@ def _summary(payload: dict[str, object]) -> bytes:
         reason = sources.get(key)
         if reason:
             lines.append(f"UNREADABLE {label}: {reason}")
+    lines += _memory_summary(payload)
     runtime = payload.get("runtime") if isinstance(payload.get("runtime"), list) else []
     if runtime:
         lines += ["", "Runtime"]
@@ -529,6 +531,60 @@ def _summary(payload: dict[str, object]) -> bytes:
                 f" stale={envelope.get('session_stale_reason') or 'none'}"
             )
     return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _memory_summary(payload: dict[str, object]) -> list[str]:
+    """The machine's memory now, and what each Cheat Engine launch held.
+
+    A report of Cheat Engine growing over a long session, or of the device
+    killing something, is read here first: a launch's first, peak and latest
+    size and the rate between them say whether it grew and how fast.
+    """
+    machine = payload.get("memory") if isinstance(payload.get("memory"), dict) else {}
+    lines = ["", "Memory"]
+    share = ce_memory.available_percent(machine)
+    lines.append(
+        "  machine"
+        f" available={_mib_text(machine.get('mem_available_kib'))}/{_mib_text(machine.get('mem_total_kib'))}"
+        f" ({f'{share:.1f}%' if share is not None else '?'})"
+        f" swap_free={_mib_text(machine.get('swap_free_kib'))}/{_mib_text(machine.get('swap_total_kib'))}"
+        f" pressure_full_avg60={machine.get('pressure_full_avg60', '?')}"
+        f" kernel_oom_kills={machine.get('kernel_oom_kills', '?')}"
+    )
+    seen: set[str] = set()
+    capabilities = payload.get("launch_capabilities")
+    for item in capabilities if isinstance(capabilities, list) else []:
+        capability = item.get("capability") if isinstance(item, dict) else None
+        operations = capability.get("operations") if isinstance(capability, dict) else None
+        for operation in operations if isinstance(operations, list) else []:
+            if not isinstance(operation, dict):
+                continue
+            operation_id = str(operation.get("operation_id") or "")
+            if not operation_id or operation_id in seen:
+                continue
+            seen.add(operation_id)
+            memory = operation.get("memory")
+            if not isinstance(memory, dict):
+                continue
+            last = memory.get("last") if isinstance(memory.get("last"), dict) else {}
+            growth = memory.get("growth_mib_per_hour")
+            lines.append(
+                f"  ce app {operation.get('app_id')} op {operation_id[:8]} state={operation.get('state')}"
+                f" exit_code={operation.get('exit_code')}"
+                f" rss={_mib_text(last.get('rss_kib'))} (largest {_mib_text(last.get('largest_rss_kib'))},"
+                f" heap {_mib_text(last.get('rss_anon_kib'))}, threads {last.get('threads', '?')})"
+                f" peak={_mib_text(memory.get('peak_rss_kib'))}"
+                f" first={_mib_text(memory.get('first_rss_kib'))}"
+                f" growth={f'{growth:+.1f} MiB/h' if isinstance(growth, (int, float)) and not isinstance(growth, bool) else '?'}"
+                f" samples={memory.get('samples')}"
+            )
+    return lines
+
+
+def _mib_text(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return "?"
+    return f"{value // 1024} MiB"
 
 
 def _claim_bundle_path(home: Path, archive_name: str) -> Path:
@@ -669,6 +725,8 @@ def _build_support_bundle(
         "self_test": self_test,
         "runtime": runtime,
         "provider_sources": provider_sources,
+        "launch_capabilities": launch_capabilities,
+        "memory": ce_memory.system_memory(),
     }
 
     collector.add_json("diagnostics/status.json", status)
@@ -682,6 +740,10 @@ def _build_support_bundle(
     collector.add_json("diagnostics/blocked_tables.json", blocked_tables)
     collector.add_json("diagnostics/environment.json", _environment())
     collector.add_json("diagnostics/disk.json", _disk_usage(paths))
+    # The machine's memory now. What each owned Cheat Engine held over its run
+    # is in `ce_launch.json`, on its launch operation, and in the backend log as
+    # `ce_launch.memory` lines.
+    collector.add_json("diagnostics/memory.json", payload["memory"])
     collector.add_json("logs/frontend.json", {
         "dropped": frontend_dropped,
         "entries": frontend_log,

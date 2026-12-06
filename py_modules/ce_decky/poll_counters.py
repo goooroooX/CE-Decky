@@ -54,6 +54,10 @@ SUPERVISOR_BASELINE_CHECK = "supervisor.game_process_state"
 #: same process. Counted separately from the scan it replaces, so what the cheap
 #: path costs and how often it falls through are both readable.
 SUPERVISOR_TARGET_IDENTITY = "supervisor.target_identity_check"
+#: The owned Cheat Engine's memory, measured every half minute while it runs.
+#: It walks the process table to find the owned processes, so its cost belongs
+#: beside the other walks.
+SUPERVISOR_CE_MEMORY = "supervisor.ce_memory"
 
 PATHS = (
     RPC_CE_LAUNCH_CAPABILITY,
@@ -61,6 +65,7 @@ PATHS = (
     SUPERVISOR_TARGET_SCAN,
     SUPERVISOR_BASELINE_CHECK,
     SUPERVISOR_TARGET_IDENTITY,
+    SUPERVISOR_CE_MEMORY,
     PRIMITIVE_GAME_CONTAINER,
 )
 

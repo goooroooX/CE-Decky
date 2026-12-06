@@ -713,3 +713,52 @@ def test_bundle_carries_the_loader_warning_an_update_left_and_the_attempt_it_set
     with _archive(service.create_support_bundle([], 0)) as archive:
         folded = json.loads(archive.read("state/plugin-update.json"))
     assert folded["last_result"]["loader_incident"].startswith("Decky's loader exited")
+
+
+def test_the_bundle_says_what_cheat_engine_held_and_what_the_machine_had_left(tmp_path: Path):
+    """A report of Cheat Engine growing to gigabytes arrived with neither figure.
+
+    What each launch measured travels on its operation in `ce_launch.json`, and
+    is digested in the summary beside the machine's memory at collection time,
+    which is what a reader of a long-session report needs first.
+    """
+    paths = PluginPaths.for_tests(tmp_path)
+    paths.ensure()
+    gib = 1024 * 1024
+    operation = {
+        "operation_id": "6602cdcb-34fa-4edb-8b46-d32eaff85ded", "app_id": 220, "state": "stopped",
+        "exit_code": 0,
+        "memory": {
+            "samples": 120, "first_at": 1.0, "first_rss_kib": gib // 2, "peak_rss_kib": 6 * gib,
+            "peak_at": 3600.0, "growth_mib_per_hour": 5632.0,
+            "last": {
+                "at": 3600.0, "rss_kib": 6 * gib, "largest_rss_kib": 6 * gib - 1024, "processes": 2,
+                "rss_anon_kib": 5 * gib, "threads": 61,
+            },
+        },
+    }
+    # Every game's capability carries the same operations; one line each.
+    capabilities = [
+        {"app_id": 220, "capability": {"operations": [operation]}},
+        {"app_id": 230, "capability": {"operations": [operation]}},
+    ]
+
+    result = create_support_bundle(
+        paths,
+        status=None, diagnostics=None, self_test=None, session_inventory=None,
+        runtime=[], launch_capabilities=capabilities, provider_diagnostics=None, provider_sources=None,
+        blocked_tables=None, frontend_log=[], frontend_dropped=0, version=__version__,
+    )
+
+    with _archive(result) as archive:
+        machine = json.loads(archive.read("diagnostics/memory.json"))
+        assert isinstance(machine["mem_total_kib"], int) and machine["mem_total_kib"] > 0
+        launch = json.loads(archive.read("diagnostics/ce_launch.json"))
+        assert launch[0]["capability"]["operations"][0]["memory"]["peak_rss_kib"] == 6 * gib
+        summary = archive.read("summary.txt").decode("utf-8")
+    assert "\nMemory\n  machine available=" in summary
+    rows = [line for line in summary.splitlines() if line.startswith("  ce app ")]
+    assert rows == [
+        "  ce app 220 op 6602cdcb state=stopped exit_code=0 rss=6144 MiB (largest 6143 MiB, heap 5120 MiB, threads 61)"
+        " peak=6144 MiB first=512 MiB growth=+5632.0 MiB/h samples=120"
+    ]
