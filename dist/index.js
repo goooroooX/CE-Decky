@@ -14871,6 +14871,24 @@ function memoryWarningRemedy(warning) {
             : "";
     return `${restart}${cheats} Stopping it switches your cheats off and leaves the game running without it.`;
 }
+/**
+ * Home's row, which has about twenty characters of label beside its button.
+ *
+ * The sentence the dialog leads with was cut to "Cheat Engine is using 3…" on
+ * the device, which drops the one number the row is there for, so the row says
+ * it the way the rest of the panel names Cheat Engine, and puts the rate and
+ * what is left in its second line.
+ */
+function memoryWarningSummary(warning) {
+    const size = memoryAmount(warning.ce_mib);
+    const rate = memoryAmount(warning.rate_mib_per_hour);
+    const left = memoryAmount(warning.available_mib);
+    const parts = [rate ? `Growing about ${rate} an hour.` : "Still growing.", left ? `${left} left on the device.` : ""];
+    return {
+        label: size ? `CE is using ${size}` : "CE keeps growing",
+        description: parts.filter(Boolean).join(" "),
+    };
+}
 /** The toast: short enough to be read before it slides away. */
 function memoryWarningToast(warning) {
     const rate = memoryAmount(warning.rate_mib_per_hour);
@@ -19783,7 +19801,7 @@ function Content() {
                 }
                 if (selectedGameRef.current)
                     void runAction(() => stopOwnedCE(selectedGameRef.current.appId, undefined, true)).catch(() => undefined);
-            }, memoryWarning: memoryWarning && { label: memoryWarningHeadline(memoryWarning), description: memoryWarningDetail(memoryWarning) }, onMemoryWarning: () => {
+            }, memoryWarning: memoryWarning && memoryWarningSummary(memoryWarning), onMemoryWarning: () => {
                 if (!memoryWarning)
                     return;
                 logUi("panel.memory_warning_opened", { app_id: memoryWarning.app_id, level: memoryWarning.level });

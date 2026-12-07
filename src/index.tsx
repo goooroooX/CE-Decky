@@ -126,7 +126,7 @@ import type {
 } from "./types";
 import { causeAsLabel, describeError, leadWithCause } from "./errors";
 import { notifyAuthorityChanged, subscribeAuthorityChanged } from "./panelAuthority";
-import { memoryWarningDetail, memoryWarningHeadline, showMemoryWarning, standingMemoryWarning, startMemoryWarningListener, subscribeMemoryWarningChanges } from "./memoryWarning";
+import { memoryWarningSummary, showMemoryWarning, standingMemoryWarning, startMemoryWarningListener, subscribeMemoryWarningChanges } from "./memoryWarning";
 import { requestPanelFocus, subscribePanelFocus, takePanelFocus } from "./panelFocus";
 import { logUi, logUiFailure, logUiWarning, readSupportLog } from "./supportLog";
 import { usePendingCompatibilityRefresh } from "./pendingCompatibility";
@@ -4735,7 +4735,7 @@ function Content() {
         }
         if (selectedGameRef.current) void runAction(() => stopOwnedCE(selectedGameRef.current!.appId, undefined, true)).catch(() => undefined);
       }}
-      memoryWarning={memoryWarning && { label: memoryWarningHeadline(memoryWarning), description: memoryWarningDetail(memoryWarning) }}
+      memoryWarning={memoryWarning && memoryWarningSummary(memoryWarning)}
       onMemoryWarning={() => {
         if (!memoryWarning) return;
         logUi("panel.memory_warning_opened", { app_id: memoryWarning.app_id, level: memoryWarning.level });

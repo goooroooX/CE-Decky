@@ -139,6 +139,25 @@ export function memoryWarningRemedy(warning: MemoryWarning): string {
   return `${restart}${cheats} Stopping it switches your cheats off and leaves the game running without it.`;
 }
 
+/**
+ * Home's row, which has about twenty characters of label beside its button.
+ *
+ * The sentence the dialog leads with was cut to "Cheat Engine is using 3…" on
+ * the device, which drops the one number the row is there for, so the row says
+ * it the way the rest of the panel names Cheat Engine, and puts the rate and
+ * what is left in its second line.
+ */
+export function memoryWarningSummary(warning: MemoryWarning): { label: string; description: string } {
+  const size = memoryAmount(warning.ce_mib);
+  const rate = memoryAmount(warning.rate_mib_per_hour);
+  const left = memoryAmount(warning.available_mib);
+  const parts = [rate ? `Growing about ${rate} an hour.` : "Still growing.", left ? `${left} left on the device.` : ""];
+  return {
+    label: size ? `CE is using ${size}` : "CE keeps growing",
+    description: parts.filter(Boolean).join(" "),
+  };
+}
+
 /** The toast: short enough to be read before it slides away. */
 export function memoryWarningToast(warning: MemoryWarning): string {
   const rate = memoryAmount(warning.rate_mib_per_hour);

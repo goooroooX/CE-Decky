@@ -110,6 +110,9 @@ describe("memory warning", () => {
     expect(mod.memoryWarningRemedy({ ...warning, autoload_enabled: null })).not.toContain("cheats you had on");
     expect(mod.memoryWarningToast(warning)).toBe("Cheat Engine is using 2.5 GB and still growing, about 11.6 GB an hour. 7.1 GB of memory left. Select this to see what to do.");
     expect(mod.memoryAmount(700)).toBe("700 MB");
+    // Home's row has about twenty characters beside its button, so the size leads.
+    expect(mod.memoryWarningSummary(warning)).toEqual({ label: "CE is using 2.5 GB", description: "Growing about 11.6 GB an hour. 7.1 GB left on the device." });
+    expect(mod.memoryWarningSummary({ ...warning, ce_mib: null, rate_mib_per_hour: null, available_mib: null })).toEqual({ label: "CE keeps growing", description: "Still growing." });
   });
 
   it("puts up one toast and one dialog per level, however many times the plugin registered", async () => {
