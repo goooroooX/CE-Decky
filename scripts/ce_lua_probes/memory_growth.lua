@@ -30,7 +30,25 @@
 --   beside the `openProcess`;
 -- - `memscan_wide`: the same scan over every executable region of the target
 --   rather than its main module, which says whether what a scan keeps grows
---   with what it walks.
+--   with what it walks;
+-- - `reopen_name`: `openProcess` on the open process by its name rather than
+--   its PID, which is how a table's timer calls it;
+-- - `reopen_aa`: that reopen followed by the `aa_fail` switch. This is the pair
+--   that grows Cheat Engine by megabytes a time, where either alone costs
+--   kilobytes;
+-- - `reopen_procid` and `reopen_memscan`: the reopen followed by the
+--   other two things such a timer does, each on its own;
+-- - `table_tick`: one tick of the reported table's game check, verbatim: the
+--   `aa_fail` switch, `getProcessIDFromProcessName`, the reopen by name and
+--   the scan of the main module;
+-- - `tick_noreopen`: the same tick without the reopen, which is what that
+--   tick costs once the bridge declines a reopen of the attached process.
+--
+-- Before the first phase it also reports what `openProcess` returns when it is
+-- asked for the process already open, by PID and by name, and, once the idle
+-- phase is over, how many times Cheat Engine called the global
+-- `onOpenProcess` for those two calls. The bridge's no-op for that case has to
+-- answer what Cheat Engine answers.
 --
 -- `CE_LUA_PROBE_ARG` (the helper's `--probe-arg`) chooses the phases and how
 -- long each runs, as `<phase>,<phase>,...[@<seconds>]`; `idle` is always
@@ -57,7 +75,8 @@ local PHASES = {
 }
 local KNOWN = {
   aa_fail = true, aa_ok = true, procid = true, query = true, exec_local = true, reopen = true, memscan = true,
-  memscan_wide = true,
+  memscan_wide = true, reopen_name = true, reopen_aa = true, reopen_procid = true,
+  reopen_memscan = true, table_tick = true, tick_noreopen = true,
 }
 local ARG = os.getenv("CE_LUA_PROBE_ARG") or ""
 if ARG ~= "" then
@@ -70,7 +89,14 @@ if ARG ~= "" then
 end
 -- The slow operations run once a tick rather than five times: one of them can
 -- take longer than the tick, and the timer waits for it either way.
-local SLOW = { reopen = true, memscan = true, memscan_wide = true }
+local SLOW = {
+  reopen = true, memscan = true, memscan_wide = true, reopen_name = true, reopen_aa = true,
+  reopen_procid = true, reopen_memscan = true, table_tick = true, tick_noreopen = true,
+}
+-- The phases that scan the target's main module, and so need it resolved.
+local SCANS = {
+  memscan = true, memscan_wide = true, reopen_memscan = true, table_tick = true, tick_noreopen = true,
+}
 
 local lines = {}
 local function flush()
@@ -107,12 +133,32 @@ local OK_SCRIPT = [[
 ]]
 
 local failRecord, okRecord, valueRecord, localCall, targetPid, targetBase, targetSize
+-- `onOpenProcess` may be called after `openProcess` returns rather than inside
+-- it, so the counting hook stays and its count is read once the idle phase,
+-- which reopens nothing, has passed.
+reopenHookCalls = 0
 local stayedActive = 0
+
+local function failSwitch()
+  failRecord.Active = true
+  if failRecord.Active then stayedActive = stayedActive + 1; failRecord.Active = false end
+end
+
+-- `asTable` reads the result as the reported table does; `memscan` and
+-- `memscan_wide` never did, and stay as they were measured.
+local function scanModule(from, to, asTable)
+  local scan = createMemScan(false)
+  scan.setOnlyOneResult(true)
+  scan.firstScan(soExactValue, vtByteArray, rtRounded, "8B 41 1C 89 47 FC 90 90 90 CC", nil,
+    from, to, "+X-C", fsmNotAligned, nil, true, false, false, false)
+  scan.waitTillDone()
+  if asTable then scan.getOnlyResult() end
+  scan.destroy()
+end
 
 local function operate(name)
   if name == "aa_fail" then
-    failRecord.Active = true
-    if failRecord.Active then stayedActive = stayedActive + 1; failRecord.Active = false end
+    failSwitch()
   elseif name == "aa_ok" then
     okRecord.Active = true
     okRecord.Active = false
@@ -124,15 +170,26 @@ local function operate(name)
     executeCodeLocalEx(localCall)
   elseif name == "reopen" then
     openProcess(targetPid)
-  elseif name == "memscan" or name == "memscan_wide" then
-    local from, to = targetBase, targetBase + targetSize
-    if name == "memscan_wide" then from, to = 0, 0x7FFFFFFFFFFF end
-    local scan = createMemScan(false)
-    scan.setOnlyOneResult(true)
-    scan.firstScan(soExactValue, vtByteArray, rtRounded, "8B 41 1C 89 47 FC 90 90 90 CC", nil,
-      from, to, "+X-C", fsmNotAligned, nil, true, false, false, false)
-    scan.waitTillDone()
-    scan.destroy()
+  elseif name == "reopen_name" then
+    openProcess(TARGET)
+  elseif name == "reopen_aa" then
+    openProcess(TARGET)
+    failSwitch()
+  elseif name == "reopen_procid" then
+    openProcess(TARGET)
+    getProcessIDFromProcessName(TARGET)
+  elseif name == "reopen_memscan" then
+    openProcess(TARGET)
+    scanModule(targetBase, targetBase + targetSize, true)
+  elseif name == "table_tick" or name == "tick_noreopen" then
+    failSwitch()
+    getProcessIDFromProcessName(TARGET)
+    if name == "table_tick" then openProcess(TARGET) end
+    scanModule(targetBase, targetBase + targetSize, true)
+  elseif name == "memscan" then
+    scanModule(targetBase, targetBase + targetSize)
+  elseif name == "memscan_wide" then
+    scanModule(0, 0x7FFFFFFFFFFF)
   end
 end
 
@@ -148,6 +205,18 @@ local function setUp()
   targetPid = pid
   log("ce", "version", getCEVersion())
   log("target", "pid", pid, "opened", getOpenedProcessID())
+  -- What a reopen of the open process answers, which the bridge's no-op for it
+  -- must answer too, and whether it calls the table-facing hook.
+  local previousHook = onOpenProcess
+  onOpenProcess = function(...)
+    reopenHookCalls = reopenHookCalls + 1
+    if type(previousHook) == "function" then return previousHook(...) end
+  end
+  local byPid = table.pack(openProcess(pid))
+  local byName = table.pack(openProcess(TARGET))
+  log("reopen_return", "pid", byPid.n, type(byPid[1]), tostring(byPid[1]),
+    "name", byName.n, type(byName[1]), tostring(byName[1]), "opened", getOpenedProcessID())
+
   registerSymbol("ceProbeFlag", allocateMemory(1))
   local list = getAddressList()
   failRecord = list.createMemoryRecord()
@@ -167,7 +236,7 @@ local function setUp()
   -- Only a phase that needs one of these refuses to run without it.
   for _, phase in ipairs(PHASES) do
     if phase.name == "exec_local" and not localCall then return false end
-    if SLOW[phase.name] and phase.name ~= "reopen" and not (targetBase and targetSize) then return false end
+    if SCANS[phase.name] and not (targetBase and targetSize) then return false end
   end
   local listed = {}
   for _, phase in ipairs(PHASES) do listed[#listed + 1] = phase.name .. "=" .. phase.ms // 1000 .. "s" end
@@ -196,6 +265,7 @@ timer.OnTimer = function()
     if now - started >= phase.ms then
       log("end", phase.name, os.time(), operations, now - started)
       if phase.name == "aa_fail" then log("aa_fail", "stayed_active", stayedActive) end
+      if phase.name == "idle" then log("reopen_hook", "calls", reopenHookCalls) end
       index = index + 1
       if index > #PHASES then
         timer.Enabled = false
@@ -203,7 +273,7 @@ timer.OnTimer = function()
         closeCE()
         return
       end
-      operations, started = 0, getTickCount()
+      operations, started, stayedActive = 0, getTickCount(), 0
       log("phase", PHASES[index].name, os.time(), 0, 0)
     end
   end)
