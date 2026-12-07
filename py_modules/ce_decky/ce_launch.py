@@ -57,7 +57,7 @@ import stat
 import threading
 import time
 import uuid
-from typing import Any, Callable, Collection, Iterable, Sequence
+from typing import Any, Awaitable, Callable, Collection, Iterable, Sequence
 
 from . import ce_memory, poll_counters
 from .activity_log import log_activity, log_failure
@@ -2090,6 +2090,85 @@ def owned_descriptor_pids(
     return ("gone", ())
 
 
+# How long a memory measurement may confirm the processes a complete scan found
+# instead of walking the table again. The confirmation sees only those PIDs, so
+# a process Cheat Engine starts later is found by the next walk, at most this
+# long after it starts.
+OWNED_RESCAN_SECONDS = 10 * 60
+
+
+@dataclass(frozen=True)
+class OwnedProcesses:
+    """The processes one complete scan found carrying a descriptor identity.
+
+    Each by PID and start time, which is what defeats a PID handed to another
+    process, and when the scan ran, on the monotonic clock.
+    """
+
+    processes: tuple[tuple[int, int], ...]
+    scanned_at: float
+
+
+def owned_processes_after_scan(
+    pids: Iterable[int], *, proc_root: Path = Path("/proc"), now: float | None = None,
+) -> OwnedProcesses | None:
+    """What a later measurement may confirm instead of scanning, or None.
+
+    None when any process's start time cannot be read, so a measurement whose
+    scan cannot be pinned down simply scans again next time.
+    """
+    rows: list[tuple[int, int]] = []
+    for pid in pids:
+        start = _process_start_time(pid, proc_root)
+        if start is None:
+            return None
+        rows.append((pid, start))
+    if not rows:
+        return None
+    return OwnedProcesses(tuple(rows), time.monotonic() if now is None else now)
+
+
+def confirm_owned_processes(
+    known: OwnedProcesses,
+    descriptor_windows_path: str,
+    descriptor_sha256: str,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Whether every process a complete scan found still carries this identity.
+
+    Two reads of each process, its start time and its environment, then the
+    start time again, against a walk that reads every process on the machine.
+    Only `True` may stand in for the scan: it says those processes are still
+    Cheat Engine's, never that nothing else is, so it serves a measurement and
+    nothing that has to prove an absence. Any doubt is `False`, and the caller
+    walks the table.
+    """
+    if not known.processes or not descriptor_windows_path or not descriptor_sha256:
+        return False
+    digest = descriptor_sha256.lower()
+    for pid, start in known.processes:
+        if _process_start_time(pid, proc_root) != start:
+            return False
+        try:
+            raw = read_proc_bytes(proc_root / str(pid) / "environ", max_bytes=MAX_ENVIRON_BYTES)
+        except (OSError, ValueError):
+            return False
+        if not raw:
+            return False
+        environ = parse_environ(raw)
+        if (
+            environ.get("CE_DECKY_DESCRIPTOR") != descriptor_windows_path
+            or (environ.get("CE_DECKY_DESCRIPTOR_SHA256") or "").lower() != digest
+        ):
+            return False
+        # The PID may have been handed to another process between the reads;
+        # the same start time again means one process answered all three.
+        if _process_start_time(pid, proc_root) != start:
+            return False
+    return True
+
+
 def owned_descriptor_state(
     descriptor_windows_path: str,
     descriptor_sha256: str,
@@ -2418,6 +2497,13 @@ class CELaunchSupervisor:
         # `_memory_ended`. Keyed by session rather than AppID, so a second
         # launch in the same game is never mistaken for the first.
         self._memory_live: dict[str, dict[str, object]] = {}
+        # Where measurements read processes; a test points it elsewhere.
+        self._proc_root = Path("/proc")
+        # Told when a launch's Cheat Engine reaches a memory warning level, with
+        # the AppID, the session and what the level turned on. The service
+        # hands it on to the frontend, which may have no panel open.
+        # It answers whether the warning reached that channel.
+        self.memory_warning_sink: Callable[[dict[str, object]], Awaitable[bool]] | None = None
         self._memory_ended: collections.deque[dict[str, object]] = collections.deque(maxlen=MEMORY_ENDED_KEPT)
         # A stop CE Decky is making, by session, recorded before it signals
         # anything: how the launch will have ended and the machine as it was
@@ -4640,10 +4726,34 @@ class CELaunchSupervisor:
 
         def measure() -> tuple[str, dict[str, int] | None, dict[str, object] | None]:
             with poll_counters.timed(poll_counters.SUPERVISOR_CE_MEMORY):
-                state, pids = owned_descriptor_pids(
-                    descriptor_windows_path, descriptor_sha256,
-                    expected_executable=executable or None,
-                )
+                # The processes the last walk found, confirmed by a few reads
+                # each, until ten minutes have passed or one of them fails. A
+                # walk reads every process on the machine and cost about a
+                # tenth of a second of CPU a measurement on a Steam Deck. Only
+                # a walk ever answers `gone`, which a taken-over launch acts on.
+                with self._state_lock:
+                    known = entry.get("owned")
+                if (
+                    isinstance(known, OwnedProcesses)
+                    and time.monotonic() - known.scanned_at < OWNED_RESCAN_SECONDS
+                    and confirm_owned_processes(
+                        known, descriptor_windows_path, descriptor_sha256, proc_root=self._proc_root,
+                    )
+                ):
+                    state, pids = "matched", tuple(pid for pid, _ in known.processes)
+                else:
+                    with poll_counters.timed(poll_counters.SUPERVISOR_CE_MEMORY_SCAN):
+                        state, pids = owned_descriptor_pids(
+                            descriptor_windows_path, descriptor_sha256,
+                            proc_root=self._proc_root,
+                            expected_executable=executable or None,
+                        )
+                    found = (
+                        owned_processes_after_scan(pids, proc_root=self._proc_root)
+                        if state == "matched" else None
+                    )
+                    with self._state_lock:
+                        entry["owned"] = found
                 if state != "matched":
                     return state, None, None
                 process = ce_memory.process_memory(pids)
@@ -4664,6 +4774,9 @@ class CELaunchSupervisor:
                     app_id=entry["app_id"], session=session_id[:12], reason=reason,
                     window=entry["window"], **track.log_fields(time.time()),
                 )
+            reached = track.warning()
+            if reached is not None:
+                await self._announce_memory_warning(session_id, entry, reached)
             return state
         except Exception as exc:
             log_failure(
@@ -4672,6 +4785,35 @@ class CELaunchSupervisor:
                 app_id=entry["app_id"], session=session_id[:12],
             )
             return "unreadable"
+
+    async def _announce_memory_warning(
+        self, session_id: str, entry: dict[str, object], reached: dict[str, object],
+    ) -> None:
+        """Tell the frontend a warning level was reached, and log that it was.
+
+        The log line is what a report is read from afterwards: whether the user
+        was told, when, and on what figures, so it is written for every level
+        reached and says whether the frontend was handed it. Telling the
+        frontend is best effort and never reaches the supervisor loop.
+        """
+        payload = {"app_id": entry["app_id"], "session": session_id[:12], **reached}
+        delivered = False
+        sink = self.memory_warning_sink
+        if sink is not None:
+            try:
+                delivered = bool(await sink(payload))
+            except Exception as exc:  # noqa: BLE001 - a lost notice must not stop Cheat Engine
+                log_failure(
+                    self.logger, "ce_launch.memory_warning_undelivered", exc, expected=False,
+                    app_id=entry["app_id"], session=session_id[:12], memory_level=reached.get("level"),
+                )
+        log_activity(
+            self.logger, "warning", "ce_launch.memory_warning",
+            window=entry["window"], delivered=delivered,
+            memory_level=reached.get("level"),
+            # `level` is the logger's own argument, so the level goes above.
+            **{key: value for key, value in payload.items() if key not in {"at", "level"}},
+        )
 
     @staticmethod
     def _machine_now() -> dict[str, object] | None:

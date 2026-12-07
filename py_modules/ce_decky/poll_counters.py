@@ -58,6 +58,11 @@ SUPERVISOR_TARGET_IDENTITY = "supervisor.target_identity_check"
 #: It walks the process table to find the owned processes, so its cost belongs
 #: beside the other walks.
 SUPERVISOR_CE_MEMORY = "supervisor.ce_memory"
+#: The process-table walks inside those measurements. A measurement confirms the
+#: processes the last walk found and walks again only when that fails or ten
+#: minutes have passed, so this count against the one above is how often the
+#: cheap path held.
+SUPERVISOR_CE_MEMORY_SCAN = "supervisor.ce_memory_scan"
 
 PATHS = (
     RPC_CE_LAUNCH_CAPABILITY,
@@ -66,6 +71,7 @@ PATHS = (
     SUPERVISOR_BASELINE_CHECK,
     SUPERVISOR_TARGET_IDENTITY,
     SUPERVISOR_CE_MEMORY,
+    SUPERVISOR_CE_MEMORY_SCAN,
     PRIMITIVE_GAME_CONTAINER,
 )
 

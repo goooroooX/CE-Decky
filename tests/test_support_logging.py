@@ -245,6 +245,26 @@ def test_a_tables_reopens_are_logged_when_they_start_and_not_on_every_count(tmp_
     assert "table_reopens_passed=1" in changes[2] and "table_reopens_skipped=41" in changes[2]
 
 
+def test_a_memory_warning_reaches_the_frontend_with_whether_auto_load_is_on(tmp_path):
+    """What a restart gives back depends on Auto-load, and the dialog says which."""
+    import asyncio
+
+    service = _service(tmp_path)
+    sent: list[tuple[str, dict[str, object]]] = []
+
+    async def sink(event, payload):
+        sent.append((event, payload))
+
+    # Nothing is sent before the plugin has connected the channel.
+    assert asyncio.run(service._send_memory_warning({"app_id": 10, "level": "warning"})) is False
+    assert sent == []
+    service.event_sink = sink
+    assert asyncio.run(service._send_memory_warning({"app_id": 10, "level": "warning"})) is True
+    assert sent == [("ce_memory_warning", {"app_id": 10, "level": "warning", "autoload_enabled": None})]
+    # The supervisor hands its warnings to the service.
+    assert service.ce_launch.memory_warning_sink == service._send_memory_warning
+
+
 def test_the_log_names_the_cheats_a_startup_left_on(tmp_path: Path, caplog):
     """A report that cheats nobody chose were running needs which ones, and from which table."""
     from test_session_protocol import SCRIPT_SWITCH_CT

@@ -1,6 +1,6 @@
 import { isArchiveFilename } from "./tableImport";
 import type { GameSummary } from "./steam/client";
-import type { BlockedTable, BlockedTableCause, CELaunchCapability, ConfiguredValue, GameContainerObservation, GameExecutable, GameRunHolds, GameExecutableListing, LocalLibrary, PluginUpdateState, ProviderSearchSummary, ProviderSourceStatus, RuntimeEnvelope, RuntimeResult, SelfTestCheck, SelfTestResult, StartupPreference, TableControl, TableDerivation, TableInspection, TableScanCheck, TableStatus } from "./types";
+import type { BlockedTable, BlockedTableCause, CELaunchCapability, ConfiguredValue, GameContainerObservation, GameExecutable, GameRunHolds, GameExecutableListing, LocalLibrary, PluginUpdateState, ProviderSearchSummary, ProviderSourceStatus, RuntimeEnvelope, RuntimeResult, SelfTestCheck, StopQuiesce, SelfTestResult, StartupPreference, TableControl, TableDerivation, TableInspection, TableScanCheck, TableStatus } from "./types";
 
 // One 1280x800 Game Mode viewport fits roughly six compact record rows beside
 // the modal header, section/filter, pager and Apply/Cancel. Eight overflowed the
@@ -3670,4 +3670,27 @@ export function panelUpdateOffer(update: PluginUpdateState | null): string | nul
   // the latest check did not finish, and can still start the update from there.
   if (update.last_error) return null;
   return update.latest_version;
+}
+
+/**
+ * What a stop left changed in the game, as one sentence, or `null` for a clean one.
+ *
+ * The one outcome of a stop worth interrupting somebody for: a cheat that is
+ * still on in a game that has just lost the Cheat Engine which could have
+ * switched it off. Nothing later can undo it - the restore reads symbols
+ * belonging to a process that is gone - so restarting the game is the whole
+ * answer. Not knowing is the same news, and for the same reason: an answer
+ * that never came, an address list that could not be read, a bridge that went
+ * quiet while the game is still running. Every route that stops Cheat Engine
+ * says it in these words.
+ */
+export function stopLeftChangedNotice(quiesce: StopQuiesce | null | undefined): string | null {
+  const left = quiesce?.records_unsettled ?? [];
+  if (left.length > 0) {
+    return `${left.length === 1 ? "One cheat" : `${left.length} cheats`} could not be switched off before Cheat Engine stopped. Restart the game to clear what they changed.`;
+  }
+  if (quiesce?.cleanup_confirmed === false) {
+    return "Cheat Engine stopped before CE Decky could confirm your cheats were switched off. If anything is still changed in the game, restarting it clears that.";
+  }
+  return null;
 }

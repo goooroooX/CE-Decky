@@ -4484,7 +4484,10 @@ GIB_KIB = 1024 * 1024
 
 def _memory_supervisor(tmp_path: Path) -> CELaunchSupervisor:
     paths = PluginPaths.for_tests(tmp_path)
-    return CELaunchSupervisor(paths.user_home, paths.ce_root, paths.state_root, logging.getLogger("ce-memory"))
+    supervisor = CELaunchSupervisor(paths.user_home, paths.ce_root, paths.state_root, logging.getLogger("ce-memory"))
+    # Never the host's own processes: a measurement pins down what it found.
+    supervisor._proc_root = tmp_path / "proc"
+    return supervisor
 
 
 def _machine(available_percent: float) -> dict[str, object]:
@@ -5142,3 +5145,173 @@ def test_a_failed_recovered_stop_leaves_a_later_exit_its_own(tmp_path: Path, mon
     exits = _memory_lines(caplog, "exit")
     assert len(exits) == 1
     assert "ended=exited" in exits[0] and "requested=false" in exits[0] and "machine_read=after_proof" in exits[0]
+
+
+# -- A measurement confirms what the last walk found -----------------------
+
+
+def _owned_process(proc: Path, pid: int, start: int, *, digest: str = DIGEST) -> None:
+    directory = proc / str(pid)
+    if directory.exists():
+        for child in directory.iterdir():
+            child.unlink()
+        directory.rmdir()
+    _proc(proc, pid, {"CE_DECKY_DESCRIPTOR": DESCRIPTOR, "CE_DECKY_DESCRIPTOR_SHA256": digest})
+    # Fields counted from the last `)`: the state, eighteen more, then field 22.
+    (directory / "stat").write_text(f"{pid} (cheat engine) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
+
+
+def _counted_walks(monkeypatch) -> list[int]:
+    import ce_decky.ce_launch as module
+
+    walks: list[int] = []
+    real = module.owned_descriptor_pids
+
+    def counted(*args, **kwargs):
+        walks.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "owned_descriptor_pids", counted)
+    monkeypatch.setattr(module.ce_memory, "process_memory", lambda found: {
+        "rss_kib": GIB_KIB, "swap_kib": 0, "largest_rss_kib": GIB_KIB, "processes": len(found),
+    })
+    monkeypatch.setattr(module.ce_memory, "system_memory", lambda: _machine(60.0))
+    return walks
+
+
+def _sample(supervisor: CELaunchSupervisor) -> str:
+    return asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, ""))
+
+
+def test_a_measurement_confirms_the_processes_it_found_without_walking_the_table_again(tmp_path: Path, monkeypatch):
+    """A walk reads every process on the machine; the next measurement reads two."""
+    supervisor = _memory_supervisor(tmp_path)
+    proc = supervisor._proc_root
+    proc.mkdir()
+    _owned_process(proc, 901, 5000)
+    _owned_process(proc, 902, 5001)
+    _proc(proc, 903, {"SteamAppId": "220"})
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    walks = _counted_walks(monkeypatch)
+
+    assert [_sample(supervisor) for _ in range(4)] == ["matched"] * 4
+    assert len(walks) == 1
+    assert supervisor._memory_snapshot()["live"][0]["samples"] == 4
+
+
+def test_a_pid_handed_to_another_process_sends_the_measurement_back_to_a_walk(tmp_path: Path, monkeypatch):
+    supervisor = _memory_supervisor(tmp_path)
+    proc = supervisor._proc_root
+    proc.mkdir()
+    _owned_process(proc, 901, 5000)
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    walks = _counted_walks(monkeypatch)
+    assert _sample(supervisor) == "matched"
+
+    # Same number, another process: a new start time, and not ours.
+    _owned_process(proc, 901, 9000, digest="d" * 64)
+    assert _sample(supervisor) == "gone"
+    assert len(walks) == 2
+
+
+def test_a_process_whose_identity_changed_under_the_same_start_time_is_walked_again(tmp_path: Path, monkeypatch):
+    supervisor = _memory_supervisor(tmp_path)
+    proc = supervisor._proc_root
+    proc.mkdir()
+    _owned_process(proc, 901, 5000)
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    walks = _counted_walks(monkeypatch)
+    assert _sample(supervisor) == "matched"
+    _owned_process(proc, 901, 5000, digest="d" * 64)
+    assert _sample(supervisor) == "gone"
+    assert len(walks) == 2
+
+
+def test_only_a_walk_says_cheat_engine_is_gone(tmp_path: Path, monkeypatch):
+    """A taken-over launch ends on `gone`, so the cheap path may never say it."""
+    import ce_decky.ce_launch as module
+
+    supervisor = _memory_supervisor(tmp_path)
+    proc = supervisor._proc_root
+    proc.mkdir()
+    _owned_process(proc, 901, 5000)
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    walks = _counted_walks(monkeypatch)
+    assert _sample(supervisor) == "matched"
+
+    _owned_process(proc, 901, 5000)
+    (proc / "901" / "stat").unlink()
+    (proc / "901" / "environ").unlink()
+    (proc / "901").rmdir()
+    assert _sample(supervisor) == "gone"
+    assert len(walks) == 2
+
+    # And a walk that cannot be trusted keeps ownership rather than say gone.
+    monkeypatch.setattr(module, "owned_descriptor_pids", lambda *args, **kwargs: ("unreadable", ()))
+    assert _sample(supervisor) == "unreadable"
+
+
+def test_a_measurement_walks_the_table_again_after_ten_minutes(tmp_path: Path, monkeypatch):
+    """A process Cheat Engine starts later is found within that bound."""
+    import dataclasses
+
+    import ce_decky.ce_launch as module
+
+    supervisor = _memory_supervisor(tmp_path)
+    proc = supervisor._proc_root
+    proc.mkdir()
+    _owned_process(proc, 901, 5000)
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    walks = _counted_walks(monkeypatch)
+    assert _sample(supervisor) == "matched"
+    _owned_process(proc, 904, 7000)
+    assert _sample(supervisor) == "matched"
+    assert len(walks) == 1
+
+    entry = supervisor._memory_live[SESSION]
+    known = entry["owned"]
+    entry["owned"] = dataclasses.replace(known, scanned_at=known.scanned_at - module.OWNED_RESCAN_SECONDS - 1)
+    assert _sample(supervisor) == "matched"
+    assert len(walks) == 2
+    assert [pid for pid, _ in supervisor._memory_live[SESSION]["owned"].processes] == [901, 904]
+
+
+def test_a_memory_warning_is_logged_and_handed_on_once(tmp_path: Path, monkeypatch, caplog):
+    supervisor = _memory_supervisor(tmp_path)
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    _fake_measurement(monkeypatch, 3 * GIB_KIB)
+    reached = {"level": "warning", "at": 1.0, "ce_mib": 3072, "grown_mib": 2048, "minutes_left": 30}
+    answers = [reached, None]
+    supervisor._memory_live[SESSION]["track"].warning = lambda: answers.pop(0)
+    sent: list[dict[str, object]] = []
+
+    async def sink(payload):
+        sent.append(payload)
+        return True
+
+    supervisor.memory_warning_sink = sink
+    with caplog.at_level(logging.INFO, logger="ce-memory"):
+        assert asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, "")) == "matched"
+        assert asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, "")) == "matched"
+    assert sent == [{"app_id": 220, "session": SESSION[:12], **reached}]
+    lines = [record.getMessage() for record in caplog.records if "event=ce_launch.memory_warning " in record.getMessage()]
+    assert len(lines) == 1
+    assert "memory_level=warning" in lines[0] and "delivered=true" in lines[0] and "minutes_left=30" in lines[0]
+
+
+def test_a_memory_warning_that_cannot_be_delivered_never_stops_the_measurement(tmp_path: Path, monkeypatch, caplog):
+    supervisor = _memory_supervisor(tmp_path)
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    _fake_measurement(monkeypatch, 3 * GIB_KIB)
+    supervisor._memory_live[SESSION]["track"].warning = lambda: {"level": "critical", "at": 1.0}
+
+    async def broken(payload):
+        raise ConnectionError("Decky's socket is gone")
+
+    supervisor.memory_warning_sink = broken
+    with caplog.at_level(logging.INFO, logger="ce-memory"):
+        assert asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, "")) == "matched"
+    assert any("ce_launch.memory_warning_undelivered" in record.getMessage() for record in caplog.records)
+    # The level is still on record, as reached and not handed on.
+    told = [record.getMessage() for record in caplog.records if "event=ce_launch.memory_warning " in record.getMessage()]
+    assert len(told) == 1 and "delivered=false" in told[0] and "memory_level=critical" in told[0]

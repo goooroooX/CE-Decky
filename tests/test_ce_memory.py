@@ -180,3 +180,73 @@ def test_log_fields_are_the_last_measurement_and_exit_fields_only_the_exit_readi
     # A launch that was never measured says so rather than reporting zeroes.
     empty = MemoryTrack().log_fields(130.0)
     assert empty["rss_mib"] is None and empty["peak_rss_mib"] is None and empty["last_sample_age_s"] is None
+
+
+# -- Telling the user Cheat Engine is using up the device ------------------
+
+MIB = 1024
+# A reported session, as its support bundle logged it: seconds after the first
+# running measurement, Cheat Engine's resident MiB, the device's available MiB.
+# The device held 14,798 MiB. Cheat Engine closed by itself 4,694 s in.
+REPORTED_TOTAL_MIB = 14798
+REPORTED_SESSION = [
+    (0, 205, 9676), (91, 521, 9405), (273, 1099, 8767), (425, 1608, 8254), (577, 2069, 7768),
+    (729, 2562, 7257), (881, 3106, 6765), (1064, 3602, 6346), (1246, 4174, 5748), (1398, 4672, 5250),
+    (1519, 5127, 4753), (1671, 5634, 4214), (1853, 6227, 3611), (2005, 6665, 3163), (2188, 7183, 2542),
+    (2340, 7728, 2024), (2491, 8277, 1626), (2552, 8483, 1478), (2643, 8747, 1243), (2826, 9251, 726),
+]
+
+
+def _replay(series, *, total_mib: int = REPORTED_TOTAL_MIB, swap_mib=lambda at: 0):
+    track = MemoryTrack()
+    said = []
+    for at, rss_mib, available_mib in series:
+        process = {"rss_kib": rss_mib * MIB, "swap_kib": swap_mib(at) * MIB, "largest_rss_kib": rss_mib * MIB, "processes": 3}
+        system = {"mem_total_kib": total_mib * MIB, "mem_available_kib": available_mib * MIB}
+        track.observe(process, system, float(at))
+        reached = track.warning()
+        if reached is not None:
+            said.append((at, reached))
+    return track, said
+
+
+def test_the_reported_session_is_warned_an_hour_before_cheat_engine_closed():
+    track, said = _replay(REPORTED_SESSION)
+    assert [(at, item["level"]) for at, item in said] == [(729, "warning"), (2552, "critical")]
+    warning = said[0][1]
+    # What the dialog says: how big, how fast, how much is left, how long.
+    assert warning["ce_mib"] == 2562 and warning["grown_mib"] == 2357
+    assert 11000 < warning["rate_mib_per_hour"] < 12000
+    assert warning["available_mib"] == 7257
+    assert 30 <= warning["minutes_left"] <= 40
+    assert [item["level"] for item in track.public()["warnings"]] == ["warning", "critical"]
+
+
+def test_no_warning_before_cheat_engine_has_run_ten_minutes_since_it_settled():
+    track, said = _replay(REPORTED_SESSION[:5])
+    assert said == []
+
+
+def test_a_game_filling_the_device_is_not_blamed_on_a_flat_cheat_engine():
+    flat = [(at, 400, available) for at, _, available in REPORTED_SESSION]
+    assert _replay(flat)[1] == []
+
+
+def test_a_slow_leak_is_not_a_warning_while_the_device_is_comfortable():
+    # Half a GiB an hour for four hours, with most of the device free.
+    series = [(minute * 60, 300 + minute * 512 // 60, 11000) for minute in range(0, 241, 1)]
+    assert _replay(series)[1] == []
+
+
+def test_growth_pushed_into_swap_still_counts():
+    """Short of memory, the kernel swaps Cheat Engine out and its resident size falls."""
+    series = [(at, min(rss, 3000), available) for at, rss, available in REPORTED_SESSION]
+    _, said = _replay(series, swap_mib=lambda at: max(0, dict((a, r) for a, r, _ in REPORTED_SESSION)[at] - 3000))
+    assert [item["level"] for _, item in said] == ["warning", "critical"]
+
+
+def test_critical_first_is_said_once_and_no_warning_follows_it():
+    # Already short when the growth condition is first met.
+    series = [(at, 205 + at * 3, 1000) for at in range(0, 1500, 30)]
+    _, said = _replay(series, total_mib=16000)
+    assert [item["level"] for _, item in said] == ["critical"]

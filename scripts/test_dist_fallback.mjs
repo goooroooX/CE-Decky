@@ -6,6 +6,11 @@ globalThis.window = {
     connect: () => ({
       _version: 2,
       callable: (name) => async () => ({ name }),
+      // The loader's own event channel, which the plugin factory listens on
+      // for the backend's memory warning (decky-loader v3.3.1,
+      // `frontend/src/plugin-loader.tsx`, `initPluginBackendAPI`).
+      addEventListener: (event, listener) => listener,
+      removeEventListener() {},
       openFilePicker: async () => ({}),
       toaster: { toast() {} },
     }),

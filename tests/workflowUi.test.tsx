@@ -89,6 +89,7 @@ vi.mock("@decky/api", async () => {
   const { useSyncExternalStore } = await import("react");
   return {
     FileSelectionType: { FILE: 0 }, definePlugin: (factory: any) => factory, openFilePicker: decky.openFilePicker, toaster: { toast: decky.toast },
+    addEventListener: (_event: string, listener: unknown) => listener, removeEventListener: () => undefined,
     useQuickAccessVisible: () => useSyncExternalStore(
       (onChange: () => void) => { quickAccess.listeners.add(onChange); return () => { quickAccess.listeners.delete(onChange); }; },
       () => quickAccess.visible,

@@ -212,6 +212,15 @@ interface Props {
   /** A launch that has started and is still waiting for the resident bridge. */
   launchPending: boolean;
   onStopCE: () => void;
+  /**
+   * The memory warning that still stands for this game's Cheat Engine, in words.
+   *
+   * The same one the backend announced with a toast and a dialog while the
+   * panel was closed, drawn here for as long as that Cheat Engine runs, and
+   * its press opens the same dialog again.
+   */
+  memoryWarning?: { label: string; description: string } | null;
+  onMemoryWarning?: () => void;
   /** Why no table may be started in this game until it is restarted, where the backend holds it. */
   dirtyRunNotice?: string | null;
   onClearDirtyRun?: () => void;
@@ -297,6 +306,8 @@ export function HomePanel(props: Props) {
     ceIdentityBlockedReason,
     launchPending,
     onStopCE,
+    memoryWarning = null,
+    onMemoryWarning = () => undefined,
     dirtyRunNotice = null,
     onClearDirtyRun = () => undefined,
     onAdvanced,
@@ -587,6 +598,17 @@ export function HomePanel(props: Props) {
             trailing={launchPending ? <Spinner style={{ width: 14, height: 14 }} /> : undefined}
           />
         </PanelSectionRow>
+        {memoryWarning && (
+          <PanelSectionRow>
+            <PanelRow
+              testId="memory-warning"
+              truncate
+              label={memoryWarning.label}
+              description={memoryWarning.description}
+              actions={<SmallButton onClick={traceUiAction("home_panel.memory_warning", onMemoryWarning, { app_id: game?.appId, table_sha: table?.sha256 })}>What to do</SmallButton>}
+            />
+          </PanelSectionRow>
+        )}
         {/* Pinning promotes a control onto this panel so the cheats a user
             actually uses are one press away instead of behind the picker. */}
         {pinnedRows.map((row) => (

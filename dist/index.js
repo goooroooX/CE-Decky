@@ -997,6 +997,8 @@ if (api._version != API_VERSION) {
     console.warn(`[@decky/api] Requested API version ${API_VERSION} but the running loader only supports version ${api._version}. Some features may not work.`);
 }
 const callable = api.callable;
+const addEventListener = api.addEventListener;
+const removeEventListener = api.removeEventListener;
 const toaster = api.toaster;
 const openFilePicker = api.openFilePicker;
 const useQuickAccessVisible = api.useQuickAccessVisible;
@@ -6525,6 +6527,28 @@ function panelUpdateOffer(update) {
         return null;
     return update.latest_version;
 }
+/**
+ * What a stop left changed in the game, as one sentence, or `null` for a clean one.
+ *
+ * The one outcome of a stop worth interrupting somebody for: a cheat that is
+ * still on in a game that has just lost the Cheat Engine which could have
+ * switched it off. Nothing later can undo it - the restore reads symbols
+ * belonging to a process that is gone - so restarting the game is the whole
+ * answer. Not knowing is the same news, and for the same reason: an answer
+ * that never came, an address list that could not be read, a bridge that went
+ * quiet while the game is still running. Every route that stops Cheat Engine
+ * says it in these words.
+ */
+function stopLeftChangedNotice(quiesce) {
+    const left = quiesce?.records_unsettled ?? [];
+    if (left.length > 0) {
+        return `${left.length === 1 ? "One cheat" : `${left.length} cheats`} could not be switched off before Cheat Engine stopped. Restart the game to clear what they changed.`;
+    }
+    if (quiesce?.cleanup_confirmed === false) {
+        return "Cheat Engine stopped before CE Decky could confirm your cheats were switched off. If anything is still changed in the game, restarting it clears that.";
+    }
+    return null;
+}
 
 /**
  * How many refused status reads in a row are allowed before this window gives
@@ -10215,7 +10239,7 @@ const activeCheatNameStyle = { display: "block", minWidth: 0, color: "#8ddc75" }
  * must be reachable without scrolling the quick-access column.
  */
 function HomePanel(props) {
-    const { pluginVersion, updateVersion, onUpdate, mascotVisible, updateRunning, ceReady, ceStatusText, installAvailable, installBusy, managedCancelling = false, setupPending, setupStatusError, onRetrySetupStatus, installOperation, ceSource, ceSha256, onInstall, onCancelInstall, reinstallLabel, onReinstall, game, appDetails, runningDetectionAvailable, runningGameCount, selectedGameRunning = false, targetProcess, targetNotRunning = null, onChooseGame, table, tableSource, onSearchTable, searchButtonRef, preferSearchFocus = false, selectedTableMissing = null, tableMarkedNotWorking = null, tableEvidence, tableBlocked = null, onOpenImportedTables, runtimeReady, runtimeText, runtimeTextComplete, runtimeLabel, liveControlsUnavailable, tableLoadFailed, liveSnapshotError, startRuntimeAvailable, startRuntimeBlockedReason, onStartRuntime, activeCheatLabels, activeCheatSnapshotReady, activeScriptCount, pinnedCount, pinnedMissing = 0, pinnedRows, pinnedBusyRecordId, onTogglePinnedCheat, onChooseCheats, onDisableAllCheats, autoloadEnabled, autoloadBlockedReason, autoloadWaitSeconds = null, onAutoloadChange, ceRunning, ceIdentityBlockedReason, launchPending, onStopCE, dirtyRunNotice = null, onClearDirtyRun = () => undefined, onAdvanced, busy, error, } = props;
+    const { pluginVersion, updateVersion, onUpdate, mascotVisible, updateRunning, ceReady, ceStatusText, installAvailable, installBusy, managedCancelling = false, setupPending, setupStatusError, onRetrySetupStatus, installOperation, ceSource, ceSha256, onInstall, onCancelInstall, reinstallLabel, onReinstall, game, appDetails, runningDetectionAvailable, runningGameCount, selectedGameRunning = false, targetProcess, targetNotRunning = null, onChooseGame, table, tableSource, onSearchTable, searchButtonRef, preferSearchFocus = false, selectedTableMissing = null, tableMarkedNotWorking = null, tableEvidence, tableBlocked = null, onOpenImportedTables, runtimeReady, runtimeText, runtimeTextComplete, runtimeLabel, liveControlsUnavailable, tableLoadFailed, liveSnapshotError, startRuntimeAvailable, startRuntimeBlockedReason, onStartRuntime, activeCheatLabels, activeCheatSnapshotReady, activeScriptCount, pinnedCount, pinnedMissing = 0, pinnedRows, pinnedBusyRecordId, onTogglePinnedCheat, onChooseCheats, onDisableAllCheats, autoloadEnabled, autoloadBlockedReason, autoloadWaitSeconds = null, onAutoloadChange, ceRunning, ceIdentityBlockedReason, launchPending, onStopCE, memoryWarning = null, onMemoryWarning = () => undefined, dirtyRunNotice = null, onClearDirtyRun = () => undefined, onAdvanced, busy, error, } = props;
     const workflowBlocked = busy || setupPending || updateRunning;
     const searchDisabled = workflowBlocked || !game;
     // See `preferSearchFocus`: the mount decides, and nothing after it does.
@@ -10288,7 +10312,7 @@ function HomePanel(props) {
                                 ? `${tableSource} · ${table.sha256.slice(0, 8)}${tableMarkedNotWorking ? " · marked as not working" : ""}`
                                 : selectedTableMissing ?? "Search online, or open one this device already has", leadingMark: table ? SP_JSX.jsx(CompatibilityMark, { evidence: tableEvidence, blocked: tableBlocked }) : undefined, actions: (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { ref: searchButtonRef, style: CONTENTS_ONLY, children: SP_JSX.jsx(SmallButton, { preferredFocus: openOnSearch, disabled: searchDisabled, onClick: traceUiAction("home_panel.search", onSearchTable, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Search" }) }), SP_JSX.jsx(SmallButton, { disabled: workflowBlocked, onClick: traceUiAction("home_panel.manage", onOpenImportedTables, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Manage" })] })) }) })] }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(SectionHeading, { children: "Cheats" }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { testId: "runtime-row", truncate: true, tone: "header", status: runtimeRowStatus, label: launchPending ? "Starting Cheat Engine" : tableLoadFailed ? runtimeLabel ?? "Table not loaded" : !runtimeReady ? "Not connected" : activeCheatSnapshotReady ? activeCheatSummary : "Connected", description: launchPending
                                 ? "Loading the table and waiting for Cheat Engine to answer, usually within fifteen seconds on a handheld. Cancel CE launch below stops it."
-                                : runtimeHint?.text ?? runtimeText, trailing: launchPending ? SP_JSX.jsx(DFL.Spinner, { style: { width: 14, height: 14 } }) : undefined }) }), pinnedRows.map((row) => (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(CheatRow, { variant: "panel", testId: `pinned-cheat-${row.recordId}`, label: row.label, summary: row.summary, active: row.active, disabled: workflowBlocked || pinnedBusyRecordId !== null, highlighted: pinnedBusyRecordId === row.recordId, onActiveChange: traceUiAction("home_panel.toggle_cheat", (active) => onTogglePinnedCheat(row.recordId, active), (active) => ({ app_id: game?.appId, table_sha: table?.sha256, record_id: row.recordId, active })) }) }, row.recordId))), pinnedCount > 0 && pinnedRows.length === 0 && !(runtimeReady && activeCheatSnapshotReady) && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, testId: "pinned-status", label: "Pinned controls", truncate: true, description: `${pinnedCount} pinned; connect Cheat Engine to use them here.` }) })), runtimeReady && activeCheatSnapshotReady && pinnedMissing > 0 && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, testId: "pinned-status", label: "Pinned controls", truncate: true, description: `${pinnedMissing} pinned not found in the running table.` }) })), pinnedCount === 0 && activeCheatLabels.length > 0 && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, testId: "active-cheats", label: (SP_JSX.jsxs("span", { style: activeCheatListStyle, children: [activeCheatLabels.slice(0, ACTIVE_CHEATS_SHOWN).map((label, index) => (SP_JSX.jsx("span", { style: activeCheatNameStyle, children: SP_JSX.jsx(OneLine, { children: label }) }, `${index}:${label}`))), activeCheatLabels.length > ACTIVE_CHEATS_SHOWN && SP_JSX.jsx(OneLine, { children: `+${activeCheatLabels.length - ACTIVE_CHEATS_SHOWN} more` })] })) }) })), table && targetNotRunning && !startBlockedRowShown && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, testId: "panel-target-not-running", label: `${targetProcess} is not running in this game`, description: `This game is running ${targetNotRunning.join(", ")}. Cheat Engine attaches to one exact program, so set the target under Advanced before starting it.` }) })), table && !runtimeReady && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: workflowBlocked || !startRuntimeAvailable, onClick: traceUiAction("home_panel.load_table_start_ce", () => onStartRuntime(), { app_id: game?.appId, table_sha: table?.sha256 }), children: "Load table & start CE" }) }), !launchPending && !startRuntimeAvailable && startRuntimeBlockedReason && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, label: "Cannot start yet", description: startRuntimeBlockedReason }) }))] })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: workflowBlocked || !table, onClick: traceUiAction("home_panel.configure_cheats", () => onChooseCheats(), { app_id: game?.appId, table_sha: table?.sha256 }), children: "Configure cheats" }) }), error && SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { testId: "panel-error", label: "Attention", description: error }) }), dirtyRunNotice && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { testId: "dirty-run", truncate: true, label: "Restart the game first", description: dirtyRunNotice, actions: SP_JSX.jsx(SmallButton, { disabled: busy, onClick: traceUiAction("home_panel.clear_dirty_run", onClearDirtyRun, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Clear" }) }) })), SP_JSX.jsxs(ActionRow, { testId: "panel-actions", navEntryPreferPosition: DFL.NavEntryPositionPreferences.PREFERRED_CHILD, children: [SP_JSX.jsx(SmallButton, { grow: true, preferredFocus: !openOnSearch, disabled: workflowBlocked, onClick: traceUiAction("home_panel.advanced", onAdvanced, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Advanced\u2026" }), SP_JSX.jsx(SmallButton, { disabled: workflowBlocked || !runtimeReady || !activeCheatSnapshotReady, onClick: traceUiAction("home_panel.disable_all", onDisableAllCheats, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Disable all" }), launchPending
+                                : runtimeHint?.text ?? runtimeText, trailing: launchPending ? SP_JSX.jsx(DFL.Spinner, { style: { width: 14, height: 14 } }) : undefined }) }), memoryWarning && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { testId: "memory-warning", truncate: true, label: memoryWarning.label, description: memoryWarning.description, actions: SP_JSX.jsx(SmallButton, { onClick: traceUiAction("home_panel.memory_warning", onMemoryWarning, { app_id: game?.appId, table_sha: table?.sha256 }), children: "What to do" }) }) })), pinnedRows.map((row) => (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(CheatRow, { variant: "panel", testId: `pinned-cheat-${row.recordId}`, label: row.label, summary: row.summary, active: row.active, disabled: workflowBlocked || pinnedBusyRecordId !== null, highlighted: pinnedBusyRecordId === row.recordId, onActiveChange: traceUiAction("home_panel.toggle_cheat", (active) => onTogglePinnedCheat(row.recordId, active), (active) => ({ app_id: game?.appId, table_sha: table?.sha256, record_id: row.recordId, active })) }) }, row.recordId))), pinnedCount > 0 && pinnedRows.length === 0 && !(runtimeReady && activeCheatSnapshotReady) && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, testId: "pinned-status", label: "Pinned controls", truncate: true, description: `${pinnedCount} pinned; connect Cheat Engine to use them here.` }) })), runtimeReady && activeCheatSnapshotReady && pinnedMissing > 0 && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, testId: "pinned-status", label: "Pinned controls", truncate: true, description: `${pinnedMissing} pinned not found in the running table.` }) })), pinnedCount === 0 && activeCheatLabels.length > 0 && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, testId: "active-cheats", label: (SP_JSX.jsxs("span", { style: activeCheatListStyle, children: [activeCheatLabels.slice(0, ACTIVE_CHEATS_SHOWN).map((label, index) => (SP_JSX.jsx("span", { style: activeCheatNameStyle, children: SP_JSX.jsx(OneLine, { children: label }) }, `${index}:${label}`))), activeCheatLabels.length > ACTIVE_CHEATS_SHOWN && SP_JSX.jsx(OneLine, { children: `+${activeCheatLabels.length - ACTIVE_CHEATS_SHOWN} more` })] })) }) })), table && targetNotRunning && !startBlockedRowShown && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, testId: "panel-target-not-running", label: `${targetProcess} is not running in this game`, description: `This game is running ${targetNotRunning.join(", ")}. Cheat Engine attaches to one exact program, so set the target under Advanced before starting it.` }) })), table && !runtimeReady && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: workflowBlocked || !startRuntimeAvailable, onClick: traceUiAction("home_panel.load_table_start_ce", () => onStartRuntime(), { app_id: game?.appId, table_sha: table?.sha256 }), children: "Load table & start CE" }) }), !launchPending && !startRuntimeAvailable && startRuntimeBlockedReason && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { status: true, label: "Cannot start yet", description: startRuntimeBlockedReason }) }))] })), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ButtonItem, { layout: "below", disabled: workflowBlocked || !table, onClick: traceUiAction("home_panel.configure_cheats", () => onChooseCheats(), { app_id: game?.appId, table_sha: table?.sha256 }), children: "Configure cheats" }) }), error && SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { testId: "panel-error", label: "Attention", description: error }) }), dirtyRunNotice && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { testId: "dirty-run", truncate: true, label: "Restart the game first", description: dirtyRunNotice, actions: SP_JSX.jsx(SmallButton, { disabled: busy, onClick: traceUiAction("home_panel.clear_dirty_run", onClearDirtyRun, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Clear" }) }) })), SP_JSX.jsxs(ActionRow, { testId: "panel-actions", navEntryPreferPosition: DFL.NavEntryPositionPreferences.PREFERRED_CHILD, children: [SP_JSX.jsx(SmallButton, { grow: true, preferredFocus: !openOnSearch, disabled: workflowBlocked, onClick: traceUiAction("home_panel.advanced", onAdvanced, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Advanced\u2026" }), SP_JSX.jsx(SmallButton, { disabled: workflowBlocked || !runtimeReady || !activeCheatSnapshotReady, onClick: traceUiAction("home_panel.disable_all", onDisableAllCheats, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Disable all" }), launchPending
                                 ? SP_JSX.jsx(SmallButton, { onClick: traceUiAction("home_panel.cancel_ce_launch", onStopCE, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Cancel CE launch" })
                                 : ceRunning && SP_JSX.jsx(SmallButton, { disabled: workflowBlocked, onClick: traceUiAction("home_panel.stop_ce", onStopCE, { app_id: game?.appId, table_sha: table?.sha256 }), children: "Stop CE" })] })] }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(SectionHeading, { children: "Auto-load" }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(SwitchBox, { name: "Auto-load", checked: autoloadEnabled, disabled: autoloadToggleDisabled, testId: "autoload-row", style: CONTENTS_ONLY, children: SP_JSX.jsx(DFL.ToggleField, { label: "Load last table & cheats", description: autoloadBlockedReason
                                     ?? (autoloadWaitSeconds !== null && autoloadEnabled
@@ -14735,6 +14759,366 @@ function subscribeAuthorityChanged(listener) {
 }
 
 /**
+ * The warning that Cheat Engine itself is what is eating the device.
+ *
+ * The backend decides it from its own memory samples and says it once per
+ * level per launch, through Decky's event channel, because the panel is
+ * usually closed while a game is being played and polling for something that
+ * almost never happens would cost an RPC every few seconds for nothing. So
+ * this lives beside the support log flush rather than inside the panel: a
+ * Steam toast, which Game Mode draws over the running game, and a dialog,
+ * which stays until it is answered because a toast slides away before it is
+ * read on a handheld.
+ *
+ * Nothing is done for the user. The dialog offers the remedy - restarting
+ * Cheat Engine gives back what it holds while the game keeps running - and
+ * the user chooses it.
+ */
+const MEMORY_WARNING_EVENT = "ce_memory_warning";
+/** How long the toast stays, in milliseconds. */
+const TOAST_DURATION_MS = 30000;
+/** The panel's own launch deadline, so a restart from here waits no less. */
+const LAUNCH_DEADLINE_MS = 330000;
+const LAUNCH_POLL_INTERVAL_MS = 700;
+const LAUNCH_POLL_TIMEOUT_MS$1 = 10000;
+const measured = (value) => (typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null);
+/** The event's payload as this frontend reads it, or `null` for one it cannot. */
+function parseMemoryWarning(value) {
+    if (typeof value !== "object" || value === null)
+        return null;
+    const item = value;
+    if (item.level !== "warning" && item.level !== "critical")
+        return null;
+    if (typeof item.app_id !== "number" || !Number.isSafeInteger(item.app_id) || item.app_id <= 0)
+        return null;
+    if (typeof item.session !== "string" || item.session.length === 0)
+        return null;
+    return {
+        level: item.level,
+        app_id: item.app_id,
+        session: item.session,
+        ce_mib: measured(item.ce_mib),
+        grown_mib: measured(item.grown_mib),
+        rate_mib_per_hour: measured(item.rate_mib_per_hour),
+        available_mib: measured(item.available_mib),
+        total_mib: measured(item.total_mib),
+        minutes_left: measured(item.minutes_left),
+        autoload_enabled: typeof item.autoload_enabled === "boolean" ? item.autoload_enabled : null,
+    };
+}
+/**
+ * The warning that still stands for this game, read from the launch capability.
+ *
+ * What a panel opened after the event, or a frontend that restarted and
+ * missed it, shows. Only a live launch carries one, so it goes away with the
+ * Cheat Engine it was about.
+ */
+function standingMemoryWarning(capability, appId, autoloadEnabled) {
+    if (appId === null || appId === undefined)
+        return null;
+    for (const live of capability?.memory?.live ?? []) {
+        if (live.app_id !== appId)
+            continue;
+        const levels = (live.warnings ?? []).filter((item) => item.level === "warning" || item.level === "critical");
+        const last = levels[levels.length - 1];
+        if (!last)
+            continue;
+        return parseMemoryWarning({ ...last, app_id: appId, session: live.session, autoload_enabled: autoloadEnabled });
+    }
+    return null;
+}
+/** A size in the units a person reads, from MiB. */
+function memoryAmount(mib) {
+    if (mib === null)
+        return null;
+    return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GB` : `${Math.round(mib)} MB`;
+}
+function timeLeft(minutes) {
+    if (minutes < 2)
+        return "a minute";
+    if (minutes < 90)
+        return `${Math.round(minutes)} minutes`;
+    return `${Math.round(minutes / 60)} hours`;
+}
+/** What is happening, in one line. */
+function memoryWarningHeadline(warning) {
+    const size = memoryAmount(warning.ce_mib);
+    return size ? `Cheat Engine is using ${size} and still growing` : "Cheat Engine keeps using more memory";
+}
+/** How fast, how much is left, and what running out does. */
+function memoryWarningDetail(warning) {
+    const sentences = [];
+    const grown = memoryAmount(warning.grown_mib);
+    const rate = memoryAmount(warning.rate_mib_per_hour);
+    if (grown)
+        sentences.push(`It has grown by ${grown} since the table loaded${rate ? `, about ${rate} an hour` : ""}.`);
+    const left = memoryAmount(warning.available_mib);
+    const total = memoryAmount(warning.total_mib);
+    if (left) {
+        const runsOut = warning.minutes_left !== null ? `, which at this rate runs out in about ${timeLeft(warning.minutes_left)}` : "";
+        sentences.push(`The device has ${left}${total ? ` of ${total}` : ""} left${runsOut}.`);
+    }
+    sentences.push("When it runs out, the game can be closed or the device can stop responding.");
+    return sentences.join(" ");
+}
+/** What a restart gives back, and whether the cheats come with it. */
+function memoryWarningRemedy(warning) {
+    const restart = "Restarting Cheat Engine gives that memory back, and the game keeps running.";
+    const cheats = warning.autoload_enabled === true
+        ? " It switches back on the cheats Load last table & cheats remembers."
+        : warning.autoload_enabled === false
+            ? " Load last table & cheats is off for this game, so the cheats you had on stay off until you switch them on again."
+            : "";
+    return `${restart}${cheats} Stopping it switches your cheats off and leaves the game running without it.`;
+}
+/** The toast: short enough to be read before it slides away. */
+function memoryWarningToast(warning) {
+    const rate = memoryAmount(warning.rate_mib_per_hour);
+    const left = memoryAmount(warning.available_mib);
+    return `${memoryWarningHeadline(warning)}${rate ? `, about ${rate} an hour` : ""}.`
+        + `${left ? ` ${left} of memory left.` : ""} Select this to see what to do.`;
+}
+function warningFields(warning) {
+    return {
+        app_id: warning.app_id, session: warning.session, level: warning.level,
+        ce_mib: warning.ce_mib, rate_mib_per_hour: warning.rate_mib_per_hour,
+        available_mib: warning.available_mib, minutes_left: warning.minutes_left,
+        autoload_enabled: warning.autoload_enabled,
+    };
+}
+function MemoryWarningModal({ warning, onRestart, onStop, onClose }) {
+    useUiSurface("MemoryWarningModal");
+    const fields = { app_id: warning.app_id, level: warning.level };
+    return (SP_JSX.jsx(DFL.ModalRoot, { onCancel: traceUiAction("memory_warning_modal.on_close", onClose, fields), children: SP_JSX.jsxs(DFL.Focusable, { style: { minWidth: 440, maxWidth: 680 }, children: [SP_JSX.jsx(DensePanel, { children: SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(SectionHeading, { children: warning.level === "critical" ? "The device is running out of memory" : "Cheat Engine keeps using more memory" }), SP_JSX.jsx(PanelRow, { tone: "header", testId: "memory-warning-dialog", label: memoryWarningHeadline(warning), description: memoryWarningDetail(warning) }), SP_JSX.jsx(PanelRow, { testId: "memory-warning-remedy", label: "What to do", description: memoryWarningRemedy(warning) })] }) }), SP_JSX.jsxs(ModalActions, { children: [SP_JSX.jsx(DFL.DialogButton, { style: modalActionStyle, preferredFocus: true, onClick: traceUiAction("memory_warning_modal.restart", onRestart, fields), children: "Restart Cheat Engine" }), SP_JSX.jsx(DFL.DialogButton, { style: modalActionStyle, onClick: traceUiAction("memory_warning_modal.stop", onStop, fields), children: "Stop Cheat Engine" }), SP_JSX.jsx(DFL.DialogButton, { style: modalActionStyle, onClick: traceUiAction("memory_warning_modal.keep_running", onClose, fields), children: "Keep running" })] })] }) }));
+}
+const changeListeners = new Set();
+/** Hear that a game's Cheat Engine or its warning changed, until the returned function is called. */
+function subscribeMemoryWarningChanges(listener) {
+    changeListeners.add(listener);
+    return () => { changeListeners.delete(listener); };
+}
+function notifyChanged(appId) {
+    for (const listener of [...changeListeners]) {
+        try {
+            listener(appId);
+        }
+        catch {
+            // One panel failing to re-read does not keep another from being told.
+        }
+    }
+}
+// One dialog per warning. The toast's press and Steam's queued dialog can both
+// ask for it, and the panel's own row can ask again while it is up.
+let openDialog = null;
+const warningKey = (warning) => `${warning.session}:${warning.level}`;
+/** Show the dialog for this warning. Returns whether it is up. */
+function showMemoryWarning(warning) {
+    const key = warningKey(warning);
+    if (openDialog?.key === key)
+        return true;
+    // A critical level replaces the warning it follows rather than stacking on it.
+    openDialog?.close();
+    try {
+        let handle = null;
+        const entry = {
+            key,
+            close: () => {
+                if (openDialog === entry)
+                    openDialog = null;
+                handle?.Close();
+            },
+        };
+        handle = DFL.showModal(SP_JSX.jsx(MemoryWarningModal, { warning: warning, onRestart: () => { entry.close(); void restartCheatEngine(warning.app_id); }, onStop: () => { entry.close(); void stopCheatEngine(warning.app_id); }, onClose: () => {
+                logUi("memory_warning.kept_running", warningFields(warning));
+                entry.close();
+            } }));
+        openDialog = entry;
+        logUi("memory_warning.dialog_shown", warningFields(warning));
+        return true;
+    }
+    catch (cause) {
+        logUiFailure("memory_warning.dialog_unshown", cause, warningFields(warning));
+        return false;
+    }
+}
+// One restart or stop at a time. Two dialogs, or a dialog and a second press
+// on the panel's row, must not race each other through stop and start.
+let acting = false;
+async function stopForWarning(appId, action) {
+    // Held like the panel's own Stop: Auto-load does not start this Cheat Engine
+    // again by itself, so a panel that is open cannot race the restart below. A
+    // press is let past that hold, and the restart's start is a press.
+    const result = await stopCEForGame(appId, null, true);
+    const quiesce = result.quiesce ?? null;
+    logUi("memory_warning.stopped", {
+        app_id: appId, action, stopped: result.stopped, recovered: result.recovered,
+        quiesce_confirmed: quiesce?.cleanup_confirmed ?? null,
+        unsettled: (quiesce?.records_unsettled ?? []).join(",") || null,
+    });
+    notifyChanged(appId);
+    const changed = stopLeftChangedNotice(quiesce);
+    if (changed)
+        toaster.toast({ title: "CE Decky", body: changed });
+    if (result.recovered && !result.stopped) {
+        throw new Error("CE Decky could not prove that the owned Cheat Engine process stopped; the session was left unchanged.");
+    }
+}
+async function pollBounded(operationId) {
+    let timer;
+    try {
+        return await Promise.race([
+            pollCELaunch(operationId),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error("Cheat Engine launch status did not answer in time.")), LAUNCH_POLL_TIMEOUT_MS$1);
+            }),
+        ]);
+    }
+    finally {
+        if (timer !== undefined)
+            clearTimeout(timer);
+    }
+}
+async function awaitLaunch(started) {
+    let operation = started;
+    const deadline = monotonicNow() + LAUNCH_DEADLINE_MS;
+    while (["starting", "running"].includes(operation.state) && monotonicNow() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, LAUNCH_POLL_INTERVAL_MS));
+        try {
+            operation = await pollBounded(operation.operation_id);
+        }
+        catch {
+            // A lost poll is not a lost launch; the deadline is the limit.
+        }
+    }
+    return operation;
+}
+/**
+ * Stop this game's Cheat Engine and start it again for the same table.
+ *
+ * The same backend calls the panel's own Stop and Start make, and the start
+ * says it was pressed (`automatic` is false), because it was: a game with
+ * Auto-load off refuses a start that cannot say so. Which cheats come back is
+ * the backend's startup plan, the same one any start of this table uses.
+ */
+async function restartCheatEngine(appId) {
+    if (acting) {
+        logUiWarning("memory_warning.action_refused_busy", { app_id: appId, action: "restart" });
+        return;
+    }
+    acting = true;
+    try {
+        logUi("memory_warning.restart_requested", { app_id: appId });
+        toaster.toast({ title: "CE Decky", body: "Restarting Cheat Engine. Any cheats still on are switched off first." });
+        await stopForWarning(appId, "restart");
+        const capability = await getCELaunchCapability(appId);
+        if (!capability.ce_ready)
+            throw new Error(capability.reason || "Cheat Engine is not ready.");
+        if (!capability.game?.running) {
+            throw new Error(capability.game?.reason || "Cheat Engine was stopped, but the game is no longer running, so it was not started again.");
+        }
+        const tool = capability.observed_proton_tool?.tool_id ?? null;
+        logUi("memory_warning.restart_launch", { app_id: appId, proton: tool });
+        const started = await launchCEForGame(appId, tool, false);
+        notifyChanged(appId);
+        const outcome = await awaitLaunch(started);
+        notifyChanged(appId);
+        if (outcome.state !== "connected") {
+            logUiWarning("memory_warning.restart_not_connected", {
+                app_id: appId, state: outcome.state, message: outcome.message, error: outcome.error,
+            });
+            throw new Error(outcome.error || outcome.message || "Cheat Engine did not connect to the game again.");
+        }
+        logUi("memory_warning.restarted", { app_id: appId, session: outcome.session_id.slice(0, 12) });
+        toaster.toast({ title: "CE Decky", body: "Cheat Engine restarted; the game kept running." });
+    }
+    catch (cause) {
+        logUiFailure("memory_warning.restart_failed", cause, { app_id: appId });
+        if (!showActionFailure("Restarting Cheat Engine", cause)) {
+            toaster.toast({ title: "CE Decky", body: describeError(cause) });
+        }
+    }
+    finally {
+        acting = false;
+    }
+}
+/** Stop this game's Cheat Engine, as the panel's own Stop does. */
+async function stopCheatEngine(appId) {
+    if (acting) {
+        logUiWarning("memory_warning.action_refused_busy", { app_id: appId, action: "stop" });
+        return;
+    }
+    acting = true;
+    try {
+        logUi("memory_warning.stop_requested", { app_id: appId });
+        toaster.toast({ title: "CE Decky", body: "Stopping Cheat Engine. Any cheats still on are switched off first." });
+        await stopForWarning(appId, "stop");
+    }
+    catch (cause) {
+        logUiFailure("memory_warning.stop_failed", cause, { app_id: appId });
+        if (!showActionFailure("Stopping Cheat Engine", cause)) {
+            toaster.toast({ title: "CE Decky", body: describeError(cause) });
+        }
+    }
+    finally {
+        acting = false;
+    }
+}
+// Each level of each launch is announced once by this module, however many
+// times the plugin factory that registered it has run.
+const announced = new Set();
+function onMemoryWarning(payload) {
+    const warning = parseMemoryWarning(payload);
+    if (!warning) {
+        logUiWarning("memory_warning.unreadable", {});
+        return;
+    }
+    const key = warningKey(warning);
+    if (announced.has(key))
+        return;
+    announced.add(key);
+    logUi("memory_warning.received", warningFields(warning));
+    notifyChanged(warning.app_id);
+    try {
+        toaster.toast({
+            title: "CE Decky",
+            body: memoryWarningToast(warning),
+            critical: true,
+            duration: TOAST_DURATION_MS,
+            onClick: () => {
+                logUi("memory_warning.toast_pressed", warningFields(warning));
+                showMemoryWarning(warning);
+            },
+        });
+        logUi("memory_warning.toast_shown", warningFields(warning));
+    }
+    catch (cause) {
+        logUiFailure("memory_warning.toast_unshown", cause, warningFields(warning));
+    }
+    showMemoryWarning(warning);
+}
+let registrations = 0;
+/**
+ * Listen for the backend's memory warning until the returned function is called.
+ *
+ * Counted, because Decky can run the plugin factory twice for one loaded
+ * module, and two listeners would put up two toasts and two dialogs.
+ */
+function startMemoryWarningListener() {
+    registrations += 1;
+    if (registrations === 1)
+        addEventListener(MEMORY_WARNING_EVENT, onMemoryWarning);
+    let stopped = false;
+    return () => {
+        if (stopped)
+            return;
+        stopped = true;
+        registrations -= 1;
+        if (registrations === 0)
+            removeEventListener(MEMORY_WARNING_EVENT, onMemoryWarning);
+    };
+}
+
+/**
  * Where the ring belongs on the panel that comes back after an answer.
  *
  * Some of this plugin's questions are answered with no panel on screen. The
@@ -16391,6 +16775,16 @@ function Content() {
         return () => window.clearInterval(timer);
     }, [status?.version, detectRunningGame]);
     const profile = currentProfile(status, selectedGame);
+    // The memory warning lives outside this panel and can stop and start Cheat
+    // Engine from its own dialog, so an open panel re-reads what it shows when
+    // either happens for the game it is about.
+    SP_REACT.useEffect(() => subscribeMemoryWarningChanges((appId) => {
+        if (selectedGameRef.current?.appId !== appId)
+            return;
+        void refreshCELaunch(appId).catch(() => undefined);
+        void refreshRuntime(appId).catch(() => undefined);
+    }), [refreshCELaunch, refreshRuntime]);
+    const memoryWarning = standingMemoryWarning(ceLaunch?.appId === selectedGame?.appId ? ceLaunch?.capability : null, selectedGame?.appId, profile?.autoload_enabled ?? null);
     const activeTable = profile?.table_sha256
         ? status?.tables.find((table) => table.sha256 === profile.table_sha256 && table.available) ?? null
         : null;
@@ -16967,29 +17361,10 @@ function Content() {
             put_down: quiesce?.records_put_down ?? null,
             unsettled: (quiesce?.records_unsettled ?? []).join(",") || null,
         });
-        // The one outcome worth interrupting somebody for: a cheat that is still on
-        // in a game that has just lost the Cheat Engine which could have switched
-        // it off. Nothing later can undo it - the restore reads symbols belonging
-        // to a process that is gone - so restarting the game is the whole answer.
         const left = quiesce?.records_unsettled ?? [];
-        if (left.length > 0) {
-            toaster.toast({
-                title: "CE Decky",
-                body: `${left.length === 1 ? "One cheat" : `${left.length} cheats`} could not be switched off before Cheat Engine stopped. Restart the game to clear what they changed.`,
-            });
-        }
-        else if (quiesce?.cleanup_confirmed === false) {
-            // Not knowing is the same news as a named cheat, and for the same reason:
-            // the stop went ahead without it, so whatever was still on is still on,
-            // and the Cheat Engine that could have switched it off is gone. Every
-            // way of not knowing counts: an answer that never came, an address list
-            // that could not be read, a bridge that went quiet while the game is
-            // still running. Saying nothing for those reported them as a clean stop.
-            toaster.toast({
-                title: "CE Decky",
-                body: "Cheat Engine stopped before CE Decky could confirm your cheats were switched off. If anything is still changed in the game, restarting it clears that.",
-            });
-        }
+        const changed = stopLeftChangedNotice(quiesce);
+        if (changed)
+            toaster.toast({ title: "CE Decky", body: changed });
         if (result.recovered && !result.stopped) {
             throw new Error("CE Decky could not prove that the owned Cheat Engine process stopped; the session was left unchanged.");
         }
@@ -19408,6 +19783,11 @@ function Content() {
                 }
                 if (selectedGameRef.current)
                     void runAction(() => stopOwnedCE(selectedGameRef.current.appId, undefined, true)).catch(() => undefined);
+            }, memoryWarning: memoryWarning && { label: memoryWarningHeadline(memoryWarning), description: memoryWarningDetail(memoryWarning) }, onMemoryWarning: () => {
+                if (!memoryWarning)
+                    return;
+                logUi("panel.memory_warning_opened", { app_id: memoryWarning.app_id, level: memoryWarning.level });
+                showMemoryWarning(memoryWarning);
             }, onAdvanced: () => openAdvanced(), busy: busy || (managedCE === null && managedCEError === null), error: error }) }));
 }
 /**
@@ -19443,6 +19823,9 @@ var index = definePlugin(() => {
     // before something went wrong is exactly what a report needs, so the flush
     // has to outlive every one of them.
     const stopSupportLogFlush = startSupportLogFlush();
+    // Here for the same reason: the warning that Cheat Engine is eating the
+    // device matters most while a game is in front and this panel is closed.
+    const stopMemoryWarnings = startMemoryWarningListener();
     // One id per factory invocation, which is one per row Decky adds, and never
     // the batch id the whole loaded module shares: two imports of this bundle
     // issued in the same millisecond resolve to one module URL and call this
@@ -19475,6 +19858,7 @@ var index = definePlugin(() => {
             // anything else is a frontend that did not get to say goodbye, which is
             // what separates a closed panel from a wedged one.
             logUi("panel.dismounted", panelLifetime);
+            stopMemoryWarnings();
             stopSupportLogFlush();
             console.log("CE Decky frontend dismounted");
         },

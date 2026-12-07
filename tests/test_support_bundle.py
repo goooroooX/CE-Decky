@@ -732,6 +732,11 @@ def test_the_bundle_says_what_cheat_engine_held_and_what_the_machine_had_left(tm
         "exit_machine": {"mem_total_kib": 16 * gib, "mem_available_kib": 16 * gib // 50},
         "samples": 120, "first_rss_kib": gib // 2, "peak_rss_kib": 6 * gib, "growth_mib_per_hour": 5632.0,
         "last": {"rss_kib": 6 * gib, "largest_rss_kib": 6 * gib - 1024, "rss_anon_kib": 5 * gib, "threads": 61},
+        "first_at": 1000.0,
+        "warnings": [
+            {"level": "warning", "at": 1729.0, "ce_mib": 2562},
+            {"level": "critical", "at": 3552.0, "ce_mib": 8483},
+        ],
     }
     live = {
         "session": "a1930304-c34", "app_id": 220, "window": "since_reload", "state": "live",
@@ -763,7 +768,8 @@ def test_the_bundle_says_what_cheat_engine_held_and_what_the_machine_had_left(tm
         "  ce app 220 session a1930304-c34 live (since reload) rss=1024 MiB (largest 1024 MiB, heap ?, threads 40)"
         " peak=1024 MiB first=1024 MiB growth=? samples=3",
         "  ce app 220 session 6602cdcb-34f ended (since launch) rss=6144 MiB (largest 6143 MiB, heap 5120 MiB, threads 61)"
-        " peak=6144 MiB first=512 MiB growth=+5632.0 MiB/h samples=120; ended=exited exit_code=0 requested=no"
+        " peak=6144 MiB first=512 MiB growth=+5632.0 MiB/h samples=120"
+        " warned=warning@+729s/2562MiB,critical@+2552s/8483MiB; ended=exited exit_code=0 requested=no"
         " machine after_exit: available=327 MiB (2.0%) swap_free=?",
     ]
 

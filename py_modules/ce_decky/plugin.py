@@ -76,6 +76,11 @@ def _exit_process() -> None:
     os._exit(0)
 
 
+async def _emit_event(event: str, payload: dict[str, object]) -> None:
+    """One event to the frontend through Decky's `emit`."""
+    await decky.emit(event, payload)
+
+
 class Plugin:
     def __init__(self) -> None:
         self.operations = OperationRegistry(decky.logger)
@@ -133,6 +138,9 @@ class Plugin:
             paths = PluginPaths.from_environment()
             self.service = GuardedPluginService(paths, decky.logger)
             self.service.initialize()
+            # Decky's own channel to the frontend, which reaches a listener the
+            # plugin registered at load whether or not its panel is open.
+            self.service.event_sink = _emit_event
         except Exception as exc:
             log_failure(decky.logger, "backend.initialize_failed", exc, expected=False)
             raise

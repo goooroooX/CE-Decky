@@ -20,6 +20,7 @@ recorded, because the support bundle is attached to public issues.
 """
 from __future__ import annotations
 
+import collections
 from pathlib import Path
 from typing import Iterable
 
@@ -48,6 +49,33 @@ RECOVERED_AVAILABLE_PERCENT = 20.0
 # A growth rate is not stated over less than this, because the table loading
 # and Cheat Engine's own start-up are most of the first minutes.
 MIN_RATE_SECONDS = 10 * 60
+
+# When Cheat Engine is what is using up the device, the user is told, while
+# there is still time to act. Two levels, each said once per launch:
+#
+# - `warning`: Cheat Engine has run at least `MIN_RATE_SECONDS` since it
+#   settled, has grown by `WARN_GROWTH_KIB` since then, and either the device
+#   is below `WARN_AVAILABLE_PERCENT` or, at Cheat Engine's recent rate, it
+#   reaches `WARN_FLOOR_KIB` available within `WARN_HORIZON_SECONDS`;
+# - `critical`: the device is below `LOW_AVAILABLE_PERCENT` and Cheat Engine has
+#   grown by `WARN_GROWTH_KIB`.
+#
+# The growth condition is in both, so a game that fills the device while Cheat
+# Engine stays flat is never blamed on Cheat Engine. Against the reported
+# session these give the warning about an hour before Cheat Engine closed; a
+# leak of half a GiB an hour cannot warn before two hours.
+WARN_GROWTH_KIB = 1024 * 1024
+WARN_AVAILABLE_PERCENT = 20.0
+# Where SteamOS's `earlyoom` starts closing programs.
+WARN_FLOOR_KIB = 400 * 1024
+WARN_HORIZON_SECONDS = 60 * 60
+# The rate a projection uses is Cheat Engine's own over this recent window,
+# not since it settled, so a long flat start does not dilute a new leak; and
+# it is not stated over less than half of it.
+RECENT_WINDOW_SECONDS = 10 * 60
+RECENT_MIN_SECONDS = 5 * 60
+# Samples kept for that window: one every 30 seconds, and a bound.
+RECENT_SAMPLES = 24
 
 _MAX_STATUS_BYTES = 16 * 1024
 _MAX_MEMINFO_BYTES = 64 * 1024
@@ -200,6 +228,10 @@ class MemoryTrack:
         self._logged_step = 0
         self._logged_at: float | None = None
         self._low = False
+        # Running-phase samples for the recent rate, as (time, resident + swap).
+        self._recent: collections.deque[tuple[float, int]] = collections.deque(maxlen=RECENT_SAMPLES)
+        # Each level said so far, with what it turned on, in the order said.
+        self.warnings: list[dict[str, object]] = []
 
     def observe(
         self, process: dict[str, int], system: dict[str, object], now: float, phase: str = "running",
@@ -217,6 +249,7 @@ class MemoryTrack:
             if self.first is None:
                 self.first = sample
             self.last_running = sample
+            self._recent.append((now, _footprint(sample)))
         if rss > self.peak_rss_kib:
             self.peak_rss_kib, self.peak_at = rss, now
         reason: str | None = None
@@ -243,6 +276,70 @@ class MemoryTrack:
             self._logged_at = now
             self._logged_step = max(self._logged_step, step)
         return reason
+
+    def recent_kib_per_hour(self) -> float | None:
+        """Cheat Engine's resident plus swapped growth over the recent window."""
+        if not self._recent:
+            return None
+        end_at, end_kib = self._recent[-1]
+        start = next(
+            ((at, kib) for at, kib in self._recent if end_at - at <= RECENT_WINDOW_SECONDS), None,
+        )
+        if start is None or end_at - start[0] < RECENT_MIN_SECONDS:
+            return None
+        return (end_kib - start[1]) * 3600.0 / (end_at - start[0])
+
+    def warning(self) -> dict[str, object] | None:
+        """The level this measurement newly reaches, with what it turned on, or None.
+
+        Each level is said once per launch, and `critical` once said makes a
+        later `warning` pointless. Only a running-phase measurement is judged,
+        against the size Cheat Engine settled at, in resident plus swapped
+        memory, because a device short of memory pushes Cheat Engine's pages
+        into swap and its resident size then falls while it keeps growing.
+        """
+        if self.last_phase != "running" or self.first is None or self.last_running is None:
+            return None
+        said = {str(item.get("level")) for item in self.warnings}
+        if "critical" in said:
+            return None
+        sample = self.last_running
+        now = float(sample["at"])  # type: ignore[arg-type]
+        grown = _footprint(sample) - _footprint(self.first)
+        share = available_percent(sample)
+        available = sample.get("mem_available_kib")
+        rate = self.recent_kib_per_hour()
+        minutes_left: float | None = None
+        if isinstance(available, int) and rate is not None and rate > 0:
+            minutes_left = max(0.0, (available - WARN_FLOOR_KIB) * 60.0 / rate)
+        level: str | None = None
+        if grown >= WARN_GROWTH_KIB and share is not None and share < LOW_AVAILABLE_PERCENT:
+            level = "critical"
+        elif (
+            "warning" not in said
+            and grown >= WARN_GROWTH_KIB
+            and now - float(self.first["at"]) >= MIN_RATE_SECONDS  # type: ignore[arg-type]
+            and (
+                (share is not None and share < WARN_AVAILABLE_PERCENT)
+                or (minutes_left is not None and minutes_left * 60.0 <= WARN_HORIZON_SECONDS)
+            )
+        ):
+            level = "warning"
+        if level is None:
+            return None
+        reached: dict[str, object] = {
+            "level": level,
+            "at": now,
+            "ce_mib": _mib(_footprint(sample)),
+            "grown_mib": _mib(grown),
+            "rate_mib_per_hour": round(rate / _KIB_PER_MIB, 1) if rate is not None else None,
+            "available_mib": _mib(available),
+            "available_percent": round(share, 1) if share is not None else None,
+            "total_mib": _mib(sample.get("mem_total_kib")),
+            "minutes_left": round(minutes_left) if minutes_left is not None else None,
+        }
+        self.warnings.append(reached)
+        return reached
 
     def growth_mib_per_hour(self) -> float | None:
         """Growth across the running phase only, so loading a table is not a leak."""
@@ -276,6 +373,8 @@ class MemoryTrack:
             "last_phase": self.last_phase,
             "startup": self.startup(),
             "last": dict(self.last),
+            # What the user was told and when; empty when nothing was said.
+            "warnings": [dict(item) for item in self.warnings],
         }
 
     def log_fields(self, now: float | None = None) -> dict[str, object]:
@@ -315,6 +414,13 @@ class MemoryTrack:
                 int(now - at) if now is not None and isinstance(at, (int, float)) and not isinstance(at, bool) else None
             ),
         }
+
+
+def _footprint(sample: dict[str, object]) -> int:
+    """Resident plus swapped KiB of one measurement."""
+    rss = sample.get("rss_kib")
+    swap = sample.get("swap_kib")
+    return (rss if isinstance(rss, int) else 0) + (swap if isinstance(swap, int) else 0)
 
 
 def exit_fields(system: dict[str, object] | None) -> dict[str, object]:

@@ -4,7 +4,7 @@ from collections import OrderedDict
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Callable, NamedTuple, Sequence
+from typing import Awaitable, Callable, NamedTuple, Sequence
 import asyncio
 import os
 import re
@@ -468,6 +468,11 @@ class PluginService:
             # once, at launch.
             session_target=self._session_target,
         )
+        # A memory warning goes out through `event_sink`, which the plugin sets
+        # to Decky's own event channel once it has loaded; until then, and in
+        # tests, the warning is logged and kept in the memory record only.
+        self.event_sink: Callable[[str, dict[str, object]], Awaitable[None]] | None = None
+        self.ce_launch.memory_warning_sink = self._send_memory_warning
         # Updating this plugin shares the transport the providers use and
         # nothing else with them: its own record, its own host policy, and a
         # check armed by the panel being opened or by the same search activity
@@ -5363,6 +5368,30 @@ class PluginService:
             return result
         finally:
             self._end_run_transition(app_id, transition)
+
+    async def _send_memory_warning(self, payload: dict[str, object]) -> bool:
+        """Hand one memory warning to the frontend, with what its dialog needs.
+
+        Whether Auto-load is on for the game decides what a restart gives back:
+        its plan switches the remembered cheats on again, and without it they
+        come back only from the panel. The dialog says which, so it is read here.
+        Answers whether the warning was handed to the channel, which is false
+        until the plugin has connected one.
+        """
+        sink = self.event_sink
+        if sink is None:
+            return False
+        app_id = payload.get("app_id")
+
+        def autoload() -> bool | None:
+            try:
+                profile = self.profile_store.get(int(app_id)) if isinstance(app_id, int) else None
+            except (OSError, ValueError):
+                return None
+            return None if profile is None else bool(profile.autoload_enabled)
+
+        await sink("ce_memory_warning", {**payload, "autoload_enabled": await asyncio.to_thread(autoload)})
+        return True
 
     async def launch_ce_for_game(
         self, app_id: int, proton_tool_id: str | None = None, automatic: bool | None = None,

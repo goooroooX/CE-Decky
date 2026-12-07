@@ -91,7 +91,7 @@ import { canAutoImportLocalMember, forgetAllRejectedArtifacts } from "./tableImp
 import { isDeckyFilePickerCancellation } from "./deckyFilePicker";
 import { DIFFERENT_BUILD_EXPLANATION, type RefusedActivation, EVERY_PATTERN_FOUND, NO_PATTERNS_SCANNED, MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControlsPartial, sendRuntimeCommandAndWait } from "./runtimeClient";
 import { aggregateTableHolders, tableHolderIds, tableOwnerNames } from "./tableHolders";
-import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
+import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
 import { HomePanel } from "./components/HomePanel";
 import { PLUGIN_DIALOG_CLASS, focusFirstEnabled } from "./components/PanelDensity";
 import { showActionFailure, showCheatsNotSwitchedOn } from "./modals/ActionFailureModal";
@@ -126,6 +126,7 @@ import type {
 } from "./types";
 import { causeAsLabel, describeError, leadWithCause } from "./errors";
 import { notifyAuthorityChanged, subscribeAuthorityChanged } from "./panelAuthority";
+import { memoryWarningDetail, memoryWarningHeadline, showMemoryWarning, standingMemoryWarning, startMemoryWarningListener, subscribeMemoryWarningChanges } from "./memoryWarning";
 import { requestPanelFocus, subscribePanelFocus, takePanelFocus } from "./panelFocus";
 import { logUi, logUiFailure, logUiWarning, readSupportLog } from "./supportLog";
 import { usePendingCompatibilityRefresh } from "./pendingCompatibility";
@@ -1358,6 +1359,19 @@ function Content() {
   }, [status?.version, detectRunningGame]);
 
   const profile = currentProfile(status, selectedGame);
+  // The memory warning lives outside this panel and can stop and start Cheat
+  // Engine from its own dialog, so an open panel re-reads what it shows when
+  // either happens for the game it is about.
+  useEffect(() => subscribeMemoryWarningChanges((appId) => {
+    if (selectedGameRef.current?.appId !== appId) return;
+    void refreshCELaunch(appId).catch(() => undefined);
+    void refreshRuntime(appId).catch(() => undefined);
+  }), [refreshCELaunch, refreshRuntime]);
+  const memoryWarning = standingMemoryWarning(
+    ceLaunch?.appId === selectedGame?.appId ? ceLaunch?.capability : null,
+    selectedGame?.appId,
+    profile?.autoload_enabled ?? null,
+  );
   const activeTable = profile?.table_sha256
     ? status?.tables.find((table) => table.sha256 === profile.table_sha256 && table.available) ?? null
     : null;
@@ -1974,28 +1988,9 @@ function Content() {
       put_down: quiesce?.records_put_down ?? null,
       unsettled: (quiesce?.records_unsettled ?? []).join(",") || null,
     });
-    // The one outcome worth interrupting somebody for: a cheat that is still on
-    // in a game that has just lost the Cheat Engine which could have switched
-    // it off. Nothing later can undo it - the restore reads symbols belonging
-    // to a process that is gone - so restarting the game is the whole answer.
     const left = quiesce?.records_unsettled ?? [];
-    if (left.length > 0) {
-      toaster.toast({
-        title: "CE Decky",
-        body: `${left.length === 1 ? "One cheat" : `${left.length} cheats`} could not be switched off before Cheat Engine stopped. Restart the game to clear what they changed.`,
-      });
-    } else if (quiesce?.cleanup_confirmed === false) {
-      // Not knowing is the same news as a named cheat, and for the same reason:
-      // the stop went ahead without it, so whatever was still on is still on,
-      // and the Cheat Engine that could have switched it off is gone. Every
-      // way of not knowing counts: an answer that never came, an address list
-      // that could not be read, a bridge that went quiet while the game is
-      // still running. Saying nothing for those reported them as a clean stop.
-      toaster.toast({
-        title: "CE Decky",
-        body: "Cheat Engine stopped before CE Decky could confirm your cheats were switched off. If anything is still changed in the game, restarting it clears that.",
-      });
-    }
+    const changed = stopLeftChangedNotice(quiesce);
+    if (changed) toaster.toast({ title: "CE Decky", body: changed });
     if (result.recovered && !result.stopped) {
       throw new Error("CE Decky could not prove that the owned Cheat Engine process stopped; the session was left unchanged.");
     }
@@ -4740,6 +4735,12 @@ function Content() {
         }
         if (selectedGameRef.current) void runAction(() => stopOwnedCE(selectedGameRef.current!.appId, undefined, true)).catch(() => undefined);
       }}
+      memoryWarning={memoryWarning && { label: memoryWarningHeadline(memoryWarning), description: memoryWarningDetail(memoryWarning) }}
+      onMemoryWarning={() => {
+        if (!memoryWarning) return;
+        logUi("panel.memory_warning_opened", { app_id: memoryWarning.app_id, level: memoryWarning.level });
+        showMemoryWarning(memoryWarning);
+      }}
       onAdvanced={() => openAdvanced()}
       busy={busy || (managedCE === null && managedCEError === null)}
       error={error}
@@ -4781,6 +4782,9 @@ export default definePlugin(() => {
   // before something went wrong is exactly what a report needs, so the flush
   // has to outlive every one of them.
   const stopSupportLogFlush = startSupportLogFlush();
+  // Here for the same reason: the warning that Cheat Engine is eating the
+  // device matters most while a game is in front and this panel is closed.
+  const stopMemoryWarnings = startMemoryWarningListener();
   // One id per factory invocation, which is one per row Decky adds, and never
   // the batch id the whole loaded module shares: two imports of this bundle
   // issued in the same millisecond resolve to one module URL and call this
@@ -4813,6 +4817,7 @@ export default definePlugin(() => {
       // anything else is a frontend that did not get to say goodbye, which is
       // what separates a closed panel from a wedged one.
       logUi("panel.dismounted", panelLifetime);
+      stopMemoryWarnings();
       stopSupportLogFlush();
       console.log("CE Decky frontend dismounted");
     },

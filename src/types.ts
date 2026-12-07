@@ -844,6 +844,30 @@ export interface GameRunHolds {
   unreadable?: boolean;
 }
 
+/**
+ * One level of the memory warning, as the backend decided it.
+ *
+ * Sizes are MiB and the rate MiB an hour, each `null` where the backend could
+ * not read it. Said once per level per launch: `warning` while there is still
+ * time, `critical` once the device itself is short.
+ */
+export interface CEMemoryWarningLevel {
+  level: "warning" | "critical";
+  ce_mib: number | null;
+  grown_mib: number | null;
+  rate_mib_per_hour: number | null;
+  available_mib: number | null;
+  total_mib: number | null;
+  minutes_left: number | null;
+}
+
+/** A live owned launch's memory, as far as the panel reads it. */
+export interface CEMemoryLive {
+  session: string;
+  app_id: number;
+  warnings?: CEMemoryWarningLevel[];
+}
+
 export interface CELaunchCapability {
   schema: number;
   /** For the game asked about; absent from a backend before holds, and for no game. */
@@ -863,6 +887,8 @@ export interface CELaunchCapability {
   recovery_error: string | null;
   /** Set when a recovered Cheat Engine is running a bridge this build replaced. */
   recovered_bridge_mismatch?: string | null;
+  /** Each owned launch's memory; absent from a backend before it was measured. */
+  memory?: { live: CEMemoryLive[] } | null;
   /** Every game currently holding a CE Decky-owned Cheat Engine, at launcher scope. */
   owned_launch_owners: Array<{ app_id: number; state: string; recovered: boolean }>;
   /** Set when that inventory is incomplete, so the backend still treats ownership as held. */

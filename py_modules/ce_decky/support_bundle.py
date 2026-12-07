@@ -597,6 +597,23 @@ def _memory_row(entry: dict[str, object]) -> str:
     if startup is not None:
         # Measured before the bridge was ready, while the table loaded.
         row += f" startup_peak={_mib_text(startup.get('peak_rss_kib'))} ({startup.get('samples')} samples)"
+    # Whether the user was told Cheat Engine was using up the device, and at
+    # what size and how long into the running phase; absent when never.
+    warnings = entry.get("warnings") if isinstance(entry.get("warnings"), list) else []
+    first_at = entry.get("first_at")
+    told = []
+    for item in warnings:
+        if not isinstance(item, dict):
+            continue
+        at = item.get("at")
+        offset = (
+            f"+{int(at - first_at)}s"
+            if isinstance(at, (int, float)) and isinstance(first_at, (int, float))
+            and not isinstance(at, bool) and not isinstance(first_at, bool) else "?"
+        )
+        told.append(f"{item.get('level')}@{offset}/{item.get('ce_mib')}MiB")
+    if told:
+        row += f" warned={','.join(told)}"
     if entry.get("state") != "ended":
         return row
     requested = entry.get("requested")

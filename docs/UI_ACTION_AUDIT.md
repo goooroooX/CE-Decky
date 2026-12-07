@@ -26,6 +26,7 @@ This is a standing contract rather than a dated review: it is what every plugin-
 | Advanced blocked tables: Clear, Clear all, Show more and Back | Exact blocked-key mutations and refreshed list. Advisory marks stay reversible and do not delete stored tables. |
 | Advanced removal Check, scope, Delete these, Keep it/Delete confirmation, Cancel/Back | Backend readiness and confirmed managed deletion. The detached snapshot is reconciled after success or failure; failed deletion's readiness read no longer attempts to acquire its own occupied UI latch. |
 | Support Collect, saved-bundle OK/Back; action-failure Close/Back | The current frontend ring is passed to `createSupportBundle`; collection has its own operation outcome, and the saved dialog explicitly closes. The collection's later outcome necessarily appears only in a subsequent bundle. |
+| Memory warning toast, dialog Restart/Stop/Keep running/Back, Home's What to do | `memoryWarning.tsx`, registered in `definePlugin` so it hears the backend's `ce_memory_warning` event while the panel is closed. Restart is the panel's own Stop with Auto-load held, then a start that says it was pressed, so an open panel's Auto-load cannot race it; Stop is the panel's own Stop. One restart or stop at a time, and an open panel re-reads the launch capability after each. |
 | Shared help and text expansion | `PanelRow` logs the row and requested open state; presentational forwarders do not duplicate the action record. |
 
 All backend routes continue through `api.ts`, `plugin.py`, `OperationRegistry` and the guarded service/runtime helpers. Backend activity logs carry their own operation identities and redaction. Frontend interaction numbers are local to the loaded frontend, not backend correlation IDs; use timestamps plus AppID/SHA/acquisition/record identities to connect the two logs.
@@ -169,6 +170,7 @@ Each identifier below names one owned callback location, even when several rows 
 | `home_panel.load_last_table_cheats` | `src/components/HomePanel.tsx` | `onAutoloadChange` |
 | `home_panel.load_table_start_ce` | `src/components/HomePanel.tsx` | `() => onStartRuntime()` |
 | `home_panel.manage` | `src/components/HomePanel.tsx` | `onOpenImportedTables` |
+| `home_panel.memory_warning` | `src/components/HomePanel.tsx` | `onMemoryWarning` |
 | `home_panel.reinstall` | `src/components/HomePanel.tsx` | `onReinstall` |
 | `home_panel.retry` | `src/components/HomePanel.tsx` | `onRetrySetupStatus` |
 | `home_panel.search` | `src/components/HomePanel.tsx` | `onSearchTable` |
@@ -184,6 +186,10 @@ Each identifier below names one owned callback location, even when several rows 
 | `imported_tables_modal.prepare_copy` | `src/modals/ImportedTablesModal.tsx` | `() => prepareCopy(table.sha256)` |
 | `imported_tables_modal.revoke_or_confirm` | `src/modals/ImportedTablesModal.tsx` | Arm exact-table confirmation, then revoke its captured holders and refresh their state |
 | `imported_tables_modal.use` | `src/modals/ImportedTablesModal.tsx` | `() => select(table.sha256)` |
+| `memory_warning_modal.keep_running` | `src/memoryWarning.tsx` | `onClose` |
+| `memory_warning_modal.on_close` | `src/memoryWarning.tsx` | `onClose` |
+| `memory_warning_modal.restart` | `src/memoryWarning.tsx` | `onRestart` |
+| `memory_warning_modal.stop` | `src/memoryWarning.tsx` | `onStop` |
 | `pager.next` | `src/components/PagerFooter.tsx` | `() => { turnedRef.current = "next"; onPage(Math.min(pages - 1, page + 1)); }` |
 | `pager.previous` | `src/components/PagerFooter.tsx` | `() => { turnedRef.current = "previous"; onPage(Math.max(0, page - 1)); }` |
 | `panel.reinstall.cancel` | `src/index.tsx` | `() => confirm.Close()` |
