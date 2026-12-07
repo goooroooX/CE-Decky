@@ -996,6 +996,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-sensors", action="store_true", help="skip package power, GPU load, clocks and temperature")
     parser.add_argument("--no-poll-counters", action="store_true", help="do not ask the live backend which of its repeating paths ran")
     parser.add_argument("--decky-url", default=DEFAULT_DECKY_URL, help="Decky's local API, which the counter snapshot is read through")
+    parser.add_argument(
+        "--out", type=Path,
+        help="also write the report to this file, so a window that cost minutes is never lost to a filter on stdout",
+    )
     parser.add_argument("--proc-root", type=Path, default=Path("/proc"), help=argparse.SUPPRESS)
     return parser
 
@@ -1026,8 +1030,18 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"target session cost probe: {exc}", file=sys.stderr)
         return 2
-    json.dump(report, sys.stdout, indent=2, sort_keys=True, ensure_ascii=False)
-    sys.stdout.write("\n")
+    text = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    if args.out is not None:
+        # Written before stdout, so the report survives whatever the caller
+        # pipes the output through.
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            sys.stdout.write(text)
+            print(f"target session cost probe: could not write {args.out}: {exc}", file=sys.stderr)
+            return 2
+    sys.stdout.write(text)
     return 0
 
 

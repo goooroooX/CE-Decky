@@ -624,3 +624,15 @@ def test_a_slow_closing_counter_read_stays_out_of_every_local_pair(monkeypatch, 
     assert report["system_busy_percent_of_core"] == 100.0
     assert report["counter_window_offsets_seconds"]["after_window"] == 5.0
     assert busy["ticks"] == 0
+
+
+def test_out_keeps_the_report_whatever_stdout_is_piped_through(tmp_path: Path, monkeypatch, capsys):
+    """A window costs minutes; filtering stdout must not be what loses it."""
+    monkeypatch.setattr(cost.host_platform, "require", lambda _what: None)
+    monkeypatch.setattr(cost, "probe", lambda *args, **kwargs: {"label": args[1], "window_seconds": args[0]})
+    out = tmp_path / "measurements" / "run.json"
+    assert cost.main(["--window", "5", "--label", "attached", "--out", str(out)]) == 0
+    import json
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert written == {"label": "attached", "window_seconds": 5.0}
+    assert json.loads(capsys.readouterr().out) == written
