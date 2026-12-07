@@ -296,7 +296,6 @@ describe("memory warning", () => {
     ["a bridge that is not connected", { ...runtime(), connected: false }, /could not confirm it is the fresh session/],
     ["a table that did not load", runtime({ table_load_state: "failed", table_load_error: "Cheat Engine could not read the table." }), /^Cheat Engine could not read the table\.$/],
     ["a table that did not load, unattached", runtime({ attached: false, table_load_state: "failed", table_load_error: null }), /could not open this table/],
-    ["a Cheat Engine that is not attached", runtime({ attached: false }), /has not attached to the game/],
     ["a startup that failed and rolled back", runtime({ startup_state: "failed_rolled_back" }), /saved cheats could not all be switched back on/],
   ])("does not call a restart done for %s", async (_name, status, message) => {
     shared.api.getRuntimeStatus.mockResolvedValue(status);
@@ -324,9 +323,13 @@ describe("memory warning", () => {
     ["exits", { ...runtime({ startup_state: "pending" }), connected: false, terminal_reason: "owned_bridge_process_exited" }, "Cheat Engine stopped before the table finished starting."],
     ["is replaced by a session reporting applied", runtime({ session_id: SESSION_B }, SESSION_B), "Another Cheat Engine took this game over before the table finished starting."],
     ["never opens its table", runtime({ table_load_state: "pending" }), "Cheat Engine is running, but it has not opened the table."],
+    ["loses the game, with nothing left to switch on", runtime({ attached: false }), "Cheat Engine is running, but it is not attached to the game."],
+    ["stops being answered for", new Error("RPC timed out"), "CE Decky heard nothing from Cheat Engine before the table finished starting."],
   ])("does not call a restart done when Cheat Engine %s while it starts", async (_name, later, message) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
-    shared.api.getRuntimeStatus.mockResolvedValueOnce(runtime({ startup_state: "pending", table_load_state: "pending" })).mockResolvedValue(later);
+    shared.api.getRuntimeStatus.mockResolvedValueOnce(runtime({ startup_state: "pending", table_load_state: "pending" }));
+    if (later instanceof Error) shared.api.getRuntimeStatus.mockRejectedValue(later);
+    else shared.api.getRuntimeStatus.mockResolvedValue(later);
     const done = mod.restartCheatEngine(mod.parseMemoryWarning(payload())!);
     await act(async () => { await vi.advanceTimersByTimeAsync(28_000); });
     await done;

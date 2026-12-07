@@ -418,9 +418,9 @@ async function awaitLaunch(started: CELaunchStatus): Promise<CELaunchStatus> {
  * says it was pressed (`automatic` is false), because it was: a game with
  * Auto-load off refuses a start that cannot say so. A bridge that answers is
  * not yet a restart that worked, so this holds the fresh session to what the
- * panel holds its own start to - the exact new session, attached - and then
- * waits, as the panel does, for the table to open and the startup plan to
- * settle, saying which of applied, still going and failed it came to. Like
+ * panel holds its own start to - the exact new session - and then waits, as
+ * the panel does, for it to be attached with the table open and the startup
+ * plan to settle, saying which of applied, still going and failed it came to. Like
  * every start that says it succeeded, it then names the cheats the startup
  * left on that nobody chose, as long as this is still the game's session.
  */
@@ -459,12 +459,9 @@ export async function restartCheatEngine(warning: MemoryWarning): Promise<void> 
       logUiWarning("memory_warning.restart_session_unconfirmed", { app_id: appId, session: session.slice(0, 12) });
       throw new Error("Cheat Engine started again, but CE Decky could not confirm it is the fresh session. Open CE Decky to check it.");
     }
-    // A table it could not open is the startup wait's to say, with the
-    // bridge's own reason, whether or not it attached.
-    if (!runtime.status?.attached && runtime.status?.table_load_state !== "failed") {
-      logUiWarning("memory_warning.restart_not_attached", { app_id: appId, session: session.slice(0, 12) });
-      throw new Error("Cheat Engine started again, but it has not attached to the game. Open CE Decky to attach it.");
-    }
+    // Attachment, the table and the startup plan are the startup wait's to
+    // hold, on every read rather than this first one: an attachment can come
+    // a moment late or go a moment after.
     const table = runtime.prepared.table_sha256;
     const startup = await awaitBridgeStartup(runtime, () => getRuntimeStatus(appId));
     notifyChanged(appId);

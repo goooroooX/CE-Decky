@@ -14774,8 +14774,14 @@ class StartupInterrupted extends Error {
 }
 /** What a started Cheat Engine that could not open its table is told as. */
 const TABLE_NOT_OPENED = "Cheat Engine started and attached to the game, but it could not open this table.";
-/** Whether this read is still about `session`, and if not, whether that is proven. */
+/**
+ * Whether this read is still about `session`, and if not, whether that is proven.
+ *
+ * `null` is a read that did not arrive, which proves nothing either way.
+ */
 function sessionVerdict(envelope, session) {
+    if (envelope === null)
+        return "unanswered";
     if (envelope.terminal_reason)
         return "ended";
     if (!envelope.prepared)
@@ -14791,8 +14797,9 @@ function sessionVerdict(envelope, session) {
 const INTERRUPTED = {
     ended: "Cheat Engine stopped before the table finished starting.",
     replaced: "Another Cheat Engine took this game over before the table finished starting.",
-    unanswered: "Cheat Engine stopped answering before the table finished starting.",
+    unanswered: "CE Decky heard nothing from Cheat Engine before the table finished starting.",
     table_unopened: "Cheat Engine is running, but it has not opened the table.",
+    detached: "Cheat Engine is running, but it is not attached to the game.",
 };
 /**
  * Wait for a started Cheat Engine's table to open and its startup plan to
@@ -14805,12 +14812,17 @@ const INTERRUPTED = {
  *
  * Every read is held to the session `connected` was about. A bridge that
  * attached can still be opening its table, and an empty startup plan reports
- * `applied` from its first heartbeat, so `applied` is the answer only once the
- * table is open too. A Cheat Engine that exits, or a session that replaces
- * this one, ends the wait with `StartupInterrupted` rather than with an answer
- * about a startup nobody is running any more; so does a table the bridge could
- * not open, or one still unopened, or a bridge still silent, once the budget
- * runs out.
+ * `applied` from its first heartbeat, attached or not, so `applied` is the
+ * answer only once the table is open and Cheat Engine is attached to the game.
+ * A Cheat Engine that exits, or a session that replaces this one, ends the
+ * wait with `StartupInterrupted` rather than with an answer about a startup
+ * nobody is running any more; so does a table the bridge could not open. A
+ * read the backend did not answer, a missed heartbeat and an attachment lost
+ * for a moment are waited through, and end it the same way only if they last
+ * until the budget runs out, as does a table still unopened.
+ *
+ * This is the part of a start that decides whether it may be said to have
+ * worked, so a caller must not treat what it throws as advisory.
  */
 async function awaitBridgeStartup(connected, readRuntime) {
     const session = connected.prepared?.session_id;
@@ -14834,25 +14846,27 @@ async function awaitBridgeStartup(connected, readRuntime) {
         return (envelope.status?.results ?? []).filter((result) => result.generation === 0).length;
     };
     let observed = connected;
-    let settled = settledActions(observed);
+    let settled = settledActions(connected);
     let deadline = monotonicNow() + BRIDGE_STARTUP_ACTION_BUDGET_MS;
+    let unread = 0;
     for (;;) {
         const verdict = sessionVerdict(observed, session);
         if (verdict === "ended" || verdict === "replaced")
             throw new StartupInterrupted(verdict, INTERRUPTED[verdict]);
-        const load = observed.status?.table_load_state;
+        const load = observed?.status?.table_load_state;
+        const attached = observed?.status?.attached === true;
         if (verdict === "current") {
             if (load === "failed") {
-                throw new StartupInterrupted("table_failed", observed.status?.table_load_error || TABLE_NOT_OPENED);
+                throw new StartupInterrupted("table_failed", observed?.status?.table_load_error || TABLE_NOT_OPENED);
             }
-            const state = observed.status?.startup_state;
+            const state = observed?.status?.startup_state;
             if (state === "failed" || state === "failed_rolled_back" || state === "failed_partial")
                 return "failed";
             // A bridge from before this contract reports neither field. Treating
             // that as a failure would break auto-load for a Cheat Engine still
             // running from before an update, so a connected one of this exact
             // session is accepted as the old best-effort behaviour.
-            if (load !== "pending" && (state === undefined || state === null || state === "applied"))
+            if (attached && load !== "pending" && (state === undefined || state === null || state === "applied"))
                 return "applied";
         }
         if (monotonicNow() >= deadline) {
@@ -14860,10 +14874,24 @@ async function awaitBridgeStartup(connected, readRuntime) {
                 throw new StartupInterrupted("unanswered", INTERRUPTED.unanswered);
             if (load === "pending")
                 throw new StartupInterrupted("table_unopened", INTERRUPTED.table_unopened);
+            if (!attached)
+                throw new StartupInterrupted("detached", INTERRUPTED.detached);
             return "pending";
         }
         await new Promise((resolve) => setTimeout(resolve, STARTUP_OUTCOME_DELAY_MS));
-        observed = await readRuntime();
+        try {
+            observed = await readRuntime();
+        }
+        catch (cause) {
+            // A lost reply is not a lost bridge: it is waited through like a missed
+            // heartbeat, and only one that lasts the budget ends the wait. Said once
+            // per wait, because every half second for the budget would be fifty.
+            observed = null;
+            unread += 1;
+            if (unread === 1)
+                logUiFailure("startup.runtime_unread", cause, { session: session.slice(0, 12) });
+            continue;
+        }
         const observedSettled = settledActions(observed);
         if (observedSettled > settled) {
             settled = observedSettled;
@@ -15243,9 +15271,9 @@ async function awaitLaunch(started) {
  * says it was pressed (`automatic` is false), because it was: a game with
  * Auto-load off refuses a start that cannot say so. A bridge that answers is
  * not yet a restart that worked, so this holds the fresh session to what the
- * panel holds its own start to - the exact new session, attached - and then
- * waits, as the panel does, for the table to open and the startup plan to
- * settle, saying which of applied, still going and failed it came to. Like
+ * panel holds its own start to - the exact new session - and then waits, as
+ * the panel does, for it to be attached with the table open and the startup
+ * plan to settle, saying which of applied, still going and failed it came to. Like
  * every start that says it succeeded, it then names the cheats the startup
  * left on that nobody chose, as long as this is still the game's session.
  */
@@ -15285,12 +15313,9 @@ async function restartCheatEngine(warning) {
             logUiWarning("memory_warning.restart_session_unconfirmed", { app_id: appId, session: session.slice(0, 12) });
             throw new Error("Cheat Engine started again, but CE Decky could not confirm it is the fresh session. Open CE Decky to check it.");
         }
-        // A table it could not open is the startup wait's to say, with the
-        // bridge's own reason, whether or not it attached.
-        if (!runtime.status?.attached && runtime.status?.table_load_state !== "failed") {
-            logUiWarning("memory_warning.restart_not_attached", { app_id: appId, session: session.slice(0, 12) });
-            throw new Error("Cheat Engine started again, but it has not attached to the game. Open CE Decky to attach it.");
-        }
+        // Attachment, the table and the startup plan are the startup wait's to
+        // hold, on every read rather than this first one: an attachment can come
+        // a moment late or go a moment after.
         const table = runtime.prepared.table_sha256;
         const startup = await awaitBridgeStartup(runtime, () => getRuntimeStatus(appId));
         notifyChanged(appId);
@@ -16276,8 +16301,19 @@ function Content() {
     }, []);
     // Startup resolves one record at a time and waits for any that an enclosing
     // script has to create, so a terminal answer can be a few seconds out. Poll
-    // for it rather than reading the first status after connect.
-    const awaitStartupOutcome = SP_REACT.useCallback((appId, connected) => awaitBridgeStartup(connected, () => refreshRuntime(appId)), [refreshRuntime]);
+    // for it rather than reading the first status after connect. What it throws
+    // is a start that did not work, for every caller, and is said here once.
+    const awaitStartupOutcome = SP_REACT.useCallback(async (appId, connected) => {
+        try {
+            return await awaitBridgeStartup(connected, () => refreshRuntime(appId));
+        }
+        catch (cause) {
+            logUiWarning("launch.startup_interrupted", {
+                app_id: appId, reason: cause instanceof StartupInterrupted ? cause.reason : null,
+            });
+            throw cause;
+        }
+    }, [refreshRuntime]);
     /**
      * Let a started Cheat Engine finish applying startup, then reconcile what it
      * proved.
@@ -16289,23 +16325,21 @@ function Content() {
      * consumed, and where the proof did land, Search and Manage kept the snapshot
      * from before it.
      *
-     * Advisory about compatibility: this observes and rereads, and a Cheat
-     * Engine that is running with the table open stays a successful start
-     * whatever it saw. A start that did not end that way is not advisory: a
-     * table the bridge could not open, or a Cheat Engine that exited or was
-     * replaced while this waited, is thrown to the start that called it, which
-     * would otherwise say the table loaded.
+     * Two parts, and only the second is advisory. Waiting for the startup
+     * decides whether the start may be said to have worked at all, so whatever
+     * it throws - a table the bridge could not open, a Cheat Engine that exited,
+     * was replaced or never attached, a runtime that stopped answering - goes to
+     * the start that called it, which would otherwise say the table loaded.
+     * Reading compatibility again afterwards is about Search and Manage, and a
+     * Cheat Engine running with the table open stays a successful start
+     * whatever that read does.
      */
     const reconcileStartupCompatibility = SP_REACT.useCallback(async (appId, connected) => {
+        await awaitStartupOutcome(appId, connected);
         try {
-            await awaitStartupOutcome(appId, connected);
             await refreshStatus();
         }
         catch (cause) {
-            if (cause instanceof StartupInterrupted) {
-                logUiWarning("launch.startup_interrupted", { app_id: appId, reason: cause.reason });
-                throw cause;
-            }
             logUiFailure("launch.compatibility_refresh_failed", cause, { app_id: appId });
         }
     }, [awaitStartupOutcome, refreshStatus]);

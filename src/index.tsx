@@ -560,11 +560,18 @@ function Content() {
 
   // Startup resolves one record at a time and waits for any that an enclosing
   // script has to create, so a terminal answer can be a few seconds out. Poll
-  // for it rather than reading the first status after connect.
-  const awaitStartupOutcome = useCallback(
-    (appId: number, connected: RuntimeEnvelope): Promise<StartupOutcome> => awaitBridgeStartup(connected, () => refreshRuntime(appId)),
-    [refreshRuntime],
-  );
+  // for it rather than reading the first status after connect. What it throws
+  // is a start that did not work, for every caller, and is said here once.
+  const awaitStartupOutcome = useCallback(async (appId: number, connected: RuntimeEnvelope): Promise<StartupOutcome> => {
+    try {
+      return await awaitBridgeStartup(connected, () => refreshRuntime(appId));
+    } catch (cause) {
+      logUiWarning("launch.startup_interrupted", {
+        app_id: appId, reason: cause instanceof StartupInterrupted ? cause.reason : null,
+      });
+      throw cause;
+    }
+  }, [refreshRuntime]);
 
   /**
    * Let a started Cheat Engine finish applying startup, then reconcile what it
@@ -577,24 +584,22 @@ function Content() {
    * consumed, and where the proof did land, Search and Manage kept the snapshot
    * from before it.
    *
-   * Advisory about compatibility: this observes and rereads, and a Cheat
-   * Engine that is running with the table open stays a successful start
-   * whatever it saw. A start that did not end that way is not advisory: a
-   * table the bridge could not open, or a Cheat Engine that exited or was
-   * replaced while this waited, is thrown to the start that called it, which
-   * would otherwise say the table loaded.
+   * Two parts, and only the second is advisory. Waiting for the startup
+   * decides whether the start may be said to have worked at all, so whatever
+   * it throws - a table the bridge could not open, a Cheat Engine that exited,
+   * was replaced or never attached, a runtime that stopped answering - goes to
+   * the start that called it, which would otherwise say the table loaded.
+   * Reading compatibility again afterwards is about Search and Manage, and a
+   * Cheat Engine running with the table open stays a successful start
+   * whatever that read does.
    */
   const reconcileStartupCompatibility = useCallback(async (
     appId: number, connected: RuntimeEnvelope,
   ): Promise<void> => {
+    await awaitStartupOutcome(appId, connected);
     try {
-      await awaitStartupOutcome(appId, connected);
       await refreshStatus();
     } catch (cause) {
-      if (cause instanceof StartupInterrupted) {
-        logUiWarning("launch.startup_interrupted", { app_id: appId, reason: cause.reason });
-        throw cause;
-      }
       logUiFailure("launch.compatibility_refresh_failed", cause, { app_id: appId });
     }
   }, [awaitStartupOutcome, refreshStatus]);

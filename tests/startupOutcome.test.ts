@@ -108,6 +108,32 @@ describe("awaitBridgeStartup", () => {
       .rejects.toMatchObject({ reason: "unanswered" });
   });
 
+  it("does not call a loaded table with an empty plan applied while Cheat Engine is off the game", async () => {
+    const detached = vi.fn().mockResolvedValue(envelope({ attached: false }));
+    await expect(settle(awaitBridgeStartup(envelope({ attached: false }), detached)))
+      .rejects.toMatchObject({ reason: "detached", message: "Cheat Engine is running, but it is not attached to the game." });
+    // Lost during the startup, and not back by the end of the budget.
+    const lost = vi.fn().mockResolvedValue(envelope({ attached: false, startup_state: "pending" }));
+    await expect(settle(awaitBridgeStartup(envelope({ startup_state: "pending" }), lost))).rejects.toMatchObject({ reason: "detached" });
+    // Lost for a moment, and back.
+    const back = vi.fn()
+      .mockResolvedValueOnce(envelope({ attached: false }))
+      .mockResolvedValue(envelope());
+    await expect(settle(awaitBridgeStartup(envelope({ startup_state: "pending" }), back))).resolves.toBe("applied");
+  });
+
+  it("waits through a runtime read the backend did not answer, and gives up on one that never does", async () => {
+    const recovers = vi.fn()
+      .mockRejectedValueOnce(new Error("RPC timed out"))
+      .mockRejectedValueOnce(new Error("RPC timed out"))
+      .mockResolvedValue(envelope());
+    await expect(settle(awaitBridgeStartup(envelope({ table_load_state: "pending" }), recovers))).resolves.toBe("applied");
+    expect(recovers).toHaveBeenCalledTimes(3);
+    const lost = vi.fn().mockRejectedValue(new Error("RPC timed out"));
+    await expect(settle(awaitBridgeStartup(envelope({ table_load_state: "pending" }), lost)))
+      .rejects.toMatchObject({ reason: "unanswered" });
+  });
+
   it("answers pending for a slow startup, and failed for one that failed", async () => {
     const slow = vi.fn().mockResolvedValue(envelope({ startup_state: "pending", startup_completed: 0 }));
     await expect(settle(awaitBridgeStartup(envelope({ startup_state: "pending", startup_completed: 0 }), slow))).resolves.toBe("pending");

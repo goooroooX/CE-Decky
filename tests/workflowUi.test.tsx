@@ -6325,6 +6325,26 @@ describe("Launching the selected table", () => {
     expect(api.startupLeftOn).not.toHaveBeenCalled();
   });
 
+  it("still says the table loaded when only the compatibility reread after its startup fails", async () => {
+    api.getStatus.mockResolvedValue(withoutAutoload());
+    let launched = false;
+    api.getRuntimeStatus.mockImplementation(async () => (launched ? liveRuntime() : noRuntime()));
+    api.launchCEForGame.mockImplementation(async () => {
+      launched = true;
+      // Every status read from here on fails, the one after the startup included.
+      api.getStatus.mockRejectedValue(new Error("advisory status unavailable"));
+      return { operation_id: "op", app_id: 10, mode: "attached", state: "connected", session_id: "session", message: "connected", error: null };
+    });
+    renderContent();
+
+    const start = await screen.findByRole("button", { name: "Load table & start CE" });
+    await waitFor(() => expect((start as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(decky.toast).toHaveBeenCalledWith(
+      expect.objectContaining({ body: "Table loaded and Cheat Engine connected." }),
+    ), { timeout: 4000 });
+  });
+
   it("does not start the table again after Stop, with Auto-load on", async () => {
     // Auto-load starts the table whenever the game runs without it, and a Stop
     // is exactly that state: without this, pressing Stop brought Cheat Engine
@@ -10177,6 +10197,88 @@ describe("The live snapshot never overturns a launch", () => {
         expect.objectContaining({ body: expect.stringContaining("auto-loaded") }),
       ));
       expect(screen.queryByText(/saved cheats had not been applied yet/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /**
+   * Auto-load against a runtime read that `afterLaunch` answers, by how many
+   * reads have happened since the launch: an envelope, or a rejection.
+   */
+  async function autoloadAgainst(afterLaunch: (read: number) => any, runMs = 30_000) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+    let launched = false;
+    let reads = 0;
+    api.getRuntimeStatus.mockImplementation(async () => {
+      if (!launched) return noRuntime();
+      reads += 1;
+      const answer = afterLaunch(reads);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    });
+    api.launchCEForGame.mockImplementation(async () => {
+      launched = true;
+      return { operation_id: "op", app_id: 10, mode: "attached", state: "connected", session_id: "session", message: "connected", error: null };
+    });
+    renderContent();
+    await vi.waitFor(() => expect(api.launchCEForGame).toHaveBeenCalledTimes(1));
+    for (let elapsed = 0; elapsed < runMs; elapsed += 500) {
+      await vi.advanceTimersByTimeAsync(500);
+    }
+  }
+
+  /** The launched session, with its status changed by `status`. */
+  const startingRuntime = (status: Record<string, unknown>) => {
+    const runtime: any = liveRuntime();
+    Object.assign(runtime.status, { table_load_state: "loaded", startup_state: "applied", ...status });
+    return runtime;
+  };
+
+  it("waits through a runtime read the backend did not answer", async () => {
+    try {
+      await autoloadAgainst((read) => (read === 1
+        ? startingRuntime({ table_load_state: "pending" })
+        : read <= 3 ? new Error("RPC timed out") : startingRuntime({})), 4_000);
+      await vi.waitFor(() => expect(decky.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ body: expect.stringContaining("auto-loaded") }),
+      ));
+      // The first start, not a retry after it failed.
+      expect(api.launchCEForGame).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/RPC timed out/)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not call auto-load done while the backend stops answering during the table load", async () => {
+    try {
+      await autoloadAgainst((read) => (read === 1 ? startingRuntime({ table_load_state: "pending" }) : new Error("RPC timed out")));
+      await vi.waitFor(() => expect(screen.getAllByText(/CE Decky heard nothing from Cheat Engine before the table finished starting\./).length).toBeGreaterThan(0));
+      expect(decky.toast).not.toHaveBeenCalledWith(expect.objectContaining({ body: expect.stringContaining("auto-loaded") }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not call auto-load done for a Cheat Engine that never attached, however empty its plan", async () => {
+    try {
+      // No process to retry the attach against, so this start rests on the bridge's own.
+      await autoloadAgainst(() => startingRuntime({ attached: false, opened_process_id: 0, processes: [] }));
+      await vi.waitFor(() => expect(screen.getAllByText(/Cheat Engine is running, but it is not attached to the game\./).length).toBeGreaterThan(0));
+      expect(decky.toast).not.toHaveBeenCalledWith(expect.objectContaining({ body: expect.stringContaining("auto-loaded") }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits through an attachment lost for a moment", async () => {
+    try {
+      await autoloadAgainst((read) => (read === 2 ? startingRuntime({ attached: false, opened_process_id: 0 }) : startingRuntime({ startup_state: read === 1 ? "pending" : "applied" })), 4_000);
+      await vi.waitFor(() => expect(decky.toast).toHaveBeenCalledWith(
+        expect.objectContaining({ body: expect.stringContaining("auto-loaded") }),
+      ));
+      expect(api.launchCEForGame).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }
