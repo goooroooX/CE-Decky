@@ -338,6 +338,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--appid", type=int, required=True)
     parser.add_argument("--table-sha")
+    parser.add_argument("--selected", action="store_true",
+                        help="the table the game already has selected, read from its profile: starts Cheat Engine "
+                             "for it without changing which table the game uses")
     parser.add_argument("--consent", action="store_true",
                         help="grant execution consent to this exact SHA; only inside an agreed device test")
     parser.add_argument("--snapshot", type=Path,
@@ -348,12 +351,16 @@ def main(argv=None):
                         help="with --restore, a table the test produced, which it may delete; repeat for each")
     parser.add_argument("--out", type=Path, help="also write the report to this new file")
     args = parser.parse_args(argv)
-    if args.restore is not None and args.table_sha is not None:
-        parser.error("give --table-sha to switch, or --restore to put a snapshot back, and not both")
-    if args.restore is None and args.table_sha is None and args.snapshot is None:
-        parser.error("give --table-sha to switch, --snapshot to record the game first, or --restore to put it back")
-    if args.consent and args.table_sha is None:
-        parser.error("--consent goes with the --table-sha it grants")
+    if args.selected and args.table_sha is not None:
+        parser.error("give --table-sha or --selected, not both")
+    chosen = args.table_sha is not None or args.selected
+    if args.restore is not None and chosen:
+        parser.error("give --table-sha or --selected to switch, or --restore to put a snapshot back, and not both")
+    if args.restore is None and not chosen and args.snapshot is None:
+        parser.error("give --table-sha to switch, --selected to start the table the game already has, "
+                     "--snapshot to record the game first, or --restore to put it back")
+    if args.consent and not chosen:
+        parser.error("--consent goes with the --table-sha or --selected table it grants")
     if args.restore is not None and (args.consent or args.snapshot is not None):
         parser.error("--restore takes no --consent and no --snapshot")
     if args.test_table and args.restore is None:
@@ -382,6 +389,12 @@ def main(argv=None):
                 with args.snapshot.open("x", encoding="utf-8") as recorded:
                     json.dump(taken, recorded, indent=2)
                     recorded.write("\n")
+            if args.selected:
+                # Read from the backend rather than given, so starting the
+                # table a game already uses needs no second lookup of its SHA.
+                args.table_sha = _profile(rpc, args.appid).get("table_sha256")
+                if not args.table_sha:
+                    raise SwitchRefused(f"AppID {args.appid} has no table selected; give --table-sha")
             if args.table_sha is None:
                 report = {"schema": 1, "app_id": args.appid, "ok": True, "snapshot": str(args.snapshot)}
             else:

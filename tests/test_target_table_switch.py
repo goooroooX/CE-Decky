@@ -479,3 +479,28 @@ def test_a_test_table_is_named_only_with_restore_and_by_its_exact_sha():
         switcher.main(["--appid", str(APP), "--table-sha", NEW, "--test-table", T])
     with pytest.raises(switcher.SwitchRefused, match="exact SHA-256"):
         switcher.restore(APP, RestoreBackend().recorded(), RestoreBackend(), test_tables=["T"])
+
+
+def test_selected_starts_the_table_the_game_already_has(monkeypatch):
+    """Starting Cheat Engine for the current table needs no lookup of its SHA first."""
+    backend = FakeBackend()
+    switched: list[str] = []
+    monkeypatch.setattr(switcher.host_platform, "require", lambda *a, **k: None)
+    monkeypatch.setattr(switcher, "switch", lambda app_id, sha, *a, **k: switched.append(sha) or {"ok": True})
+    monkeypatch.setattr(switcher.target_plugin_rpc, "call", lambda method, values, *rest: backend(method, values))
+    assert switcher.main(["--appid", str(APP), "--selected"]) == 0
+    assert switched == [OLD]
+
+
+def test_selected_refuses_a_game_with_no_table_and_never_guesses(monkeypatch):
+    backend = FakeBackend()
+    monkeypatch.setattr(switcher.host_platform, "require", lambda *a, **k: None)
+    monkeypatch.setattr(switcher, "switch", lambda *a, **k: pytest.fail("nothing to switch to"))
+    monkeypatch.setattr(switcher, "_profile", lambda rpc, app_id: {**PROFILE, "table_sha256": None})
+    monkeypatch.setattr(switcher.target_plugin_rpc, "call", lambda method, values, *rest: backend(method, values))
+    assert switcher.main(["--appid", str(APP), "--selected"]) == 2
+
+
+def test_selected_and_a_table_sha_are_one_choice():
+    with pytest.raises(SystemExit):
+        switcher.main(["--appid", str(APP), "--selected", "--table-sha", NEW])
