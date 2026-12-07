@@ -65,6 +65,8 @@ for _, step in ipairs(scenario.steps or {}) do
       )
     end
   end
+  if step.on_open_process then stub.install_open_hook() end
+  if step.reopen ~= nil then stub.reopen(step.reopen) end
   for _ = 1, (step.ticks or 1) do stub.tick() end
 end
 

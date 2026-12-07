@@ -179,6 +179,14 @@ class RuntimeStatus:
     # running game, which is what takes its audio and controller input, and it
     # is otherwise impossible to attribute after the fact.
     window_suppressions: int | None = None
+    # How many times the table's own Lua asked Cheat Engine to open the process
+    # the bridge already holds attached and was answered without the reopen, and
+    # how many such requests named something else and reached Cheat Engine.
+    # A reopen followed by an Auto Assembler script grows Cheat Engine by
+    # megabytes, so a memory report turns on whether a table does this. Absent
+    # while the table has asked for neither.
+    table_reopens_skipped: int | None = None
+    table_reopens_passed: int | None = None
     # Sweeps that saw a Cheat Engine window and could not put it down. Cheat
     # Engine's own hide helper does not reach a form a table's Lua script
     # created, and a table's Lua script now runs, so this is the difference
@@ -1177,7 +1185,7 @@ def parse_status(data: bytes) -> RuntimeStatus:
         else:
             raise ValueError("invalid status line")
     required = {"session_id", "app_id", "ce_sha256", "table_sha256", "descriptor_sha256", "heartbeat_ms", "attached", "target_process", "opened_process_id"}
-    optional = {"focus_capability", "focus_error", "focus_discovery_attempts", "focus_candidates", "focus_attempts", "focus_successes", "focus_reason", "address_list_count", "table_load_state", "table_load_error", "table_load_route", "bridge_phase", "window_suppressions", "unsuppressed_sweeps", "window_over_game", "dialogs_dismissed", "last_dialog", "game_restores", "game_activations", "minimized_query", "restore_capability", "restore_error", "startup_state", "startup_completed", "startup_total", "target_bits", "modules_from_ce", "modules_filled", "modules_differing", "module_fill_error"}
+    optional = {"focus_capability", "focus_error", "focus_discovery_attempts", "focus_candidates", "focus_attempts", "focus_successes", "focus_reason", "address_list_count", "table_load_state", "table_load_error", "table_load_route", "bridge_phase", "window_suppressions", "table_reopens_skipped", "table_reopens_passed", "unsuppressed_sweeps", "window_over_game", "dialogs_dismissed", "last_dialog", "game_restores", "game_activations", "minimized_query", "restore_capability", "restore_error", "startup_state", "startup_completed", "startup_total", "target_bits", "modules_from_ce", "modules_filled", "modules_differing", "module_fill_error"}
     if not required.issubset(fields) or set(fields) - required - optional - LEGACY_STATUS_FIELDS:
         raise ValueError("status fields are incomplete or unknown")
     attached = _parse_bool(fields["attached"], "attached")
@@ -1211,6 +1219,12 @@ def parse_status(data: bytes) -> RuntimeStatus:
         bridge_phase=None if "bridge_phase" not in fields else _bridge_phase(fields["bridge_phase"]),
         window_suppressions=None if "window_suppressions" not in fields else _parse_int(
             fields["window_suppressions"], "window suppression count", allow_zero=True, max_value=0x7FFFFFFF
+        ),
+        table_reopens_skipped=None if "table_reopens_skipped" not in fields else _parse_int(
+            fields["table_reopens_skipped"], "skipped reopen count", allow_zero=True, max_value=0x7FFFFFFF
+        ),
+        table_reopens_passed=None if "table_reopens_passed" not in fields else _parse_int(
+            fields["table_reopens_passed"], "passed reopen count", allow_zero=True, max_value=0x7FFFFFFF
         ),
         unsuppressed_sweeps=None if "unsuppressed_sweeps" not in fields else _parse_int(
             fields["unsuppressed_sweeps"], "unsuppressed sweep count", allow_zero=True, max_value=0x7FFFFFFF
@@ -1434,6 +1448,12 @@ def render_status(status: RuntimeStatus) -> bytes:
         lines.append(_field("window_suppressions", str(_positive_int(
             status.window_suppressions, "window suppression count", allow_zero=True
         ))))
+    for name, label in (
+        ("table_reopens_skipped", "skipped reopen count"), ("table_reopens_passed", "passed reopen count"),
+    ):
+        value = getattr(status, name)
+        if value is not None:
+            lines.append(_field(name, str(_positive_int(value, label, allow_zero=True))))
     if status.unsuppressed_sweeps is not None:
         lines.append(_field("unsuppressed_sweeps", str(_positive_int(
             status.unsuppressed_sweeps, "unsuppressed sweep count", allow_zero=True

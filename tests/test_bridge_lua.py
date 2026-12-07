@@ -4833,3 +4833,107 @@ def test_a_stop_in_progress_is_never_interrupted_by_a_module_check(tmp_path: Pat
         ),
     )
     assert "engine.dll" in _module_fill(run)["registered"]
+
+
+# -- A table's reopen of the attached game ---------------------------------
+
+
+def _open_process(run: BridgeRun) -> tuple[int, list[str], list[str]]:
+    """Calls that reached Cheat Engine's `openProcess`, the hook's PIDs, and each reopen's answer."""
+    line = next(line for line in run.stdout.splitlines() if line.startswith("#OPENPROCESS#\t"))
+    calls, hooks, answers = line.split("\t")[1:]
+    return int(calls), [item for item in hooks.split(",") if item], [item for item in answers.split(",") if item]
+
+
+def _attached_then(step: dict[str, object]) -> dict[str, object]:
+    return {"target_process": "game.exe", "target_pid": 4321, "steps": [{"ticks": 3}, step]}
+
+
+def test_a_tables_reopen_of_the_attached_game_is_answered_without_cheat_engine(tmp_path: Path):
+    # By PID, by name, and by a PID written as a string, which is how tables
+    # call it. Cheat Engine is reached once, by the bridge's own attach.
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_attached_then({"on_open_process": True, "reopen": [4321, "game.exe", "4321"], "ticks": 2}),
+    )
+    calls, hooks, answers = _open_process(run)
+    assert calls == 1
+    # What Cheat Engine answers for that reopen: one `true`, and the table's
+    # own hook called with the PID.
+    assert answers == ["4321=1:true", "game.exe=1:true", "4321=1:true"]
+    assert hooks == ["4321", "4321", "4321"]
+    status = run.status()
+    assert status.attached is True and status.opened_process_id == 4321
+    assert (status.table_reopens_skipped, status.table_reopens_passed) == (3, 0)
+
+
+def test_a_tables_open_of_another_process_still_reaches_cheat_engine(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_attached_then({"on_open_process": True, "reopen": [9999], "ticks": 1}),
+    )
+    calls, hooks, answers = _open_process(run)
+    assert calls >= 2
+    assert answers == ["9999=1:true"]
+    assert hooks[0] == "9999"
+    status = run.status()
+    assert status.table_reopens_skipped == 0
+    assert status.table_reopens_passed == 1
+
+
+def test_a_tables_open_by_a_name_that_is_not_the_attached_game_reaches_cheat_engine(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_attached_then({"reopen": ["other.exe"], "ticks": 1}),
+    )
+    calls, _, answers = _open_process(run)
+    assert calls >= 2
+    assert answers == ["other.exe=1:true"]
+    assert (run.status().table_reopens_skipped, run.status().table_reopens_passed) == (0, 1)
+
+
+def test_a_tables_open_before_the_bridge_attached_reaches_cheat_engine(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        # The game is not running yet, so the bridge has nothing attached when
+        # the table asks; it attaches once the game appears.
+        scenario={
+            "target_process": "game.exe", "target_pid": 0,
+            "steps": [{"reopen": [4321], "ticks": 1}, {"processes": {4321: "game.exe"}, "target_pid": 4321, "ticks": 4}],
+        },
+    )
+    calls, _, answers = _open_process(run)
+    assert answers == ["4321=1:true"]
+    # The table's open reached Cheat Engine; the bridge then found the game
+    # already open and attached to it.
+    assert calls >= 1
+    status = run.status()
+    assert status.attached is True
+    assert (status.table_reopens_skipped, status.table_reopens_passed) == (0, 1)
+
+
+def test_a_reopen_after_cheat_engine_opened_something_else_reaches_cheat_engine(tmp_path: Path):
+    # Cheat Engine's open process is no longer the one the bridge attached, so
+    # what the table asks for is not a reopen of anything the bridge holds.
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(),
+        scenario=_attached_then({"opened_pid": 5555, "reopen": [4321], "ticks": 1}),
+    )
+    calls, _, answers = _open_process(run)
+    assert calls >= 2
+    assert answers == ["4321=1:true"]
+    assert run.status().table_reopens_passed == 1
+    assert run.status().table_reopens_skipped == 0
+
+
+def test_a_session_whose_table_never_reopens_publishes_no_reopen_counts(tmp_path: Path):
+    run = _run(tmp_path, descriptor=_descriptor(), scenario=_attached_then({"ticks": 2}))
+    status = run.status()
+    assert status.attached is True
+    assert (status.table_reopens_skipped, status.table_reopens_passed) == (None, None)
+    assert b"table_reopens" not in (run.status_bytes or b"")

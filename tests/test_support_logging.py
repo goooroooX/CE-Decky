@@ -225,6 +225,26 @@ def test_a_32_bit_games_module_fill_is_logged_when_it_changes(tmp_path, caplog, 
     assert "module_fill_error=EnumProcessModulesEx refused" in changes[1]
 
 
+def test_a_tables_reopens_are_logged_when_they_start_and_not_on_every_count(tmp_path, caplog, monkeypatch):
+    """A table that reopens its game every few seconds is one line, not one a poll."""
+    service = _service(tmp_path)
+    status = {"window_suppressions": 0}
+    envelope = {"connected": True, "session_current": True, "prepared": {"session_id": "session"}, "status": status}
+    monkeypatch.setattr(service, "_read_runtime_status", lambda app_id: envelope)
+    with caplog.at_level(logging.INFO, logger="support-logging"):
+        service.get_runtime_status(10)
+        status.update(table_reopens_skipped=1, table_reopens_passed=0)
+        service.get_runtime_status(10)
+        status.update(table_reopens_skipped=40)
+        service.get_runtime_status(10)
+        status.update(table_reopens_skipped=41, table_reopens_passed=1)
+        service.get_runtime_status(10)
+    changes = [line for line in _messages(caplog) if "event=runtime.state_changed" in line]
+    assert len(changes) == 3
+    assert "table_reopens_skipped=1 " in changes[1] + " "
+    assert "table_reopens_passed=1" in changes[2] and "table_reopens_skipped=41" in changes[2]
+
+
 def test_the_log_names_the_cheats_a_startup_left_on(tmp_path: Path, caplog):
     """A report that cheats nobody chose were running needs which ones, and from which table."""
     from test_session_protocol import SCRIPT_SWITCH_CT

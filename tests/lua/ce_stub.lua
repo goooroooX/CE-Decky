@@ -265,6 +265,8 @@ function stub.install(scenario)
   state.target_pid = scenario.target_pid or 0
   state.processes = scenario.processes or {}
   state.load_table_calls = 0
+  state.open_process_calls = 0
+  state.open_hook_calls = {}
   state.forms = {}
   for index = 1, (scenario.extra_forms or 0) do
     if scenario.form_visibility_error == index then
@@ -450,9 +452,17 @@ function stub.install(scenario)
     return 0
   end
 
-  _G.openProcess = function(pid)
+  -- What CE 7.7 does for a process it can open, measured on the device: one
+  -- `true`, and the table-facing `onOpenProcess` hook called with the PID. A
+  -- name is resolved as `getProcessIDFromProcessName` resolves it.
+  _G.openProcess = function(target)
     if scenario.open_process_error then error("openProcess failed", 0) end
+    state.open_process_calls = state.open_process_calls + 1
+    local pid = target
+    if type(target) == "string" then pid = tonumber(target) or _G.getProcessIDFromProcessName(target) end
     state.opened_pid = scenario.open_process_mismatch and (pid + 1) or pid
+    if type(_G.onOpenProcess) == "function" then _G.onOpenProcess(state.opened_pid) end
+    return true
   end
 
   _G.getOpenedProcessID = function() return state.opened_pid end
@@ -1303,6 +1313,24 @@ function stub.set(key, value)
   state[key] = value
 end
 
+-- A table's own `onOpenProcess`, which records every PID it is called with.
+function stub.install_open_hook()
+  _G.onOpenProcess = function(pid) state.open_hook_calls[#state.open_hook_calls + 1] = tostring(pid) end
+end
+
+-- What a table's Lua gets back from the `openProcess` it sees, for each target,
+-- as `<target>=<count>:<first value>`.
+function stub.reopen(targets)
+  local answers = {}
+  for _, target in ipairs(targets) do
+    local packed = table.pack(pcall(_G.openProcess, target))
+    local answer = packed[1] and (tostring(packed.n - 1) .. ":" .. tostring(packed[2])) or ("error:" .. tostring(packed[2]))
+    answers[#answers + 1] = tostring(target) .. "=" .. answer
+  end
+  state.reopen_answers = state.reopen_answers or {}
+  for _, answer in ipairs(answers) do state.reopen_answers[#state.reopen_answers + 1] = answer end
+end
+
 -- A window that stops refusing to be hidden: the table closed it itself, or the
 -- assignment finally lands. The sweep has to be able to say that the screen came
 -- back, and not only that it was once covered.
@@ -1332,6 +1360,10 @@ function stub.report()
     -- Whether a heartbeat was already published when the table was opened.
     "#LOADORDER#\t" .. tostring(state.status_before_load),
     "#PUBLISHED#\t" .. table.concat(state.publications, ","),
+    -- Every call that reached Cheat Engine's own `openProcess`, the PIDs the
+    -- table's hook was called with, and what each reopen a table made answered.
+    "#OPENPROCESS#\t" .. tostring(state.open_process_calls) .. "\t" ..
+      table.concat(state.open_hook_calls, ",") .. "\t" .. table.concat(state.reopen_answers or {}, ","),
   }
   -- What the bridge did about a 32-bit game's modules: the names registered
   -- now, sorted, then how often it registered, unregistered, allocated,

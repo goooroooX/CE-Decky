@@ -529,6 +529,13 @@ def _summary(payload: dict[str, object]) -> bytes:
                 f" target={bridge.get('target_process')}"
                 f" table_load={bridge.get('table_load_state')}"
                 f" stale={envelope.get('session_stale_reason') or 'none'}"
+                # A table that keeps asking to reopen its game is the first
+                # thing a memory report is checked for; absent when it never did.
+                + (
+                    f" table_reopens=skipped:{bridge.get('table_reopens_skipped')}/passed:{bridge.get('table_reopens_passed')}"
+                    if bridge.get("table_reopens_skipped") is not None or bridge.get("table_reopens_passed") is not None
+                    else ""
+                )
             )
     return ("\n".join(lines) + "\n").encode("utf-8")
 

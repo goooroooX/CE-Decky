@@ -642,6 +642,15 @@ local state = {
   -- initial suppression. Anything above zero is CE mapping a window over the
   -- running game, which is the thing that takes its audio and controller input.
   window_suppressions = 0,
+  -- How many times something other than the bridge asked Cheat Engine to open
+  -- the process it already holds attached, and was answered without the reopen,
+  -- and how many such requests named anything else and went through.
+  table_reopens_skipped = 0,
+  table_reopens_passed = 0,
+  -- Cheat Engine's own `openProcess`, kept before a table can run. The bridge
+  -- attaches with this one; what a table's Lua calls is the wrapper installed
+  -- after `tryAttach`.
+  real_open_process = openProcess,
   -- Sweeps that saw a Cheat Engine window and could not put it down. This is a
   -- count of attempts, not of windows: the sweep runs on a timer, so one window
   -- nothing can hide raises it once per tick for as long as it is there.
@@ -852,7 +861,7 @@ local function tryAttach(expectedPid)
     state.opened_process_id = 0
     return false
   end
-  local ok = pcall(function() openProcess(pid) end)
+  local ok = pcall(function() state.real_open_process(pid) end)
   if not ok then
     state.attached = false
     state.opened_process_id = 0
@@ -884,6 +893,65 @@ local function tryAttach(expectedPid)
     state.pending_activations = {}
   end
   return state.attached
+end
+
+-- A reopen of the process the bridge holds attached is answered without
+-- reaching Cheat Engine.
+--
+-- A table's Lua may call `openProcess` on the game it is already attached to,
+-- and one widely used table framework does so every three seconds for a whole
+-- session while its game check fails. Measured on CE 7.7 under Proton 11.0 (see
+-- `docs/FIELD_NOTES.md`): a reopen of the open process followed by assembling
+-- an Auto Assembler script leaves about 7 MiB in Cheat Engine each time, where
+-- either alone costs kilobytes, and that table switches one on in the same
+-- tick. A session grew to 10 GiB and the device ran out of memory.
+--
+-- What is answered is what Cheat Engine answers for that reopen: `true`, with
+-- the table-facing `onOpenProcess` hook called for the PID, as Cheat Engine
+-- calls it. Anything else goes to Cheat Engine unchanged: another process, a
+-- name that resolves to another PID or to none, any request before the bridge
+-- has attached, and any after Cheat Engine's open process stopped being the
+-- one the bridge attached. A game that has just exited is still answered
+-- `true` until the bridge's own poll notices the exit, where Cheat Engine
+-- would have refused.
+--
+-- The counts stop at the protocol's bound, because a status the backend
+-- cannot parse is a bridge it cannot see at all.
+--
+-- In a block of its own because the main chunk is at Lua's limit of 200 locals.
+do
+  local MAX_REOPEN_COUNT = 0x7FFFFFFF
+  local function reopenOfAttached(target)
+    if not state.attached or (state.opened_process_id or 0) == 0 then return nil end
+    local openedOk, opened = pcall(getOpenedProcessID)
+    if not openedOk or opened ~= state.opened_process_id then return nil end
+    local pid = nil
+    if type(target) == "number" then
+      pid = target
+    elseif type(target) == "string" then
+      -- Cheat Engine reads a numeric string as a PID, as Lua's own API does.
+      pid = tonumber(target)
+      if pid == nil then
+        local found, resolved = pcall(getProcessIDFromProcessName, target)
+        if found then pid = resolved end
+      end
+    end
+    if pid ~= opened then return nil end
+    return pid
+  end
+
+  if type(state.real_open_process) == "function" then
+    openProcess = function(target, ...)
+      local pid = reopenOfAttached(target)
+      if pid == nil then
+        state.table_reopens_passed = math.min(state.table_reopens_passed + 1, MAX_REOPEN_COUNT)
+        return state.real_open_process(target, ...)
+      end
+      state.table_reopens_skipped = math.min(state.table_reopens_skipped + 1, MAX_REOPEN_COUNT)
+      if type(onOpenProcess) == "function" then pcall(onOpenProcess, pid) end
+      return true
+    end
+  end
 end
 
 local function addressListCount()
@@ -3794,6 +3862,12 @@ local function writeStatus()
     lines[#lines + 1] = statusField("address_list_count", listCount)
   end
   lines[#lines + 1] = statusField("window_suppressions", tostring(state.window_suppressions))
+  -- Published once a table has asked for a reopen at all, so a session whose
+  -- table never does writes exactly what it always wrote.
+  if state.table_reopens_skipped > 0 or state.table_reopens_passed > 0 then
+    lines[#lines + 1] = statusField("table_reopens_skipped", tostring(state.table_reopens_skipped))
+    lines[#lines + 1] = statusField("table_reopens_passed", tostring(state.table_reopens_passed))
+  end
   -- Published only once there is something to publish, so a session that never
   -- met an unhideable window writes exactly what it always wrote. Once one has
   -- been met, both go out on every status: the total is the diagnostic, and the

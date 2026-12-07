@@ -349,6 +349,29 @@ def test_what_was_established_about_a_games_modules_survives_the_round_trip():
         ))
 
 
+def test_a_tables_reopens_of_the_attached_game_round_trip_as_bounded_counts():
+    """Whether a table keeps asking to reopen the game it is attached to.
+
+    A reopen followed by an Auto Assembler script grows Cheat Engine by
+    megabytes, so a memory report is read from these two counts.
+    """
+    status = RuntimeStatus(
+        SESSION, 42, CE_SHA, "b" * 64, "d" * 64, 1234, True, "game.exe", 555, (), (), 0,
+        window_suppressions=0, table_reopens_skipped=1200, table_reopens_passed=1,
+    )
+    rendered = render_status(status)
+    parsed = parse_status(rendered)
+    assert (parsed.table_reopens_skipped, parsed.table_reopens_passed) == (1200, 1)
+    with pytest.raises(ValueError):
+        parse_status(rendered.replace(b"table_reopens_skipped\t1200", b"table_reopens_skipped\t-1"))
+
+    quiet = render_status(RuntimeStatus(
+        SESSION, 42, CE_SHA, "b" * 64, "d" * 64, 1234, True, "game.exe", 555, (), (), 0, window_suppressions=0,
+    ))
+    assert b"table_reopens" not in quiet
+    assert parse_status(quiet).table_reopens_skipped is None
+
+
 def test_a_bridge_that_reached_no_conclusion_says_nothing_about_the_capability():
     rendered = render_status(RuntimeStatus(
         SESSION, 42, CE_SHA, "b" * 64, "d" * 64, 1234, True, "game.exe", 555, (), (), 0,

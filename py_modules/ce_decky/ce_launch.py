@@ -5002,6 +5002,10 @@ def _read_bridge_status(
         "dialogs_dismissed": status.dialogs_dismissed,
         "last_dialog": status.last_dialog,
         "window_suppressions": status.window_suppressions,
+        # Whether the table's own Lua keeps asking to reopen the attached game,
+        # which a memory report turns on; see the bridge's `openProcess`.
+        "table_reopens_skipped": status.table_reopens_skipped,
+        "table_reopens_passed": status.table_reopens_passed,
         # Whether this exact Cheat Engine can be asked if a window is minimized,
         # which decides whether a game it pushes aside can ever be brought back.
         # The self-test is where that is answered without a game.

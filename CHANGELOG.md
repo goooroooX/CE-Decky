@@ -2,8 +2,9 @@
 
 Versions are listed newest first. Entries are concise summaries of notable outcomes; the version-session rules and allowed labels are defined in `AGENTS.md`.
 
-## 0.9.39 — 2026-12-06
+## 0.9.39 — 2026-12-07
 
+- [Fixed] Cheat Engine no longer grows by gigabytes an hour under a table that keeps reopening its game. A widely used table framework checks its game every three seconds and, while that check fails, asks Cheat Engine to open the game again and runs one of its scripts in the same moment; each time left several MiB behind, so a long session ran the device out of memory and Cheat Engine closed. CE Decky now answers a table's request to open the game it is already attached to without reopening it, exactly as Cheat Engine would answer it, and still lets a table open any other process. **Report a problem** shows how often a table asked.
 - [New] **Report a problem** now says how much memory Cheat Engine held and how much the device had left. While Cheat Engine runs, CE Decky measures it every half minute, from while it is still loading its table, which is summarised apart so a heavy table is not read as growth, to after a plugin update, and logs its size when it settles, each time it grows by another 512 MiB, when the device falls below 10% available memory, and every 15 minutes. However Cheat Engine ends, whether it leaves by itself, is stopped, is restarted for another table, fails to start, or leaves after a plugin update, one line records how it ended, its exit code where it can be known, whether CE Decky asked it to stop, its last size, and the device's memory as read at that moment. The bundle's summary gains a **Memory** block with each current and recent launch's first, peak and latest size, its growth rate, how much of it is heap, its thread count, and how it ended. Which process the system killed for memory is not readable to CE Decky, so a Cheat Engine that left on its own while the device was out of memory is the evidence it gives.
 
 ## 0.9.38 — 2026-12-05

@@ -4386,6 +4386,13 @@ class PluginService:
             else f"{status.get('startup_completed')}/{status.get('startup_total')}",
             "address_list": status.get("address_list_count"),
             "window_suppressions": status.get("window_suppressions"),
+            # How often the table's own Lua asked to reopen the attached game
+            # and was answered without it, and how often it asked for anything
+            # else. The counts move every few seconds for such a table, so only
+            # whether each has happened at all is in the signature below: the
+            # line is written when a table first does it, with the counts so far.
+            "table_reopens_skipped": status.get("table_reopens_skipped"),
+            "table_reopens_passed": status.get("table_reopens_passed"),
             # A window the sweep could not put down is on screen over the game
             # until something takes it down, which is the worst outcome this
             # sweep exists to prevent and the one a bug report cannot infer. The
@@ -4430,9 +4437,12 @@ class PluginService:
             "last_failure": None if failed is None else failed.get("error"),
             "last_failure_code": None if failed is None else failed.get("error_code"),
         }
-        # Startup progress and the process count move while nothing meaningful
-        # changed, so they are reported without being part of the signature.
-        signature = tuple(
+        # Startup progress, the process count and the reopen counts move while
+        # nothing meaningful changed, so they are reported without being part of
+        # the signature; only whether each reopen count has started is in it.
+        signature = (
+            bool(fields["table_reopens_skipped"]), bool(fields["table_reopens_passed"]),
+        ) + tuple(
             fields[name] for name in (
                 "connected", "session_current", "session", "attached", "opened_pid", "target",
                 "table_load", "table_load_route", "table_load_error", "bridge_phase", "startup_state", "window_suppressions", "unsuppressed_sweeps", "window_over_game",

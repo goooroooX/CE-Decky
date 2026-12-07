@@ -766,3 +766,27 @@ def test_the_bundle_says_what_cheat_engine_held_and_what_the_machine_had_left(tm
         " peak=6144 MiB first=512 MiB growth=+5632.0 MiB/h samples=120; ended=exited exit_code=0 requested=no"
         " machine after_exit: available=327 MiB (2.0%) swap_free=?",
     ]
+
+
+def test_a_tables_reopens_of_its_game_reach_the_bundle_and_its_summary(tmp_path: Path):
+    """A memory report is checked first for a table that keeps reopening its game."""
+    paths = PluginPaths.for_tests(tmp_path)
+    paths.ensure()
+    bridge = {"attached": True, "opened_process_id": 555, "target_process": "game.exe", "table_load_state": "loaded"}
+    runtime = [
+        {"app_id": 220, "envelope": {"connected": True, "status": {**bridge, "table_reopens_skipped": 1200, "table_reopens_passed": 1}}},
+        {"app_id": 230, "envelope": {"connected": True, "status": dict(bridge)}},
+    ]
+    result = create_support_bundle(
+        paths,
+        status=None, diagnostics=None, self_test=None, session_inventory=None,
+        runtime=runtime, launch_capabilities=[], provider_diagnostics=None, provider_sources=None,
+        blocked_tables=None, frontend_log=[], frontend_dropped=0, version=__version__,
+    )
+    with _archive(result) as archive:
+        collected = json.loads(archive.read("diagnostics/runtime.json"))
+        summary = archive.read("summary.txt").decode("utf-8")
+    assert collected[0]["envelope"]["status"]["table_reopens_skipped"] == 1200
+    rows = [line for line in summary.splitlines() if line.startswith("  app ")]
+    assert rows[0].endswith(" table_reopens=skipped:1200/passed:1")
+    assert "table_reopens" not in rows[1]

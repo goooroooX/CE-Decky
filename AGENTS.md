@@ -2,7 +2,7 @@
 
 The compact entry point for coding agents. Everything else this project holds is in `docs/`, and **Authority and reading routes** below says which document owns what and which one wins.
 
-Current development version: **0.9.39 — 2026-12-06**
+Current development version: **0.9.39 — 2026-12-07**
 
 ## Start here
 
