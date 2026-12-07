@@ -250,3 +250,20 @@ def test_critical_first_is_said_once_and_no_warning_follows_it():
     series = [(at, 205 + at * 3, 1000) for at in range(0, 1500, 30)]
     _, said = _replay(series, total_mib=16000)
     assert [item["level"] for _, item in said] == ["critical"]
+
+
+def test_a_standing_warning_is_shown_with_the_latest_figures_not_the_ones_it_was_given_with():
+    track, said = _replay(REPORTED_SESSION)
+    warning = said[0][1]
+    current = track.public()["current"]
+    # The warning stays what it was for the record; what is shown is now.
+    assert warning["ce_mib"] == 2562 and track.public()["warnings"][0]["ce_mib"] == 2562
+    assert current["ce_mib"] == 9251 and current["available_mib"] == 726 and current["at"] == 2826.0
+    assert current["rate_mib_per_hour"] > 0
+
+
+def test_growth_that_stopped_says_so_in_the_current_figures():
+    flat_after = REPORTED_SESSION[:8] + [(at, 3602, 6346) for at in range(1100, 1900, 30)]
+    track, _ = _replay(flat_after)
+    current = track.public()["current"]
+    assert current["rate_mib_per_hour"] == 0 and current["minutes_left"] is None

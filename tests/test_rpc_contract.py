@@ -191,6 +191,7 @@ def test_high_risk_rpc_methods_forward_arguments_without_reordering(monkeypatch)
         assert await plugin.stop_ce_for_game(620) == "stopped"
         assert await plugin.stop_ce_for_game(620, "a" * 64) == "stopped"
         assert await plugin.stop_ce_for_game(620, None, True) == "stopped"
+        assert await plugin.stop_ce_for_game(620, None, True, "b" * 64) == "stopped"
 
     import asyncio
 
@@ -204,9 +205,10 @@ def test_high_risk_rpc_methods_forward_arguments_without_reordering(monkeypatch)
         ("validate_effective_startup_plan", (620, "sha", [], [])),
         ("launch_ce_for_game", (620, "proton-9", None)),
         ("launch_ce_for_game", (620, "proton-9", True)),
-        ("stop_ce_for_game", (620, None, False)),
-        ("stop_ce_for_game", (620, "a" * 64, False)),
-        ("stop_ce_for_game", (620, None, True)),
+        ("stop_ce_for_game", (620, None, False, None)),
+        ("stop_ce_for_game", (620, "a" * 64, False, None)),
+        ("stop_ce_for_game", (620, None, True, None)),
+        ("stop_ce_for_game", (620, None, True, "b" * 64)),
     ]
 
 

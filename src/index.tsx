@@ -126,7 +126,8 @@ import type {
 } from "./types";
 import { causeAsLabel, describeError, leadWithCause } from "./errors";
 import { notifyAuthorityChanged, subscribeAuthorityChanged } from "./panelAuthority";
-import { memoryWarningSummary, showMemoryWarning, standingMemoryWarning, startMemoryWarningListener, subscribeMemoryWarningChanges } from "./memoryWarning";
+import { awaitBridgeStartup, type StartupOutcome } from "./startupOutcome";
+import { memoryWarningSummary, openStandingWarning, standingMemoryWarning, startMemoryWarningListener, subscribeMemoryWarningChanges } from "./memoryWarning";
 import { requestPanelFocus, subscribePanelFocus, takePanelFocus } from "./panelFocus";
 import { logUi, logUiFailure, logUiWarning, readSupportLog } from "./supportLog";
 import { usePendingCompatibilityRefresh } from "./pendingCompatibility";
@@ -227,14 +228,6 @@ const REFUSAL_ANSWER_WAIT_MS = 8000;
 // not answered by here is left behind and the dialog is the two answers it has
 // always had.
 const REFUSAL_SCAN_WAIT_MS = 5000;
-
-// What one startup action may take in the bridge before it publishes an
-// answer: the wait for its record to appear, the wait for a module it names
-// (once across a startup), its own activation and the hold on a refusal, one
-// after another, plus a heartbeat. `tests/test_bridge_asset.py` holds it to
-// the bridge's own numbers.
-const BRIDGE_STARTUP_ACTION_BUDGET_MS = 26_000;
-const STARTUP_OUTCOME_DELAY_MS = 500;
 
 /** The exact record the bridge reported a startup failure for, if it named one. */
 function startupFailureReason(envelope: RuntimeEnvelope | null): string {
@@ -569,43 +562,10 @@ function Content() {
   // Startup resolves one record at a time and waits for any that an enclosing
   // script has to create, so a terminal answer can be a few seconds out. Poll
   // for it rather than reading the first status after connect.
-  const awaitStartupOutcome = useCallback(async (
-    appId: number, connected: RuntimeEnvelope,
-  ): Promise<"applied" | "pending" | "failed"> => {
-    // A table can chain many actions, so the budget is per action rather than
-    // for the whole startup: every action the bridge finishes is proof it is
-    // working rather than stuck, and earns the next one its own budget.
-    //
-    // Progress comes from the bridge's own monotonic counter where it publishes
-    // one. Counting generation-0 results instead stopped growing after the
-    // bridge's 128-result window filled, so a large plan whose later actions
-    // needed materialization or async activation looked stalled and was
-    // reported pending while it was still advancing.
-    const settledActions = (envelope: RuntimeEnvelope) => {
-      const published = envelope.status?.startup_completed;
-      if (typeof published === "number") return published;
-      return (envelope.status?.results ?? []).filter((result) => result.generation === 0).length;
-    };
-    let observed = connected;
-    let settled = settledActions(observed);
-    let deadline = monotonicNow() + BRIDGE_STARTUP_ACTION_BUDGET_MS;
-    for (;;) {
-      const state = observed.status?.startup_state;
-      // A bridge from before this contract reports nothing. Treating that as a
-      // failure would break auto-load for a Cheat Engine still running from
-      // before an update, so accept it as the old best-effort behaviour.
-      if (state === undefined || state === null || state === "applied") return "applied";
-      if (state === "failed" || state === "failed_rolled_back" || state === "failed_partial") return "failed";
-      if (monotonicNow() >= deadline) return "pending";
-      await new Promise((resolve) => setTimeout(resolve, STARTUP_OUTCOME_DELAY_MS));
-      observed = await refreshRuntime(appId);
-      const observedSettled = settledActions(observed);
-      if (observedSettled > settled) {
-        settled = observedSettled;
-        deadline = monotonicNow() + BRIDGE_STARTUP_ACTION_BUDGET_MS;
-      }
-    }
-  }, [refreshRuntime]);
+  const awaitStartupOutcome = useCallback(
+    (appId: number, connected: RuntimeEnvelope): Promise<StartupOutcome> => awaitBridgeStartup(connected, () => refreshRuntime(appId)),
+    [refreshRuntime],
+  );
 
   /**
    * Let a started Cheat Engine finish applying startup, then reconcile what it
@@ -4739,7 +4699,7 @@ function Content() {
       onMemoryWarning={() => {
         if (!memoryWarning) return;
         logUi("panel.memory_warning_opened", { app_id: memoryWarning.app_id, level: memoryWarning.level });
-        showMemoryWarning(memoryWarning);
+        void openStandingWarning(memoryWarning);
       }}
       onAdvanced={() => openAdvanced()}
       busy={busy || (managedCE === null && managedCEError === null)}

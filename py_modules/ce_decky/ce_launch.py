@@ -2090,6 +2090,14 @@ def owned_descriptor_pids(
     return ("gone", ())
 
 
+class OwnedSessionChanged(ValueError):
+    """A stop named one owned session, and the game's Cheat Engine is another.
+
+    Raised before anything is put down or signalled, so a caller holding an
+    older session's authority, a Revoke or a memory warning, changes nothing.
+    """
+
+
 # How long a memory measurement may confirm the processes a complete scan found
 # instead of walking the table again. The confirmation sees only those PIDs, so
 # a process Cheat Engine starts later is found by the next walk, at most this
@@ -3140,7 +3148,7 @@ class CELaunchSupervisor:
         current = self.current_for_app(app_id)
         if current is not None:
             if expected_session_id is not None and current["session_id"] != expected_session_id:
-                raise ValueError("owned session changed; refresh before revoking it")
+                raise OwnedSessionChanged("owned session changed; refresh before revoking it")
             if current.get("pid") is None and not await self._settle_unforked(str(current["operation_id"])):
                 # Nothing forked, so there is no Cheat Engine to ask to put
                 # anything down and nothing of it was in the game.
@@ -3159,7 +3167,7 @@ class CELaunchSupervisor:
         if recovered is None:
             return {"stopped": False, "operation": None, "recovered": False, "quiesce": None}
         if expected_session_id is not None and recovered["session_id"] != expected_session_id:
-            raise ValueError("owned session changed; refresh before revoking it")
+            raise OwnedSessionChanged("owned session changed; refresh before revoking it")
         quiesced = await self._put_records_down(app_id)
         session_id = str(recovered["session_id"])
         # Before the signal: a status read may prove the process gone while
@@ -4767,6 +4775,14 @@ class CELaunchSupervisor:
             state, process, system = await asyncio.to_thread(measure)
             if process is None or system is None:
                 return state
+            # The record may have been closed while the measurement ran: a
+            # stop, an exit or a takeover. What it read then is about a launch
+            # that is over, and a warning about one would offer to stop
+            # whichever Cheat Engine the game has now.
+            with self._state_lock:
+                still_live = self._memory_live.get(session_id) is entry
+            if not still_live:
+                return state
             reason = track.observe(process, system, time.time(), phase)
             if reason is not None:
                 log_activity(
@@ -4796,7 +4812,9 @@ class CELaunchSupervisor:
         reached and says whether the frontend was handed it. Telling the
         frontend is best effort and never reaches the supervisor loop.
         """
-        payload = {"app_id": entry["app_id"], "session": session_id[:12], **reached}
+        # The full session is what the frontend's Restart and Stop name, and the
+        # backend stops nothing else with it; the prefix is what the logs carry.
+        payload = {"app_id": entry["app_id"], "session": session_id[:12], "session_id": session_id, **reached}
         delivered = False
         sink = self.memory_warning_sink
         if sink is not None:
@@ -4812,7 +4830,7 @@ class CELaunchSupervisor:
             window=entry["window"], delivered=delivered,
             memory_level=reached.get("level"),
             # `level` is the logger's own argument, so the level goes above.
-            **{key: value for key, value in payload.items() if key not in {"at", "level"}},
+            **{key: value for key, value in payload.items() if key not in {"at", "level", "session_id"}},
         )
 
     @staticmethod
@@ -4940,8 +4958,8 @@ class CELaunchSupervisor:
         with self._state_lock:
             live = [
                 {
-                    "session": session_id[:12], "app_id": entry["app_id"], "window": entry["window"],
-                    "state": "live", **(entry["track"].public() or {"samples": 0}),  # type: ignore[union-attr]
+                    "session": session_id[:12], "session_id": session_id,
+                    "app_id": entry["app_id"], "window": entry["window"], "state": "live", **(entry["track"].public() or {"samples": 0}),  # type: ignore[union-attr]
                 }
                 for session_id, entry in self._memory_live.items()
             ]

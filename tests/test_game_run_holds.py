@@ -991,3 +991,51 @@ def test_an_update_press_is_told_what_the_start_would_be_told(tmp_path: Path, mo
     assert service.get_update_blocker()["kind"] == "running_state_unavailable"
     _games(monkeypatch)
     assert service.get_update_blocker() == {"blocked": False, "kind": None, "reason": None}
+
+
+def _owned_by(service: PluginService, monkeypatch, session_id: str | None) -> list[int]:
+    """The game's Cheat Engine is this session, or none; counts any put-down."""
+    put_down: list[int] = []
+    current = None if session_id is None else {"session_id": session_id, "pid": 4242, "operation_id": "op-1"}
+    monkeypatch.setattr(service.ce_launch, "current_for_app", lambda app_id: current)
+    monkeypatch.setattr(service.ce_launch, "recover_owned_launch", lambda app_id: None)
+
+    async def put_records_down(app_id: int):
+        put_down.append(app_id)
+        return {"asked": True, "cleanup_confirmed": True, "records_unsettled": []}
+
+    async def stop(operation_id: str):
+        return {"state": "stopped", "operation_id": operation_id}
+
+    monkeypatch.setattr(service.ce_launch, "_put_records_down", put_records_down)
+    monkeypatch.setattr(service.ce_launch, "stop", stop)
+    return put_down
+
+
+@pytest.mark.parametrize("now_running", ["b" * 36, None])
+def test_a_memory_warning_for_another_session_stops_nothing_and_holds_nothing(tmp_path: Path, monkeypatch, now_running):
+    """A warning that outlived its launch cannot stop the one that replaced it."""
+    service = _service(tmp_path)
+    put_down = _owned_by(service, monkeypatch, now_running)
+    with pytest.raises(ValueError, match="no longer running"):
+        asyncio.run(service.stop_ce_for_game(10, None, True, "a" * 36))
+    assert put_down == []
+    assert service._public_run_holds(10) == {"dirty": None, "autoload_held": False, "error": None, "unreadable": False}
+
+
+def test_a_memory_warning_for_the_running_session_stops_it(tmp_path: Path, monkeypatch):
+    service = _service(tmp_path)
+    monkeypatch.setattr(service_module, "capture_run_identities", lambda app_id, names: (_identity(),))
+    monkeypatch.setattr(service_module, "run_identities_gone", lambda identities: False)
+    monkeypatch.setattr(service, "_session_targets", lambda prepared: ("game.exe",))
+    monkeypatch.setattr(service.session_store, "load_current", lambda app_id: object())
+    put_down = _owned_by(service, monkeypatch, "a" * 36)
+    result = asyncio.run(service.stop_ce_for_game(10, None, True, "a" * 36))
+    assert result["stopped"] is True and put_down == [10]
+    assert service._public_run_holds(10)["autoload_held"] is True
+
+
+def test_a_stop_names_a_table_or_a_session_never_both(tmp_path: Path):
+    service = _service(tmp_path)
+    with pytest.raises(ValueError, match="not both"):
+        asyncio.run(service.stop_ce_for_game(10, "c" * 64, True, "a" * 36))

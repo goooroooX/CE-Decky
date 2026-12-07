@@ -33,6 +33,7 @@ from .ce_archive_import import (
 )
 from .ce_launch import (
     CELaunchSupervisor,
+    OwnedSessionChanged,
     SpawnGate,
     capture_run_identities,
     run_identities_gone,
@@ -336,6 +337,12 @@ UNSTATED_AUTOLOAD_OFF_REFUSAL = (
 UNSTATED_START_REFUSAL = (
     "Cheat Engine was stopped in this game, and this panel is from before CE Decky was updated, so it cannot "
     "say whether you asked for this start. Close and reopen the panel, then start it again."
+)
+# A memory warning's Restart or Stop, pressed after the Cheat Engine it was
+# about had ended or been replaced: nothing is stopped and nothing is started.
+MEMORY_WARNING_SESSION_GONE = (
+    "The Cheat Engine this warning was about is no longer running, so nothing was stopped or started. "
+    "Open CE Decky to see the one running now."
 )
 QUIESCE_POLL_SECONDS = 0.25
 
@@ -5662,6 +5669,7 @@ class PluginService:
 
     async def stop_ce_for_game(
         self, app_id: int, table_sha256: str | None = None, hold_autoload: bool = False,
+        expected_session_id: str | None = None,
     ) -> dict[str, object]:
         """Stop the owned Cheat Engine, and hold the game where the stop says to.
 
@@ -5669,16 +5677,30 @@ class PluginService:
         the game gone holds that game from every start until the run is over.
         One the user asked for (`hold_autoload`) also holds Auto-load, which
         would otherwise start the table straight back.
+
+        `expected_session_id` is what a memory warning's Restart and Stop send:
+        the exact session the warning was about. A game whose Cheat Engine is
+        another session, or none at all, is refused before anything is put
+        down or held, so a warning that outlived its launch cannot stop the
+        one that replaced it.
         """
         if not isinstance(hold_autoload, bool):
             raise ValueError("hold_autoload must be a boolean")
         if isinstance(app_id, bool) or not isinstance(app_id, int):
             raise ValueError("AppID must be an integer")
+        if expected_session_id is not None:
+            if not isinstance(expected_session_id, str) or not 0 < len(expected_session_id) <= 128:
+                raise ValueError("expected session must be an exact session identity")
+            if table_sha256 is not None:
+                raise ValueError("a stop names either a table or a session, not both")
         # Before anything is stopped: from here until the verdict is held, no
         # start in this game is admitted.
         transition, evidence = self._begin_run_transition(app_id)
         try:
-            result = await self._stop_ce_for_game(app_id, table_sha256)
+            if expected_session_id is not None:
+                result = await self._stop_expected_session(app_id, expected_session_id)
+            else:
+                result = await self._stop_ce_for_game(app_id, table_sha256)
             if result.get("stopped"):
                 await drained_to_thread(self._hold_after_stop, app_id, result, hold_autoload, evidence)
             return result
@@ -5710,6 +5732,20 @@ class PluginService:
                 self._hold_run(app_id, "stopped", 0, evidence["stopped"])
             except (OSError, ValueError, RuntimeError) as exc:
                 log_failure(self.logger, "run_hold.persist_failed", exc, expected=True, app_id=app_id)
+
+    async def _stop_expected_session(self, app_id: int, expected_session_id: str) -> dict[str, object]:
+        """Stop this game's Cheat Engine only if it is still the named session."""
+        try:
+            result = await self.ce_launch.stop_for_app(app_id, expected_session_id=expected_session_id)
+        except OwnedSessionChanged:
+            result = None
+        if result is None or (not result.get("stopped") and not result.get("recovered") and result.get("operation") is None):
+            log_activity(
+                self.logger, "info", "launch.stop_refused_session_gone", app_id=app_id,
+                session=expected_session_id[:12], replaced=result is None,
+            )
+            raise ValueError(MEMORY_WARNING_SESSION_GONE)
+        return result
 
     async def _stop_ce_for_game(self, app_id: int, table_sha256: str | None = None) -> dict[str, object]:
         """A Revoke stop carries exact table and captured owned session authority."""

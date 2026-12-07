@@ -845,27 +845,39 @@ export interface GameRunHolds {
 }
 
 /**
- * One level of the memory warning, as the backend decided it.
+ * What a memory warning says about Cheat Engine and the device.
  *
  * Sizes are MiB and the rate MiB an hour, each `null` where the backend could
- * not read it. Said once per level per launch: `warning` while there is still
- * time, `critical` once the device itself is short.
+ * not read it; the rate is negative while Cheat Engine gives memory back.
  */
-export interface CEMemoryWarningLevel {
-  level: "warning" | "critical";
+export interface CEMemoryFigures {
   ce_mib: number | null;
   grown_mib: number | null;
   rate_mib_per_hour: number | null;
   available_mib: number | null;
+  available_percent?: number | null;
   total_mib: number | null;
   minutes_left: number | null;
+}
+
+/**
+ * One level of the memory warning, as the backend decided it, with the figures
+ * it was decided on. Said once per level per launch: `warning` while there is
+ * still time, `critical` once the device itself is short.
+ */
+export interface CEMemoryWarningLevel extends CEMemoryFigures {
+  level: "warning" | "critical";
 }
 
 /** A live owned launch's memory, as far as the panel reads it. */
 export interface CEMemoryLive {
   session: string;
+  /** The full session, which a warning's actions are bound to. */
+  session_id?: string;
   app_id: number;
   warnings?: CEMemoryWarningLevel[];
+  /** The warning's figures as of the latest measurement. */
+  current?: CEMemoryFigures | null;
 }
 
 export interface CELaunchCapability {

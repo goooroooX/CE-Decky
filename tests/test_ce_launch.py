@@ -5293,10 +5293,38 @@ def test_a_memory_warning_is_logged_and_handed_on_once(tmp_path: Path, monkeypat
     with caplog.at_level(logging.INFO, logger="ce-memory"):
         assert asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, "")) == "matched"
         assert asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, "")) == "matched"
-    assert sent == [{"app_id": 220, "session": SESSION[:12], **reached}]
+    assert sent == [{"app_id": 220, "session": SESSION[:12], "session_id": SESSION, **reached}]
     lines = [record.getMessage() for record in caplog.records if "event=ce_launch.memory_warning " in record.getMessage()]
     assert len(lines) == 1
     assert "memory_level=warning" in lines[0] and "delivered=true" in lines[0] and "minutes_left=30" in lines[0]
+
+
+def test_a_measurement_that_ends_after_its_launch_closed_warns_about_nothing(tmp_path: Path, monkeypatch):
+    """What a closed launch's last reading says would offer to stop the Cheat Engine after it."""
+    import ce_decky.ce_launch as module
+
+    supervisor = _memory_supervisor(tmp_path)
+    supervisor._memory_begin(SESSION, 220, window="launch")
+    _fake_measurement(monkeypatch, 3 * GIB_KIB)
+    track = supervisor._memory_live[SESSION]["track"]
+    track.warning = lambda: pytest.fail("a closed launch was judged")
+
+    def closed_while_reading():
+        # The stop lands while the worker thread is still reading.
+        with supervisor._state_lock:
+            supervisor._memory_live.pop(SESSION)
+        return _machine(60.0)
+
+    monkeypatch.setattr(module.ce_memory, "system_memory", closed_while_reading)
+    sent: list[object] = []
+
+    async def sink(payload):
+        sent.append(payload)
+        return True
+
+    supervisor.memory_warning_sink = sink
+    assert asyncio.run(supervisor._sample_memory(SESSION, DESCRIPTOR, DIGEST, "")) == "matched"
+    assert sent == [] and track.samples == 0
 
 
 def test_a_memory_warning_that_cannot_be_delivered_never_stops_the_measurement(tmp_path: Path, monkeypatch, caplog):

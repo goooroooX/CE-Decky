@@ -252,7 +252,7 @@ export const stopCELaunch = callable<[operationId: string], CELaunchStatus>("sto
  * that says nothing as the Auto-load it may be.
  */
 export const launchCEForGame = callable<[appId: number, protonToolId: string | null, automatic: boolean], CELaunchStatus>("launch_ce_for_game");
-export const stopCEForGame = callable<[appId: number, tableSha256?: string | null, holdAutoload?: boolean], StopResult>("stop_ce_for_game");
+export const stopCEForGame = callable<[appId: number, tableSha256?: string | null, holdAutoload?: boolean, expectedSessionId?: string | null], StopResult>("stop_ce_for_game");
 /** The user clears what holds this game from starting a table, having been told what it is. */
 export const clearGameRunHolds = callable<[appId: number], { cleared: string[]; run_holds: GameRunHolds }>("clear_game_run_holds");
 

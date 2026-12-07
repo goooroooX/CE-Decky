@@ -93,8 +93,9 @@ def test_frontend_command_wait_covers_the_bridge_per_command_budget():
 
 
 def test_frontend_startup_wait_covers_the_bridge_per_action_budget():
-    """The panel must not call a startup failed while the bridge is still within
-    its own declared budget for one action.
+    """The frontend must not call a startup failed while the bridge is still
+    within its own declared budget for one action, whether the panel started
+    Cheat Engine or a memory warning's Restart did.
 
     Auto-load waited a fixed total that was shorter than a single action's worst
     case, so it reported "the saved cheats had not been applied yet" for a
@@ -103,7 +104,7 @@ def test_frontend_startup_wait_covers_the_bridge_per_action_budget():
     """
     import re
 
-    panel = (Path(__file__).parents[1] / "src" / "index.tsx").read_text(encoding="utf-8")
+    panel = (Path(__file__).parents[1] / "src" / "startupOutcome.ts").read_text(encoding="utf-8")
 
     poll_ms = _lua_constant("POLL_MS")
     # One action can spend each of these in turn without publishing progress:
@@ -120,8 +121,8 @@ def test_frontend_startup_wait_covers_the_bridge_per_action_budget():
     # further heartbeat period on top of the wait itself.
     required_ms = worst_action_ms + _lua_constant("HEARTBEAT_MS")
 
-    match = re.search(r"const BRIDGE_STARTUP_ACTION_BUDGET_MS = ([\d_]+);", panel)
-    assert match is not None, "the panel no longer declares a per-action startup budget"
+    match = re.search(r"export const BRIDGE_STARTUP_ACTION_BUDGET_MS = ([\d_]+);", panel)
+    assert match is not None, "the frontend no longer declares a per-action startup budget"
     budget_ms = int(match.group(1).replace("_", ""))
     assert budget_ms >= required_ms, (
         f"the panel allows {budget_ms} ms per startup action while the bridge may take {required_ms} ms"

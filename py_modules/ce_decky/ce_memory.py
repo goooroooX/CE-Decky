@@ -309,9 +309,7 @@ class MemoryTrack:
         share = available_percent(sample)
         available = sample.get("mem_available_kib")
         rate = self.recent_kib_per_hour()
-        minutes_left: float | None = None
-        if isinstance(available, int) and rate is not None and rate > 0:
-            minutes_left = max(0.0, (available - WARN_FLOOR_KIB) * 60.0 / rate)
+        minutes_left = _minutes_left(available, rate)
         level: str | None = None
         if grown >= WARN_GROWTH_KIB and share is not None and share < LOW_AVAILABLE_PERCENT:
             level = "critical"
@@ -327,19 +325,34 @@ class MemoryTrack:
             level = "warning"
         if level is None:
             return None
-        reached: dict[str, object] = {
-            "level": level,
-            "at": now,
+        reached: dict[str, object] = {"level": level, **self.figures()}  # type: ignore[dict-item]
+        self.warnings.append(reached)
+        return reached
+
+    def figures(self) -> dict[str, object] | None:
+        """What a warning says, read from the latest running-phase measurement.
+
+        The same numbers whether a level was just reached or a warning already
+        given is being looked at again, so a dialog reopened minutes later shows
+        Cheat Engine and the device as they are now rather than as they were.
+        """
+        if self.first is None or self.last_running is None:
+            return None
+        sample = self.last_running
+        share = available_percent(sample)
+        available = sample.get("mem_available_kib")
+        rate = self.recent_kib_per_hour()
+        minutes_left = _minutes_left(available, rate)
+        return {
+            "at": float(sample["at"]),  # type: ignore[arg-type]
             "ce_mib": _mib(_footprint(sample)),
-            "grown_mib": _mib(grown),
+            "grown_mib": _mib(_footprint(sample) - _footprint(self.first)),
             "rate_mib_per_hour": round(rate / _KIB_PER_MIB, 1) if rate is not None else None,
             "available_mib": _mib(available),
             "available_percent": round(share, 1) if share is not None else None,
             "total_mib": _mib(sample.get("mem_total_kib")),
             "minutes_left": round(minutes_left) if minutes_left is not None else None,
         }
-        self.warnings.append(reached)
-        return reached
 
     def growth_mib_per_hour(self) -> float | None:
         """Growth across the running phase only, so loading a table is not a leak."""
@@ -375,6 +388,9 @@ class MemoryTrack:
             "last": dict(self.last),
             # What the user was told and when; empty when nothing was said.
             "warnings": [dict(item) for item in self.warnings],
+            # The same figures as of the latest measurement, which is what a
+            # warning that still stands is shown with.
+            "current": self.figures(),
         }
 
     def log_fields(self, now: float | None = None) -> dict[str, object]:
@@ -414,6 +430,13 @@ class MemoryTrack:
                 int(now - at) if now is not None and isinstance(at, (int, float)) and not isinstance(at, bool) else None
             ),
         }
+
+
+def _minutes_left(available: object, rate: float | None) -> float | None:
+    """Minutes until the device reaches the `earlyoom` floor at this rate, or None."""
+    if not isinstance(available, int) or rate is None or rate <= 0:
+        return None
+    return max(0.0, (available - WARN_FLOOR_KIB) * 60.0 / rate)
 
 
 def _footprint(sample: dict[str, object]) -> int:

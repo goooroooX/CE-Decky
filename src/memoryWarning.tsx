@@ -1,12 +1,13 @@
 import { addEventListener, removeEventListener, toaster } from "@decky/api";
 import { DialogButton, Focusable, ModalRoot, PanelSection, showModal } from "@decky/ui";
 
-import { getCELaunchCapability, launchCEForGame, pollCELaunch, stopCEForGame } from "./api";
+import { getCELaunchCapability, getRuntimeStatus, launchCEForGame, pollCELaunch, stopCEForGame } from "./api";
 import { ModalActions, modalActionStyle } from "./components/ModalActions";
 import { DensePanel, PanelRow, SectionHeading } from "./components/PanelDensity";
 import { monotonicNow } from "./elapsed";
 import { describeError } from "./errors";
 import { showActionFailure } from "./modals/ActionFailureModal";
+import { awaitBridgeStartup } from "./startupOutcome";
 import { logUi, logUiFailure, logUiWarning } from "./supportLog";
 import type { CELaunchCapability, CELaunchStatus, CEMemoryWarningLevel } from "./types";
 import { traceUiAction } from "./uiActions";
@@ -27,7 +28,9 @@ import { useUiSurface } from "./useUiSurface";
  *
  * Nothing is done for the user. The dialog offers the remedy - restarting
  * Cheat Engine gives back what it holds while the game keeps running - and
- * the user chooses it.
+ * the user chooses it. Every action is bound to the exact launch the warning
+ * is about: a warning outlives its Cheat Engine easily, through an exit, a
+ * restart or a table switch, and must never stop the one that came after.
  */
 export const MEMORY_WARNING_EVENT = "ce_memory_warning";
 
@@ -39,15 +42,26 @@ const LAUNCH_POLL_INTERVAL_MS = 700;
 const LAUNCH_POLL_TIMEOUT_MS = 10_000;
 
 export interface MemoryWarning extends CEMemoryWarningLevel {
+  available_percent: number | null;
   app_id: number;
-  /** The launch's session prefix, which is what makes a level once per launch. */
+  /** The launch's session prefix, for the support log. */
   session: string;
+  /**
+   * The launch's full session, which Restart and Stop name to the backend so
+   * they stop that Cheat Engine or nothing. `null` from a backend that did not
+   * send one, which no action is taken for.
+   */
+  session_id: string | null;
   /** Whether a restart switches the remembered cheats back on; `null` where unread. */
   autoload_enabled: boolean | null;
 }
 
 const measured = (value: unknown): number | null => (
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null
+);
+// A rate can be negative: Cheat Engine giving memory back is news too.
+const signed = (value: unknown): number | null => (
+  typeof value === "number" && Number.isFinite(value) ? value : null
 );
 
 /** The event's payload as this frontend reads it, or `null` for one it cannot. */
@@ -57,14 +71,18 @@ export function parseMemoryWarning(value: unknown): MemoryWarning | null {
   if (item.level !== "warning" && item.level !== "critical") return null;
   if (typeof item.app_id !== "number" || !Number.isSafeInteger(item.app_id) || item.app_id <= 0) return null;
   if (typeof item.session !== "string" || item.session.length === 0) return null;
+  const sessionId = typeof item.session_id === "string" && item.session_id.length > 0 && item.session_id.length <= 128
+    ? item.session_id : null;
   return {
     level: item.level,
     app_id: item.app_id,
     session: item.session,
+    session_id: sessionId,
     ce_mib: measured(item.ce_mib),
     grown_mib: measured(item.grown_mib),
-    rate_mib_per_hour: measured(item.rate_mib_per_hour),
+    rate_mib_per_hour: signed(item.rate_mib_per_hour),
     available_mib: measured(item.available_mib),
+    available_percent: measured(item.available_percent),
     total_mib: measured(item.total_mib),
     minutes_left: measured(item.minutes_left),
     autoload_enabled: typeof item.autoload_enabled === "boolean" ? item.autoload_enabled : null,
@@ -72,24 +90,31 @@ export function parseMemoryWarning(value: unknown): MemoryWarning | null {
 }
 
 /**
- * The warning that still stands for this game, read from the launch capability.
+ * The warning that still stands for this game, as of the launch's latest measurement.
  *
- * What a panel opened after the event, or a frontend that restarted and
- * missed it, shows. Only a live launch carries one, so it goes away with the
- * Cheat Engine it was about.
+ * The level is the last one the backend said; the figures are the launch's
+ * current ones, because a warning looked at again minutes later is read as
+ * now, and at the rates that make one, minutes are gigabytes. Only a live
+ * launch carries one, so it goes away with the Cheat Engine it was about. With
+ * `sessionId`, only that launch's warning is answered.
  */
 export function standingMemoryWarning(
   capability: CELaunchCapability | null | undefined,
   appId: number | null | undefined,
   autoloadEnabled: boolean | null,
+  sessionId: string | null = null,
 ): MemoryWarning | null {
   if (appId === null || appId === undefined) return null;
   for (const live of capability?.memory?.live ?? []) {
     if (live.app_id !== appId) continue;
+    if (sessionId !== null && live.session_id !== sessionId) continue;
     const levels = (live.warnings ?? []).filter((item) => item.level === "warning" || item.level === "critical");
     const last = levels[levels.length - 1];
     if (!last) continue;
-    return parseMemoryWarning({ ...last, app_id: appId, session: live.session, autoload_enabled: autoloadEnabled });
+    return parseMemoryWarning({
+      ...last, ...(live.current ?? {}), level: last.level,
+      app_id: appId, session: live.session, session_id: live.session_id ?? null, autoload_enabled: autoloadEnabled,
+    });
   }
   return null;
 }
@@ -106,10 +131,22 @@ function timeLeft(minutes: number): string {
   return `${Math.round(minutes / 60)} hours`;
 }
 
+const growing = (warning: MemoryWarning) => warning.rate_mib_per_hour !== null && warning.rate_mib_per_hour > 0;
+const notGrowing = (warning: MemoryWarning) => warning.rate_mib_per_hour !== null && warning.rate_mib_per_hour <= 0;
+
+/** The dialog's heading: how urgent it is now, not when it was first said. */
+export function memoryWarningHeading(warning: MemoryWarning): string {
+  if (warning.level === "critical" && (warning.available_percent === null || warning.available_percent < 10)) {
+    return "The device is running out of memory";
+  }
+  return growing(warning) ? "Cheat Engine keeps using more memory" : "Cheat Engine is holding a lot of memory";
+}
+
 /** What is happening, in one line. */
 export function memoryWarningHeadline(warning: MemoryWarning): string {
   const size = memoryAmount(warning.ce_mib);
-  return size ? `Cheat Engine is using ${size} and still growing` : "Cheat Engine keeps using more memory";
+  if (!size) return growing(warning) ? "Cheat Engine keeps using more memory" : "Cheat Engine is holding a lot of memory";
+  return growing(warning) ? `Cheat Engine is using ${size} and still growing` : `Cheat Engine is using ${size}`;
 }
 
 /** How fast, how much is left, and what running out does. */
@@ -117,11 +154,15 @@ export function memoryWarningDetail(warning: MemoryWarning): string {
   const sentences: string[] = [];
   const grown = memoryAmount(warning.grown_mib);
   const rate = memoryAmount(warning.rate_mib_per_hour);
-  if (grown) sentences.push(`It has grown by ${grown} since the table loaded${rate ? `, about ${rate} an hour` : ""}.`);
+  if (grown) {
+    const pace = growing(warning) && rate ? `, about ${rate} an hour` : notGrowing(warning) ? ", and is not growing now" : "";
+    sentences.push(`It has grown by ${grown} since the table loaded${pace}.`);
+  }
   const left = memoryAmount(warning.available_mib);
   const total = memoryAmount(warning.total_mib);
   if (left) {
-    const runsOut = warning.minutes_left !== null ? `, which at this rate runs out in about ${timeLeft(warning.minutes_left)}` : "";
+    const runsOut = growing(warning) && warning.minutes_left !== null
+      ? `, which at this rate runs out in about ${timeLeft(warning.minutes_left)}` : "";
     sentences.push(`The device has ${left}${total ? ` of ${total}` : ""} left${runsOut}.`);
   }
   sentences.push("When it runs out, the game can be closed or the device can stop responding.");
@@ -151,10 +192,10 @@ export function memoryWarningSummary(warning: MemoryWarning): { label: string; d
   const size = memoryAmount(warning.ce_mib);
   const rate = memoryAmount(warning.rate_mib_per_hour);
   const left = memoryAmount(warning.available_mib);
-  const parts = [rate ? `Growing about ${rate} an hour.` : "Still growing.", left ? `${left} left on the device.` : ""];
+  const pace = growing(warning) && rate ? `Growing about ${rate} an hour.` : notGrowing(warning) ? "Not growing now." : "";
   return {
-    label: size ? `CE is using ${size}` : "CE keeps growing",
-    description: parts.filter(Boolean).join(" "),
+    label: size ? `CE is using ${size}` : "CE is using a lot of memory",
+    description: [pace, left ? `${left} left on the device.` : ""].filter(Boolean).join(" "),
   };
 }
 
@@ -162,7 +203,7 @@ export function memoryWarningSummary(warning: MemoryWarning): { label: string; d
 export function memoryWarningToast(warning: MemoryWarning): string {
   const rate = memoryAmount(warning.rate_mib_per_hour);
   const left = memoryAmount(warning.available_mib);
-  return `${memoryWarningHeadline(warning)}${rate ? `, about ${rate} an hour` : ""}.`
+  return `${memoryWarningHeadline(warning)}${growing(warning) && rate ? `, about ${rate} an hour` : ""}.`
     + `${left ? ` ${left} of memory left.` : ""} Select this to see what to do.`;
 }
 
@@ -190,7 +231,7 @@ export function MemoryWarningModal({ warning, onRestart, onStop, onClose }: Moda
       <Focusable style={{ minWidth: 440, maxWidth: 680 }}>
         <DensePanel>
           <PanelSection>
-            <SectionHeading>{warning.level === "critical" ? "The device is running out of memory" : "Cheat Engine keeps using more memory"}</SectionHeading>
+            <SectionHeading>{memoryWarningHeading(warning)}</SectionHeading>
             <PanelRow tone="header" testId="memory-warning-dialog" label={memoryWarningHeadline(warning)} description={memoryWarningDetail(warning)} />
             <PanelRow testId="memory-warning-remedy" label="What to do" description={memoryWarningRemedy(warning)} />
           </PanelSection>
@@ -228,22 +269,35 @@ function notifyChanged(appId: number): void {
   }
 }
 
-// One dialog per warning. The toast's press and Steam's queued dialog can both
-// ask for it, and the panel's own row can ask again while it is up.
-let openDialog: { key: string; close: () => void } | null = null;
+const LEVEL_RANK = { warning: 1, critical: 2 } as const;
+const launchOf = (warning: MemoryWarning) => warning.session_id ?? warning.session;
+const warningKey = (warning: MemoryWarning) => `${launchOf(warning)}:${warning.level}`;
 
-const warningKey = (warning: MemoryWarning) => `${warning.session}:${warning.level}`;
+// One dialog at a time. The toast's press, Steam's queued dialog and the
+// panel's own row can all ask for it.
+let openDialog: { key: string; launch: string; level: MemoryWarning["level"]; close: () => void } | null = null;
 
-/** Show the dialog for this warning. Returns whether it is up. */
-export function showMemoryWarning(warning: MemoryWarning): boolean {
+/**
+ * Show the dialog for this warning. Returns whether it is up.
+ *
+ * `refreshed` is for figures read just now, which replace the same warning's
+ * dialog if it is up; without it a dialog already up for this warning is left
+ * alone. A lower level never replaces a higher one for the same launch.
+ */
+export function showMemoryWarning(warning: MemoryWarning, refreshed = false): boolean {
   const key = warningKey(warning);
-  if (openDialog?.key === key) return true;
-  // A critical level replaces the warning it follows rather than stacking on it.
+  if (openDialog && openDialog.launch === launchOf(warning) && LEVEL_RANK[openDialog.level] > LEVEL_RANK[warning.level]) {
+    logUi("memory_warning.lower_level_kept_out", warningFields(warning));
+    return true;
+  }
+  if (openDialog?.key === key && !refreshed) return true;
   openDialog?.close();
   try {
     let handle: { Close: () => void } | null = null;
     const entry = {
       key,
+      launch: launchOf(warning),
+      level: warning.level,
       close: () => {
         if (openDialog === entry) openDialog = null;
         handle?.Close();
@@ -252,8 +306,8 @@ export function showMemoryWarning(warning: MemoryWarning): boolean {
     handle = showModal(
       <MemoryWarningModal
         warning={warning}
-        onRestart={() => { entry.close(); void restartCheatEngine(warning.app_id); }}
-        onStop={() => { entry.close(); void stopCheatEngine(warning.app_id); }}
+        onRestart={() => { entry.close(); void restartCheatEngine(warning); }}
+        onStop={() => { entry.close(); void stopCheatEngine(warning); }}
         onClose={() => {
           logUi("memory_warning.kept_running", warningFields(warning));
           entry.close();
@@ -269,18 +323,55 @@ export function showMemoryWarning(warning: MemoryWarning): boolean {
   }
 }
 
+/**
+ * Show a warning that was given earlier, as it stands now, or say it is over.
+ *
+ * What the toast's press and Home's row open. Both can be pressed long after
+ * the warning was given, so the launch capability is read first: a launch that
+ * is no longer running has nothing to offer, and one that is gets the figures
+ * of its latest measurement.
+ */
+export async function openStandingWarning(warning: MemoryWarning): Promise<void> {
+  try {
+    const capability = await getCELaunchCapability(warning.app_id);
+    const now = warning.session_id === null
+      ? null
+      : standingMemoryWarning(capability, warning.app_id, warning.autoload_enabled, warning.session_id);
+    if (!now) {
+      logUi("memory_warning.no_longer_running", warningFields(warning));
+      toaster.toast({ title: "CE Decky", body: "The Cheat Engine that warning was about is no longer running." });
+      return;
+    }
+    showMemoryWarning(now, true);
+  } catch (cause) {
+    logUiFailure("memory_warning.standing_unread", cause, warningFields(warning));
+    toaster.toast({ title: "CE Decky", body: describeError(cause) });
+  }
+}
+
 // One restart or stop at a time. Two dialogs, or a dialog and a second press
 // on the panel's row, must not race each other through stop and start.
 let acting = false;
 
-async function stopForWarning(appId: number, action: "restart" | "stop"): Promise<void> {
+/** The exact launch an action may touch, or a refusal that names why there is none. */
+function sessionOf(warning: MemoryWarning): string {
+  if (warning.session_id === null) {
+    throw new Error("This warning does not say which Cheat Engine it was about, so nothing was stopped. Use Stop CE on the CE Decky panel.");
+  }
+  return warning.session_id;
+}
+
+async function stopForWarning(warning: MemoryWarning, action: "restart" | "stop"): Promise<void> {
+  const appId = warning.app_id;
   // Held like the panel's own Stop: Auto-load does not start this Cheat Engine
   // again by itself, so a panel that is open cannot race the restart below. A
-  // press is let past that hold, and the restart's start is a press.
-  const result = await stopCEForGame(appId, null, true);
+  // press is let past that hold, and the restart's start is a press. Named by
+  // its exact session, so a warning about a launch that has since ended or
+  // been replaced stops nothing, puts nothing down and holds nothing.
+  const result = await stopCEForGame(appId, null, true, sessionOf(warning));
   const quiesce = result.quiesce ?? null;
   logUi("memory_warning.stopped", {
-    app_id: appId, action, stopped: result.stopped, recovered: result.recovered,
+    app_id: appId, session: warning.session, action, stopped: result.stopped, recovered: result.recovered,
     quiesce_confirmed: quiesce?.cleanup_confirmed ?? null,
     unsettled: (quiesce?.records_unsettled ?? []).join(",") || null,
   });
@@ -321,23 +412,28 @@ async function awaitLaunch(started: CELaunchStatus): Promise<CELaunchStatus> {
 }
 
 /**
- * Stop this game's Cheat Engine and start it again for the same table.
+ * Stop the warned-about Cheat Engine and start this game's table again.
  *
  * The same backend calls the panel's own Stop and Start make, and the start
  * says it was pressed (`automatic` is false), because it was: a game with
- * Auto-load off refuses a start that cannot say so. Which cheats come back is
- * the backend's startup plan, the same one any start of this table uses.
+ * Auto-load off refuses a start that cannot say so. A bridge that answers is
+ * not yet a restart that worked, so this holds the fresh session to what the
+ * panel holds its own start to - the exact new session, attached, the table
+ * loaded - and then waits for its startup plan as the panel does, saying which
+ * of applied, still going and failed it came to.
  */
-export async function restartCheatEngine(appId: number): Promise<void> {
+export async function restartCheatEngine(warning: MemoryWarning): Promise<void> {
+  const appId = warning.app_id;
   if (acting) {
     logUiWarning("memory_warning.action_refused_busy", { app_id: appId, action: "restart" });
     return;
   }
   acting = true;
   try {
-    logUi("memory_warning.restart_requested", { app_id: appId });
+    logUi("memory_warning.restart_requested", { app_id: appId, session: warning.session });
+    sessionOf(warning);
     toaster.toast({ title: "CE Decky", body: "Restarting Cheat Engine. Any cheats still on are switched off first." });
-    await stopForWarning(appId, "restart");
+    await stopForWarning(warning, "restart");
     const capability = await getCELaunchCapability(appId);
     if (!capability.ce_ready) throw new Error(capability.reason || "Cheat Engine is not ready.");
     if (!capability.game?.running) {
@@ -355,8 +451,34 @@ export async function restartCheatEngine(appId: number): Promise<void> {
       });
       throw new Error(outcome.error || outcome.message || "Cheat Engine did not connect to the game again.");
     }
-    logUi("memory_warning.restarted", { app_id: appId, session: outcome.session_id.slice(0, 12) });
-    toaster.toast({ title: "CE Decky", body: "Cheat Engine restarted; the game kept running." });
+    const runtime = await getRuntimeStatus(appId);
+    const session = outcome.session_id;
+    if (!runtime.connected || runtime.prepared?.session_id !== session || runtime.status?.session_id !== session) {
+      logUiWarning("memory_warning.restart_session_unconfirmed", { app_id: appId, session: session.slice(0, 12) });
+      throw new Error("Cheat Engine started again, but CE Decky could not confirm it is the fresh session. Open CE Decky to check it.");
+    }
+    if (runtime.status?.table_load_state === "failed") {
+      logUiWarning("memory_warning.restart_table_not_loaded", {
+        app_id: appId, route: runtime.status?.table_load_route ?? null, error: runtime.status?.table_load_error ?? null,
+      });
+      throw new Error(runtime.status?.table_load_error || "Cheat Engine started again and attached to the game, but it could not open this table.");
+    }
+    if (!runtime.status?.attached) {
+      logUiWarning("memory_warning.restart_not_attached", { app_id: appId, session: session.slice(0, 12) });
+      throw new Error("Cheat Engine started again, but it has not attached to the game. Open CE Decky to attach it.");
+    }
+    const startup = await awaitBridgeStartup(runtime, () => getRuntimeStatus(appId));
+    notifyChanged(appId);
+    logUi("memory_warning.restarted", { app_id: appId, session: session.slice(0, 12), startup });
+    if (startup === "failed") {
+      throw new Error("Cheat Engine restarted and the game kept running, but your saved cheats could not all be switched back on. Open CE Decky to switch them on.");
+    }
+    toaster.toast({
+      title: "CE Decky",
+      body: startup === "pending"
+        ? "Cheat Engine restarted; the game kept running. Your saved cheats are still being switched on."
+        : "Cheat Engine restarted; the game kept running.",
+    });
   } catch (cause) {
     logUiFailure("memory_warning.restart_failed", cause, { app_id: appId });
     if (!showActionFailure("Restarting Cheat Engine", cause)) {
@@ -367,17 +489,19 @@ export async function restartCheatEngine(appId: number): Promise<void> {
   }
 }
 
-/** Stop this game's Cheat Engine, as the panel's own Stop does. */
-export async function stopCheatEngine(appId: number): Promise<void> {
+/** Stop the warned-about Cheat Engine, as the panel's own Stop does. */
+export async function stopCheatEngine(warning: MemoryWarning): Promise<void> {
+  const appId = warning.app_id;
   if (acting) {
     logUiWarning("memory_warning.action_refused_busy", { app_id: appId, action: "stop" });
     return;
   }
   acting = true;
   try {
-    logUi("memory_warning.stop_requested", { app_id: appId });
+    logUi("memory_warning.stop_requested", { app_id: appId, session: warning.session });
+    sessionOf(warning);
     toaster.toast({ title: "CE Decky", body: "Stopping Cheat Engine. Any cheats still on are switched off first." });
-    await stopForWarning(appId, "stop");
+    await stopForWarning(warning, "stop");
   } catch (cause) {
     logUiFailure("memory_warning.stop_failed", cause, { app_id: appId });
     if (!showActionFailure("Stopping Cheat Engine", cause)) {
@@ -410,8 +534,10 @@ function onMemoryWarning(payload: unknown): void {
       critical: true,
       duration: TOAST_DURATION_MS,
       onClick: () => {
+        // Pressed whenever the user gets to it, so it is read again rather
+        // than trusted: the launch may be over, or its figures moved on.
         logUi("memory_warning.toast_pressed", warningFields(warning));
-        showMemoryWarning(warning);
+        void openStandingWarning(warning);
       },
     });
     logUi("memory_warning.toast_shown", warningFields(warning));

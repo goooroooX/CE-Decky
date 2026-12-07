@@ -542,8 +542,11 @@ class Plugin:
             self._svc().launch_ce_for_game(app_id, proton_tool_id, automatic), label="launch_ce_for_game",
         )
 
-    async def stop_ce_for_game(self, app_id: int, table_sha256: str | None = None, hold_autoload: bool = False):
-        operation = self._svc().stop_ce_for_game(app_id, table_sha256, hold_autoload)
+    async def stop_ce_for_game(
+        self, app_id: int, table_sha256: str | None = None, hold_autoload: bool = False,
+        expected_session_id: str | None = None,
+    ):
+        operation = self._svc().stop_ce_for_game(app_id, table_sha256, hold_autoload, expected_session_id)
         return await self.operations.create(operation, label="stop_ce_for_game")
 
     async def clear_game_run_holds(self, app_id: int):
