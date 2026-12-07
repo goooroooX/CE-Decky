@@ -126,6 +126,41 @@ def test_stop_is_refused_while_ce_deckys_own_cheat_engine_is_attached(tmp_path: 
     assert sent == []
 
 
+def test_stop_ce_stops_cheat_engine_through_the_backend_before_the_game(tmp_path: Path):
+    import shutil
+
+    proc = tmp_path / "proc"
+    _process(proc, 200, 1, {"SteamAppId": "900001"})
+    _process(proc, 250, 1, {"SteamAppId": "900001", "CE_DECKY_DESCRIPTOR": "x", "CE_DECKY_DESCRIPTOR_SHA256": "y"})
+    order: list[object] = []
+
+    def stop_cheat_engine(app_id: int) -> dict[str, object]:
+        order.append(("stop_ce", app_id))
+        shutil.rmtree(proc / "250")
+        return {"stopped": True, "quiesce": {"cleanup_confirmed": True, "records_unsettled": []}}
+
+    def kill(pid: int, number: int) -> None:
+        order.append((pid, number))
+        shutil.rmtree(proc / str(pid), ignore_errors=True)
+
+    answer = launcher.stop(900001, wait_seconds=5, proc_root=proc, kill=kill, own_pid=999,
+                           stop_cheat_engine=stop_cheat_engine, sleep=lambda _s: None)
+    assert order == [("stop_ce", 900001), (200, launcher.signal.SIGTERM)]
+    assert answer["running"] is False and answer["cheat_engine"] == {"stopped": True, "cleanup_confirmed": True, "unsettled": []}
+
+
+def test_stop_ce_leaves_the_game_running_when_the_backend_did_not_prove_its_stop(tmp_path: Path):
+    proc = tmp_path / "proc"
+    _process(proc, 200, 1, {"SteamAppId": "900001"})
+    _process(proc, 250, 1, {"SteamAppId": "900001", "CE_DECKY_DESCRIPTOR": "x", "CE_DECKY_DESCRIPTOR_SHA256": "y"})
+    sent: list[tuple[int, int]] = []
+
+    with pytest.raises(ValueError, match="did not prove its Cheat Engine stopped"):
+        launcher.stop(900001, wait_seconds=5, proc_root=proc, kill=lambda pid, number: sent.append((pid, number)),
+                      own_pid=999, stop_cheat_engine=lambda _app: {"stopped": False, "recovered": True})
+    assert sent == []
+
+
 def test_a_shortcut_is_taken_from_the_profile_or_from_the_caller_never_from_the_number(tmp_path: Path):
     from ce_decky.profiles import ProfileStore
 

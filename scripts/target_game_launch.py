@@ -55,9 +55,10 @@ from pathlib import Path
 from typing import Callable
 
 if __package__:
-    from . import host_platform
+    from . import host_platform, target_plugin_rpc
 else:
     import host_platform
+    import target_plugin_rpc
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_ROOT = ROOT / "py_modules"
@@ -274,15 +275,46 @@ def stop(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     own_pid: int | None = None,
+    stop_cheat_engine: Callable[[int], object] | None = None,
 ) -> dict[str, object]:
+    """End the game's processes by PID, TERM then KILL.
+
+    A game CE Decky's own Cheat Engine is attached to is refused, because
+    ending it under a live session is the plugin's stop to make. With
+    `stop_cheat_engine`, that stop is made first through the backend, and the
+    game is ended only once the backend proved Cheat Engine stopped and its
+    processes have left.
+    """
     protected = _ancestors(own_pid if own_pid is not None else os.getpid(), proc_root)
     game, owned = game_processes(app_id, proc_root, protected)
+    cheat_engine: dict[str, object] | None = None
+    if owned and stop_cheat_engine is not None:
+        answer = stop_cheat_engine(app_id)
+        answer = answer if isinstance(answer, dict) else {}
+        quiesce = answer.get("quiesce") if isinstance(answer.get("quiesce"), dict) else {}
+        cheat_engine = {
+            "stopped": answer.get("stopped") is True,
+            "cleanup_confirmed": quiesce.get("cleanup_confirmed"),
+            "unsettled": list(quiesce.get("records_unsettled") or []),
+        }
+        if answer.get("stopped") is not True:
+            raise ValueError("the backend did not prove its Cheat Engine stopped, so the game was left running")
+        waited = clock()
+        while owned and clock() - waited < wait_seconds:
+            sleep(0.5)
+            game, owned = game_processes(app_id, proc_root, protected)
+    if owned and cheat_engine is not None:
+        raise ValueError(
+            f"the backend stopped its Cheat Engine, but its processes were still there after {wait_seconds:g}s,"
+            " so the game was left running"
+        )
     if owned:
         raise ValueError(
-            "CE Decky's own Cheat Engine is still attached to this game; stop it from the panel first"
+            "CE Decky's own Cheat Engine is still attached to this game; stop it from the panel first, or give --stop-ce"
         )
     if not game:
-        return {"app_id": app_id, "running": False, "terminated": [], "killed": [], "survivors": [], "seconds": 0.0}
+        return {"app_id": app_id, "running": False, "terminated": [], "killed": [], "survivors": [], "seconds": 0.0,
+                "cheat_engine": cheat_engine}
 
     def signal_all(pids: list[int], number: int) -> list[int]:
         sent: list[int] = []
@@ -313,7 +345,7 @@ def stop(
                 break
             sleep(0.5)
     return {"app_id": app_id, "running": bool(survivors), "terminated": terminated, "killed": killed,
-            "survivors": survivors, "seconds": round(clock() - started, 1)}
+            "survivors": survivors, "seconds": round(clock() - started, 1), "cheat_engine": cheat_engine}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -337,6 +369,10 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--through-launcher", action="store_true",
                              help="start a shortcut whose program is not the game's own target process, such as"
                                   " a launcher; only for a game known to be installed, because a launcher may install it")
+        if name == "stop":
+            sub.add_argument("--stop-ce", action="store_true",
+                             help="first stop CE Decky's own Cheat Engine through the backend, as the panel's Stop "
+                                  "does, with Auto-load held; the game is ended only once that stop is proven")
         sub.add_argument("--json", action="store_true", help="print the whole answer as JSON")
     args = parser.parse_args(argv)
     try:
@@ -369,17 +405,27 @@ def main(argv: list[str] | None = None) -> int:
                 line = (f"game launch: AppID {args.appid} is running after {answer['seconds']}s,"
                         f" but {target_process} was not present within {args.wait_seconds:g}s")
         else:
-            answer = stop(args.appid, wait_seconds=args.wait_seconds)
+            answer = stop(
+                args.appid, wait_seconds=args.wait_seconds,
+                stop_cheat_engine=(
+                    (lambda app_id: target_plugin_rpc.call(
+                        "stop_ce_for_game", [app_id, None, True], target_plugin_rpc.DEFAULT_DECKY_URL, 60,
+                    )) if args.stop_ce else None
+                ),
+            )
             if not answer["terminated"]:
                 line = f"game stop: AppID {args.appid} was not running"
             elif answer["running"]:
                 line = (f"game stop: AppID {args.appid} is still running: {len(answer['survivors'])} processes"
                         f" outlived TERM and KILL ({', '.join(map(str, answer['survivors'][:8]))})")
             else:
-                line = (f"game stop: AppID {args.appid} ended; TERM to {len(answer['terminated'])} processes"
+                line = ((f"game stop: Cheat Engine stopped through the backend first; " if answer["cheat_engine"] else "game stop: ")
+                        + f"AppID {args.appid} ended; TERM to {len(answer['terminated'])} processes"
                         + (f", KILL to {len(answer['killed'])} still there after {args.wait_seconds:g}s" if answer["killed"] else "")
                         + f", {answer['seconds']}s")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
+        # `RuntimeError` is the backend refusing the Cheat Engine stop, or its
+        # answer being lost: either way the game was left running.
         print(f"game {args.command}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     print(json.dumps(answer, indent=2, sort_keys=True) if args.json else line)
