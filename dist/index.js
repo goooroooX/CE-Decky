@@ -14765,18 +14765,62 @@ function subscribeAuthorityChanged(listener) {
 // the bridge's own numbers.
 const BRIDGE_STARTUP_ACTION_BUDGET_MS = 26000;
 const STARTUP_OUTCOME_DELAY_MS = 500;
+class StartupInterrupted extends Error {
+    constructor(reason, message) {
+        super(message);
+        this.name = "StartupInterrupted";
+        this.reason = reason;
+    }
+}
+/** What a started Cheat Engine that could not open its table is told as. */
+const TABLE_NOT_OPENED = "Cheat Engine started and attached to the game, but it could not open this table.";
+/** Whether this read is still about `session`, and if not, whether that is proven. */
+function sessionVerdict(envelope, session) {
+    if (envelope.terminal_reason)
+        return "ended";
+    if (!envelope.prepared)
+        return "ended";
+    if (envelope.prepared.session_id !== session)
+        return "replaced";
+    if (envelope.status && envelope.status.session_id !== session)
+        return "replaced";
+    if (!envelope.connected || !envelope.status)
+        return "unanswered";
+    return "current";
+}
+const INTERRUPTED = {
+    ended: "Cheat Engine stopped before the table finished starting.",
+    replaced: "Another Cheat Engine took this game over before the table finished starting.",
+    unanswered: "Cheat Engine stopped answering before the table finished starting.",
+    table_unopened: "Cheat Engine is running, but it has not opened the table.",
+};
 /**
- * Wait for a started Cheat Engine's startup plan to settle, and say how.
+ * Wait for a started Cheat Engine's table to open and its startup plan to
+ * settle, and say how.
  *
  * Shared by the panel and by anything that starts Cheat Engine while the panel
  * is closed, so both read the same terminal states with the same budget. The
  * caller says how to read the runtime again; the panel's read also publishes
  * what it read.
+ *
+ * Every read is held to the session `connected` was about. A bridge that
+ * attached can still be opening its table, and an empty startup plan reports
+ * `applied` from its first heartbeat, so `applied` is the answer only once the
+ * table is open too. A Cheat Engine that exits, or a session that replaces
+ * this one, ends the wait with `StartupInterrupted` rather than with an answer
+ * about a startup nobody is running any more; so does a table the bridge could
+ * not open, or one still unopened, or a bridge still silent, once the budget
+ * runs out.
  */
 async function awaitBridgeStartup(connected, readRuntime) {
+    const session = connected.prepared?.session_id;
+    if (!session)
+        throw new StartupInterrupted("ended", INTERRUPTED.ended);
     // A table can chain many actions, so the budget is per action rather than
     // for the whole startup: every action the bridge finishes is proof it is
-    // working rather than stuck, and earns the next one its own budget.
+    // working rather than stuck, and earns the next one its own budget. The
+    // bridge gives up on a table it cannot open well inside one action's budget,
+    // so waiting for the table costs no budget of its own.
     //
     // Progress comes from the bridge's own monotonic counter where it publishes
     // one. Counting generation-0 results instead stopped growing after the
@@ -14793,16 +14837,31 @@ async function awaitBridgeStartup(connected, readRuntime) {
     let settled = settledActions(observed);
     let deadline = monotonicNow() + BRIDGE_STARTUP_ACTION_BUDGET_MS;
     for (;;) {
-        const state = observed.status?.startup_state;
-        // A bridge from before this contract reports nothing. Treating that as a
-        // failure would break auto-load for a Cheat Engine still running from
-        // before an update, so accept it as the old best-effort behaviour.
-        if (state === undefined || state === null || state === "applied")
-            return "applied";
-        if (state === "failed" || state === "failed_rolled_back" || state === "failed_partial")
-            return "failed";
-        if (monotonicNow() >= deadline)
+        const verdict = sessionVerdict(observed, session);
+        if (verdict === "ended" || verdict === "replaced")
+            throw new StartupInterrupted(verdict, INTERRUPTED[verdict]);
+        const load = observed.status?.table_load_state;
+        if (verdict === "current") {
+            if (load === "failed") {
+                throw new StartupInterrupted("table_failed", observed.status?.table_load_error || TABLE_NOT_OPENED);
+            }
+            const state = observed.status?.startup_state;
+            if (state === "failed" || state === "failed_rolled_back" || state === "failed_partial")
+                return "failed";
+            // A bridge from before this contract reports neither field. Treating
+            // that as a failure would break auto-load for a Cheat Engine still
+            // running from before an update, so a connected one of this exact
+            // session is accepted as the old best-effort behaviour.
+            if (load !== "pending" && (state === undefined || state === null || state === "applied"))
+                return "applied";
+        }
+        if (monotonicNow() >= deadline) {
+            if (verdict === "unanswered")
+                throw new StartupInterrupted("unanswered", INTERRUPTED.unanswered);
+            if (load === "pending")
+                throw new StartupInterrupted("table_unopened", INTERRUPTED.table_unopened);
             return "pending";
+        }
         await new Promise((resolve) => setTimeout(resolve, STARTUP_OUTCOME_DELAY_MS));
         observed = await readRuntime();
         const observedSettled = settledActions(observed);
@@ -14810,6 +14869,40 @@ async function awaitBridgeStartup(connected, readRuntime) {
             settled = observedSettled;
             deadline = monotonicNow() + BRIDGE_STARTUP_ACTION_BUDGET_MS;
         }
+    }
+}
+/**
+ * Name the cheats a successful startup left on that nobody chose.
+ *
+ * Every path that says a startup succeeded owes this, because what it says is
+ * about the cheats the user chose and these are running beside them: a script
+ * startup started brought its author's defaults, and the ones whose code was
+ * not read as surviving being written off stay on. The backend answers from
+ * the same plan the session was prepared from; an answer about another table
+ * than the one this path loaded says nothing about it.
+ *
+ * `controls` is read only when there is something to name, so a caller that
+ * has no inspection at hand pays for one only then. `stillCurrent` is asked
+ * last, for a caller whose Cheat Engine can be replaced while this is read.
+ */
+async function announceStartupLeftOn(appId, tableSha, controls, stillCurrent = async () => true) {
+    try {
+        const answer = await startupLeftOn(appId);
+        if (answer.table_sha256 !== tableSha || answer.record_ids.length === 0)
+            return;
+        const ids = new Set(answer.record_ids);
+        const known = typeof controls === "function" ? await controls() : controls;
+        const sentence = leftOnSentence(known.filter((control) => control.id !== null && ids.has(control.id)));
+        if (!sentence)
+            return;
+        if (!(await stillCurrent())) {
+            logUiWarning("startup.left_on_superseded", { app_id: appId, table_sha: tableSha.slice(0, 12) });
+            return;
+        }
+        toaster.toast({ title: "CE Decky", body: sentence });
+    }
+    catch (cause) {
+        logUiFailure("startup.left_on_unread", cause, { app_id: appId });
     }
 }
 
@@ -15150,9 +15243,11 @@ async function awaitLaunch(started) {
  * says it was pressed (`automatic` is false), because it was: a game with
  * Auto-load off refuses a start that cannot say so. A bridge that answers is
  * not yet a restart that worked, so this holds the fresh session to what the
- * panel holds its own start to - the exact new session, attached, the table
- * loaded - and then waits for its startup plan as the panel does, saying which
- * of applied, still going and failed it came to.
+ * panel holds its own start to - the exact new session, attached - and then
+ * waits, as the panel does, for the table to open and the startup plan to
+ * settle, saying which of applied, still going and failed it came to. Like
+ * every start that says it succeeded, it then names the cheats the startup
+ * left on that nobody chose, as long as this is still the game's session.
  */
 async function restartCheatEngine(warning) {
     const appId = warning.app_id;
@@ -15190,19 +15285,16 @@ async function restartCheatEngine(warning) {
             logUiWarning("memory_warning.restart_session_unconfirmed", { app_id: appId, session: session.slice(0, 12) });
             throw new Error("Cheat Engine started again, but CE Decky could not confirm it is the fresh session. Open CE Decky to check it.");
         }
-        if (runtime.status?.table_load_state === "failed") {
-            logUiWarning("memory_warning.restart_table_not_loaded", {
-                app_id: appId, route: runtime.status?.table_load_route ?? null, error: runtime.status?.table_load_error ?? null,
-            });
-            throw new Error(runtime.status?.table_load_error || "Cheat Engine started again and attached to the game, but it could not open this table.");
-        }
-        if (!runtime.status?.attached) {
+        // A table it could not open is the startup wait's to say, with the
+        // bridge's own reason, whether or not it attached.
+        if (!runtime.status?.attached && runtime.status?.table_load_state !== "failed") {
             logUiWarning("memory_warning.restart_not_attached", { app_id: appId, session: session.slice(0, 12) });
             throw new Error("Cheat Engine started again, but it has not attached to the game. Open CE Decky to attach it.");
         }
+        const table = runtime.prepared.table_sha256;
         const startup = await awaitBridgeStartup(runtime, () => getRuntimeStatus(appId));
         notifyChanged(appId);
-        logUi("memory_warning.restarted", { app_id: appId, session: session.slice(0, 12), startup });
+        logUi("memory_warning.restarted", { app_id: appId, session: session.slice(0, 12), table_sha: table.slice(0, 12), startup });
         if (startup === "failed") {
             throw new Error("Cheat Engine restarted and the game kept running, but your saved cheats could not all be switched back on. Open CE Decky to switch them on.");
         }
@@ -15212,9 +15304,18 @@ async function restartCheatEngine(warning) {
                 ? "Cheat Engine restarted; the game kept running. Your saved cheats are still being switched on."
                 : "Cheat Engine restarted; the game kept running.",
         });
+        // Only once startup has applied: until then, what it left on is not on yet.
+        if (startup === "applied") {
+            await announceStartupLeftOn(appId, table, async () => (await inspectTableSha(table, appId)).controls, async () => {
+                const now = await getRuntimeStatus(appId);
+                return now.connected && now.prepared?.session_id === session;
+            });
+        }
     }
     catch (cause) {
-        logUiFailure("memory_warning.restart_failed", cause, { app_id: appId });
+        logUiFailure("memory_warning.restart_failed", cause, {
+            app_id: appId, interrupted: cause instanceof StartupInterrupted ? cause.reason : null,
+        });
         if (!showActionFailure("Restarting Cheat Engine", cause)) {
             toaster.toast({ title: "CE Decky", body: describeError(cause) });
         }
@@ -16188,8 +16289,12 @@ function Content() {
      * consumed, and where the proof did land, Search and Manage kept the snapshot
      * from before it.
      *
-     * Advisory throughout: this observes and rereads, and a Cheat Engine that is
-     * running with the table open stays a successful start whatever it saw.
+     * Advisory about compatibility: this observes and rereads, and a Cheat
+     * Engine that is running with the table open stays a successful start
+     * whatever it saw. A start that did not end that way is not advisory: a
+     * table the bridge could not open, or a Cheat Engine that exited or was
+     * replaced while this waited, is thrown to the start that called it, which
+     * would otherwise say the table loaded.
      */
     const reconcileStartupCompatibility = SP_REACT.useCallback(async (appId, connected) => {
         try {
@@ -16197,6 +16302,10 @@ function Content() {
             await refreshStatus();
         }
         catch (cause) {
+            if (cause instanceof StartupInterrupted) {
+                logUiWarning("launch.startup_interrupted", { app_id: appId, reason: cause.reason });
+                throw cause;
+            }
             logUiFailure("launch.compatibility_refresh_failed", cause, { app_id: appId });
         }
     }, [awaitStartupOutcome, refreshStatus]);
@@ -17518,30 +17627,6 @@ function Content() {
         await refreshRuntime(appId).catch(() => undefined);
         return verdict;
     };
-    /**
-     * Name the cheats a successful startup left on that nobody chose.
-     *
-     * Every path that says a startup succeeded owes this, because what it says is
-     * about the cheats the user chose and these are running beside them: a script
-     * startup started brought its author's defaults, and the ones whose code was
-     * not read as surviving being written off stay on. The backend answers from
-     * the same plan the session was prepared from; an answer about another table
-     * than the one this path loaded says nothing about it.
-     */
-    const announceStartupLeftOn = async (appId, tableSha, controls) => {
-        try {
-            const answer = await startupLeftOn(appId);
-            if (answer.table_sha256 !== tableSha || answer.record_ids.length === 0)
-                return;
-            const ids = new Set(answer.record_ids);
-            const sentence = leftOnSentence(controls.filter((control) => control.id !== null && ids.has(control.id)));
-            if (sentence)
-                toaster.toast({ title: "CE Decky", body: sentence });
-        }
-        catch (cause) {
-            logUiFailure("startup.left_on_unread", cause, { app_id: appId });
-        }
-    };
     const ensureAttachedRuntime = async (game, process, report = () => undefined, automatic = false) => {
         report("Starting Cheat Engine");
         const capability = await refreshCELaunch(game.appId);
@@ -17613,8 +17698,7 @@ function Content() {
                 app_id: game.appId, route: observed.status?.table_load_route ?? null,
                 error: observed.status?.table_load_error ?? null,
             });
-            throw new Error(observed.status?.table_load_error
-                || "Cheat Engine started and attached to the game, but it could not open this table.");
+            throw new Error(observed.status?.table_load_error || TABLE_NOT_OPENED);
         }
         return observed;
     };

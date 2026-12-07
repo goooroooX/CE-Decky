@@ -1,13 +1,13 @@
 import { addEventListener, removeEventListener, toaster } from "@decky/api";
 import { DialogButton, Focusable, ModalRoot, PanelSection, showModal } from "@decky/ui";
 
-import { getCELaunchCapability, getRuntimeStatus, launchCEForGame, pollCELaunch, stopCEForGame } from "./api";
+import { getCELaunchCapability, getRuntimeStatus, inspectTableSha, launchCEForGame, pollCELaunch, stopCEForGame } from "./api";
 import { ModalActions, modalActionStyle } from "./components/ModalActions";
 import { DensePanel, PanelRow, SectionHeading } from "./components/PanelDensity";
 import { monotonicNow } from "./elapsed";
 import { describeError } from "./errors";
 import { showActionFailure } from "./modals/ActionFailureModal";
-import { awaitBridgeStartup } from "./startupOutcome";
+import { announceStartupLeftOn, awaitBridgeStartup, StartupInterrupted } from "./startupOutcome";
 import { logUi, logUiFailure, logUiWarning } from "./supportLog";
 import type { CELaunchCapability, CELaunchStatus, CEMemoryWarningLevel } from "./types";
 import { traceUiAction } from "./uiActions";
@@ -418,9 +418,11 @@ async function awaitLaunch(started: CELaunchStatus): Promise<CELaunchStatus> {
  * says it was pressed (`automatic` is false), because it was: a game with
  * Auto-load off refuses a start that cannot say so. A bridge that answers is
  * not yet a restart that worked, so this holds the fresh session to what the
- * panel holds its own start to - the exact new session, attached, the table
- * loaded - and then waits for its startup plan as the panel does, saying which
- * of applied, still going and failed it came to.
+ * panel holds its own start to - the exact new session, attached - and then
+ * waits, as the panel does, for the table to open and the startup plan to
+ * settle, saying which of applied, still going and failed it came to. Like
+ * every start that says it succeeded, it then names the cheats the startup
+ * left on that nobody chose, as long as this is still the game's session.
  */
 export async function restartCheatEngine(warning: MemoryWarning): Promise<void> {
   const appId = warning.app_id;
@@ -457,19 +459,16 @@ export async function restartCheatEngine(warning: MemoryWarning): Promise<void> 
       logUiWarning("memory_warning.restart_session_unconfirmed", { app_id: appId, session: session.slice(0, 12) });
       throw new Error("Cheat Engine started again, but CE Decky could not confirm it is the fresh session. Open CE Decky to check it.");
     }
-    if (runtime.status?.table_load_state === "failed") {
-      logUiWarning("memory_warning.restart_table_not_loaded", {
-        app_id: appId, route: runtime.status?.table_load_route ?? null, error: runtime.status?.table_load_error ?? null,
-      });
-      throw new Error(runtime.status?.table_load_error || "Cheat Engine started again and attached to the game, but it could not open this table.");
-    }
-    if (!runtime.status?.attached) {
+    // A table it could not open is the startup wait's to say, with the
+    // bridge's own reason, whether or not it attached.
+    if (!runtime.status?.attached && runtime.status?.table_load_state !== "failed") {
       logUiWarning("memory_warning.restart_not_attached", { app_id: appId, session: session.slice(0, 12) });
       throw new Error("Cheat Engine started again, but it has not attached to the game. Open CE Decky to attach it.");
     }
+    const table = runtime.prepared.table_sha256;
     const startup = await awaitBridgeStartup(runtime, () => getRuntimeStatus(appId));
     notifyChanged(appId);
-    logUi("memory_warning.restarted", { app_id: appId, session: session.slice(0, 12), startup });
+    logUi("memory_warning.restarted", { app_id: appId, session: session.slice(0, 12), table_sha: table.slice(0, 12), startup });
     if (startup === "failed") {
       throw new Error("Cheat Engine restarted and the game kept running, but your saved cheats could not all be switched back on. Open CE Decky to switch them on.");
     }
@@ -479,8 +478,21 @@ export async function restartCheatEngine(warning: MemoryWarning): Promise<void> 
         ? "Cheat Engine restarted; the game kept running. Your saved cheats are still being switched on."
         : "Cheat Engine restarted; the game kept running.",
     });
+    // Only once startup has applied: until then, what it left on is not on yet.
+    if (startup === "applied") {
+      await announceStartupLeftOn(
+        appId, table,
+        async () => (await inspectTableSha(table, appId)).controls,
+        async () => {
+          const now = await getRuntimeStatus(appId);
+          return now.connected && now.prepared?.session_id === session;
+        },
+      );
+    }
   } catch (cause) {
-    logUiFailure("memory_warning.restart_failed", cause, { app_id: appId });
+    logUiFailure("memory_warning.restart_failed", cause, {
+      app_id: appId, interrupted: cause instanceof StartupInterrupted ? cause.reason : null,
+    });
     if (!showActionFailure("Restarting Cheat Engine", cause)) {
       toaster.toast({ title: "CE Decky", body: describeError(cause) });
     }

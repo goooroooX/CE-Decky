@@ -43,7 +43,6 @@ import {
   importCEArchive,
   importTable,
   inspectTableSha,
-  startupLeftOn,
   inspectTableSource,
   launchCEForGame,
   getProviderSources,
@@ -126,7 +125,7 @@ import type {
 } from "./types";
 import { causeAsLabel, describeError, leadWithCause } from "./errors";
 import { notifyAuthorityChanged, subscribeAuthorityChanged } from "./panelAuthority";
-import { awaitBridgeStartup, type StartupOutcome } from "./startupOutcome";
+import { announceStartupLeftOn, awaitBridgeStartup, StartupInterrupted, TABLE_NOT_OPENED, type StartupOutcome } from "./startupOutcome";
 import { memoryWarningSummary, openStandingWarning, standingMemoryWarning, startMemoryWarningListener, subscribeMemoryWarningChanges } from "./memoryWarning";
 import { requestPanelFocus, subscribePanelFocus, takePanelFocus } from "./panelFocus";
 import { logUi, logUiFailure, logUiWarning, readSupportLog } from "./supportLog";
@@ -578,8 +577,12 @@ function Content() {
    * consumed, and where the proof did land, Search and Manage kept the snapshot
    * from before it.
    *
-   * Advisory throughout: this observes and rereads, and a Cheat Engine that is
-   * running with the table open stays a successful start whatever it saw.
+   * Advisory about compatibility: this observes and rereads, and a Cheat
+   * Engine that is running with the table open stays a successful start
+   * whatever it saw. A start that did not end that way is not advisory: a
+   * table the bridge could not open, or a Cheat Engine that exited or was
+   * replaced while this waited, is thrown to the start that called it, which
+   * would otherwise say the table loaded.
    */
   const reconcileStartupCompatibility = useCallback(async (
     appId: number, connected: RuntimeEnvelope,
@@ -588,6 +591,10 @@ function Content() {
       await awaitStartupOutcome(appId, connected);
       await refreshStatus();
     } catch (cause) {
+      if (cause instanceof StartupInterrupted) {
+        logUiWarning("launch.startup_interrupted", { app_id: appId, reason: cause.reason });
+        throw cause;
+      }
       logUiFailure("launch.compatibility_refresh_failed", cause, { app_id: appId });
     }
   }, [awaitStartupOutcome, refreshStatus]);
@@ -1965,28 +1972,6 @@ function Content() {
     return verdict;
   };
 
-  /**
-   * Name the cheats a successful startup left on that nobody chose.
-   *
-   * Every path that says a startup succeeded owes this, because what it says is
-   * about the cheats the user chose and these are running beside them: a script
-   * startup started brought its author's defaults, and the ones whose code was
-   * not read as surviving being written off stay on. The backend answers from
-   * the same plan the session was prepared from; an answer about another table
-   * than the one this path loaded says nothing about it.
-   */
-  const announceStartupLeftOn = async (appId: number, tableSha: string, controls: readonly TableControl[]) => {
-    try {
-      const answer = await startupLeftOn(appId);
-      if (answer.table_sha256 !== tableSha || answer.record_ids.length === 0) return;
-      const ids = new Set(answer.record_ids);
-      const sentence = leftOnSentence(controls.filter((control) => control.id !== null && ids.has(control.id)));
-      if (sentence) toaster.toast({ title: "CE Decky", body: sentence });
-    } catch (cause) {
-      logUiFailure("startup.left_on_unread", cause, { app_id: appId });
-    }
-  };
-
   const ensureAttachedRuntime = async (
     game: GameSummary, process: string, report: StepReporter = () => undefined, automatic = false,
   ): Promise<RuntimeEnvelope> => {
@@ -2058,8 +2043,7 @@ function Content() {
         error: observed.status?.table_load_error ?? null,
       });
       throw new Error(
-        observed.status?.table_load_error
-        || "Cheat Engine started and attached to the game, but it could not open this table.",
+        observed.status?.table_load_error || TABLE_NOT_OPENED,
       );
     }
     return observed;

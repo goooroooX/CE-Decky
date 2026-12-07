@@ -6293,6 +6293,38 @@ describe("Launching the selected table", () => {
     expect(api.startupLeftOn).toHaveBeenCalledWith(10);
   });
 
+  it("does not say the table loaded when Cheat Engine exits while its startup is waited for", async () => {
+    // Attached and answering is not a start that worked: the bridge can exit
+    // while the startup plan runs, and the panel then knows it did.
+    api.getStatus.mockResolvedValue(withoutAutoload());
+    let launched = false;
+    let readsSinceLaunch = 0;
+    const starting = () => {
+      const envelope: any = liveRuntime();
+      envelope.status = { ...envelope.status, startup_state: "pending", table_load_state: "loaded" };
+      return envelope;
+    };
+    api.getRuntimeStatus.mockImplementation(async () => {
+      if (!launched) return noRuntime();
+      readsSinceLaunch += 1;
+      if (readsSinceLaunch === 1) return starting();
+      return { ...starting(), connected: false, status_fresh: false, terminal_reason: "owned_bridge_process_exited" };
+    });
+    api.launchCEForGame.mockImplementation(async () => {
+      launched = true;
+      return { operation_id: "op", app_id: 10, mode: "attached", state: "connected", session_id: "session", message: "connected", error: null };
+    });
+    renderContent();
+
+    const start = await screen.findByRole("button", { name: "Load table & start CE" });
+    await waitFor(() => expect((start as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(readsSinceLaunch).toBeGreaterThanOrEqual(2), { timeout: 4000 });
+    await waitFor(() => expect(screen.getAllByText(/Cheat Engine stopped before the table finished starting\./).length).toBeGreaterThan(0), { timeout: 4000 });
+    expect(decky.toast).not.toHaveBeenCalledWith(expect.objectContaining({ body: "Table loaded and Cheat Engine connected." }));
+    expect(api.startupLeftOn).not.toHaveBeenCalled();
+  });
+
   it("does not start the table again after Stop, with Auto-load on", async () => {
     // Auto-load starts the table whenever the game runs without it, and a Stop
     // is exactly that state: without this, pressing Stop brought Cheat Engine

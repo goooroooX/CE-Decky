@@ -12,8 +12,10 @@ const shared = vi.hoisted(() => ({
   api: {
     getCELaunchCapability: vi.fn(),
     getRuntimeStatus: vi.fn(),
+    inspectTableSha: vi.fn(),
     launchCEForGame: vi.fn(),
     pollCELaunch: vi.fn(),
+    startupLeftOn: vi.fn(),
     stopCEForGame: vi.fn(),
   },
 }));
@@ -58,6 +60,7 @@ let mod: Module;
 const SESSION_A = `762ad5f7aaaa${"b".repeat(52)}`;
 const SESSION_B = `91c0ffee0000${"c".repeat(52)}`;
 const FRESH = "a".repeat(64);
+const TABLE = "d".repeat(64);
 const payload = (overrides: Record<string, unknown> = {}) => ({
   level: "warning", at: 1_000.5, ce_mib: 2562, grown_mib: 2357, rate_mib_per_hour: 11878.4,
   available_mib: 7270, available_percent: 49.1, total_mib: 14798, minutes_left: 35,
@@ -75,7 +78,7 @@ const capability = (overrides: Record<string, unknown> = {}) => ({
 });
 // The restarted session as the backend reports it once the bridge answers.
 const runtime = (status: Record<string, unknown> = {}, prepared: string = FRESH) => ({
-  connected: true, prepared: { session_id: prepared },
+  connected: true, terminal_reason: null, prepared: { session_id: prepared, table_sha256: TABLE },
   status: { session_id: FRESH, attached: true, table_load_state: "loaded", startup_state: "applied", ...status },
 });
 
@@ -89,6 +92,8 @@ beforeEach(async () => {
   shared.api.getCELaunchCapability.mockResolvedValue(capability());
   shared.api.launchCEForGame.mockResolvedValue(connected);
   shared.api.getRuntimeStatus.mockResolvedValue(runtime());
+  shared.api.startupLeftOn.mockResolvedValue({ table_sha256: TABLE, record_ids: [] });
+  shared.api.inspectTableSha.mockResolvedValue({ sha256: TABLE, controls: [] });
   mod = await import("../src/memoryWarning");
 });
 
@@ -290,6 +295,7 @@ describe("memory warning", () => {
     ["a bridge reporting another session", runtime({ session_id: SESSION_B }), /could not confirm it is the fresh session/],
     ["a bridge that is not connected", { ...runtime(), connected: false }, /could not confirm it is the fresh session/],
     ["a table that did not load", runtime({ table_load_state: "failed", table_load_error: "Cheat Engine could not read the table." }), /^Cheat Engine could not read the table\.$/],
+    ["a table that did not load, unattached", runtime({ attached: false, table_load_state: "failed", table_load_error: null }), /could not open this table/],
     ["a Cheat Engine that is not attached", runtime({ attached: false }), /has not attached to the game/],
     ["a startup that failed and rolled back", runtime({ startup_state: "failed_rolled_back" }), /saved cheats could not all be switched back on/],
   ])("does not call a restart done for %s", async (_name, status, message) => {
@@ -312,6 +318,65 @@ describe("memory warning", () => {
     expect(shared.api.getRuntimeStatus.mock.calls.length).toBeGreaterThan(2);
     expect(shared.modals).toHaveLength(0);
     expect(shared.toast.mock.calls.at(-1)![0].body).toBe("Cheat Engine restarted; the game kept running. Your saved cheats are still being switched on.");
+  });
+
+  it.each([
+    ["exits", { ...runtime({ startup_state: "pending" }), connected: false, terminal_reason: "owned_bridge_process_exited" }, "Cheat Engine stopped before the table finished starting."],
+    ["is replaced by a session reporting applied", runtime({ session_id: SESSION_B }, SESSION_B), "Another Cheat Engine took this game over before the table finished starting."],
+    ["never opens its table", runtime({ table_load_state: "pending" }), "Cheat Engine is running, but it has not opened the table."],
+  ])("does not call a restart done when Cheat Engine %s while it starts", async (_name, later, message) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    shared.api.getRuntimeStatus.mockResolvedValueOnce(runtime({ startup_state: "pending", table_load_state: "pending" })).mockResolvedValue(later);
+    const done = mod.restartCheatEngine(mod.parseMemoryWarning(payload())!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(28_000); });
+    await done;
+    expect(shared.toast.mock.calls.map((call) => call[0].body)).not.toContain("Cheat Engine restarted; the game kept running.");
+    expect(shared.api.startupLeftOn).not.toHaveBeenCalled();
+    render(shared.modals[0]);
+    expect(screen.getByText(message)).toBeTruthy();
+  });
+
+  it("waits for the table to open before calling a restart with no saved cheats done", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    // Attached before the table opened, with an empty plan that reports applied throughout.
+    shared.api.getRuntimeStatus
+      .mockResolvedValueOnce(runtime({ table_load_state: "pending" }))
+      .mockResolvedValueOnce(runtime({ table_load_state: "pending" }))
+      .mockResolvedValue(runtime());
+    const done = mod.restartCheatEngine(mod.parseMemoryWarning(payload({ autoload_enabled: false }))!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    await done;
+    expect(shared.api.getRuntimeStatus.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(shared.modals).toHaveLength(0);
+    expect(shared.toast.mock.calls.at(-1)![0].body).toBe("Cheat Engine restarted; the game kept running.");
+  });
+
+  it("names the cheats the restarted startup left on, read against the restarted table", async () => {
+    shared.api.startupLeftOn.mockResolvedValue({ table_sha256: TABLE, record_ids: [12] });
+    shared.api.inspectTableSha.mockResolvedValue({ sha256: TABLE, controls: [{ id: 12, description: "Vitals drain", path: ["Script", "Vitals drain"], structure: ["s", "v"] }] });
+    await mod.restartCheatEngine(mod.parseMemoryWarning(payload())!);
+    expect(shared.api.inspectTableSha).toHaveBeenCalledWith(TABLE, 4242);
+    const bodies = shared.toast.mock.calls.map((call) => call[0].body);
+    expect(bodies.slice(-2)[0]).toBe("Cheat Engine restarted; the game kept running.");
+    expect(bodies.at(-1)).toMatch(/^One more cheat from this table is on: Vitals drain\./);
+  });
+
+  it("names nothing left on for a restart that was replaced while it looked, or that is still starting", async () => {
+    shared.api.startupLeftOn.mockResolvedValue({ table_sha256: TABLE, record_ids: [12] });
+    shared.api.inspectTableSha.mockResolvedValue({ sha256: TABLE, controls: [{ id: 12, description: "Vitals drain", path: ["Vitals drain"], structure: ["v"] }] });
+    // The fresh session through the startup, then another one by the time the names are read.
+    shared.api.getRuntimeStatus.mockResolvedValueOnce(runtime()).mockResolvedValue(runtime({ session_id: SESSION_B }, SESSION_B));
+    await mod.restartCheatEngine(mod.parseMemoryWarning(payload())!);
+    expect(shared.api.startupLeftOn).toHaveBeenCalledTimes(1);
+    expect(shared.toast.mock.calls.map((call) => call[0].body).join("\n")).not.toContain("cheat from this table is on");
+    // Pending: what startup leaves on is not on yet.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    shared.api.startupLeftOn.mockClear();
+    shared.api.getRuntimeStatus.mockReset().mockResolvedValue(runtime({ startup_state: "pending", startup_completed: 0 }));
+    const done = mod.restartCheatEngine(mod.parseMemoryWarning(payload())!);
+    await act(async () => { await vi.advanceTimersByTimeAsync(28_000); });
+    await done;
+    expect(shared.api.startupLeftOn).not.toHaveBeenCalled();
   });
 
   it("reports the startup the bridge finishes while it is waited for", async () => {
