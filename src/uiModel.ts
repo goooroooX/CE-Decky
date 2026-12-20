@@ -694,7 +694,10 @@ export function rememberedSelection(
     const keys = read === null ? undefined : switchValuesFor(control);
     const observed = keys && read !== null
       ? [keys.on, keys.off].find((key) => sameWrittenValue(read, key)) ?? read : read;
-    const value = valueTouched ? observed ?? prior?.value ?? null : prior?.value ?? null;
+    // Where nothing could be read, the key its toggle was just left on, and not
+    // the one remembered from before that press.
+    const pressed = touchedActive.has(recordId) ? switchValueFor(control, state.active) : null;
+    const value = valueTouched ? observed ?? pressed ?? prior?.value ?? null : prior?.value ?? null;
     if (active !== null || value !== null) remembered.push({ record_id: recordId, active, value });
   }
   return remembered;

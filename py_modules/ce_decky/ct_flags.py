@@ -11,6 +11,13 @@ counter and a speed as readily as to a flag. The code can: where every mention
 of the symbol, in every script of the table, is a comparison with 0 or 1 decided
 on equality alone, no other value can do anything those two do not.
 
+That leaves which of the two is on, and the name cannot settle it either. It is
+read from the same tests: 1 is on where, at every one of them, 1 is the side
+that runs the cheat beside the game's own code (`Gates.cheat_side`). A number
+that switches a cheat off at 1, or whose sides could not be told apart at any
+one test, stays a number: the panel and Auto-load write a switch by themselves,
+and this one they would write the wrong way round.
+
 **It answers in one direction only.** A symbol this names is a flag. One it
 does not name was either a real number or written in a way this cannot follow,
 and stays the field it was: a load may carry the value on to be multiplied, a
@@ -21,6 +28,8 @@ from __future__ import annotations
 
 import re
 from typing import Iterable
+
+from .ct_hooks import MAX_FLAG_TESTS, Gates
 
 # A script longer than this is not read, and then nothing about the table is:
 # a mention this did not look at is one it cannot call a comparison.
@@ -62,7 +71,7 @@ def _lines(script: str) -> list[str]:
 def two_valued_flags(
     scripts: Iterable[str], lua: Iterable[str], candidates: dict[str, int],
 ) -> frozenset[str]:
-    """The candidates, casefolded, that no code of this table can tell apart beyond off and on.
+    """The candidates, casefolded, that no code of this table can tell apart beyond 0 for off and 1 for on.
 
     `candidates` is each symbol a record stands at, casefolded, with how many
     bytes that record reads and writes: a record wider than the number the
@@ -73,12 +82,14 @@ def two_valued_flags(
     tested: set[str] = set()
     placed: set[str] = set()
     refused: set[str] = set()
+    tests = 0
     for text in lua:
         refused.update(word.casefold() for word in _WORD.findall(text))
     for script in scripts:
         if len(script) > MAX_SCRIPT_CHARS:
             return frozenset()
         lines = _lines(script)
+        gates: Gates | None = None
         for index, line in enumerate(lines):
             named = {word.casefold() for word in _WORD.findall(line)} & candidates.keys()
             if not named or _DECLARES.match(line):
@@ -97,7 +108,12 @@ def two_valued_flags(
                 placed.add(symbol)
                 continue
             test = _TEST.match(line)
-            if test and zero_or_one(test.group(2)) is not None and _EQUALITY_BRANCH.match(following):
+            number = zero_or_one(test.group(2)) if test else None
+            if test and number is not None and _EQUALITY_BRANCH.match(following):
+                tests += 1
+                gates = gates or Gates(lines)
+                if tests > MAX_FLAG_TESTS or gates.cheat_side(index, number) != "1":
+                    refused.add(test.group(1).casefold())
                 tested.add(test.group(1).casefold())
                 continue
             refused |= named

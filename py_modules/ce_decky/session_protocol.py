@@ -375,7 +375,7 @@ class SessionStore:
             target_process=profile.target_process,
             control_path=wine_z_path(control_path),
             status_path=wine_z_path(status_path),
-            startup=tuple(_startup_actions(_effective_startup_preferences(profile), inspection, _startup_configured(profile))),
+            startup=tuple(effective_startup_plan(profile, inspection)),
             is_shortcut=profile.is_shortcut,
             switch_off=switch_off_values(inspection),
             # From the same inspection the user reviewed and consented to, so
@@ -1652,6 +1652,18 @@ def _effective_startup_preferences(profile: GameProfile) -> list[StartupPreferen
     return _effective_preferences(profile.startup, profile.remembered, profile.configured_values)
 
 
+def _startup_chosen(profile: GameProfile) -> dict[int, str]:
+    """What was remembered or set beside each record, before a typed value goes over it.
+
+    A switch that had a field until 0.9.40 can carry both a number typed there
+    and the key its toggle was last left at, and the merge keeps only the
+    number. Which of them is the answer is settled with the table at hand, in
+    `_startup_value`, which is why both reach it.
+    """
+    merged = _effective_preferences(profile.startup, profile.remembered) if profile.autoload_enabled else profile.startup
+    return {item.record_id: item.value for item in merged if item.value is not None}
+
+
 def _startup_configured(profile: GameProfile) -> dict[int, str]:
     """The values typed in Configure cheats, which startup reads beside the merge.
 
@@ -1771,12 +1783,14 @@ def effective_startup_plan(profile: GameProfile, inspection: TableInspection) ->
     within budget and then make every launch impossible. This is the one
     authority both sides use.
     """
-    return _startup_actions(_effective_startup_preferences(profile), inspection, _startup_configured(profile))
+    return _startup_actions(
+        _effective_startup_preferences(profile), inspection, _startup_configured(profile), _startup_chosen(profile),
+    )
 
 
 def outside_read_only_list(control, value: str) -> bool:
     """True when this value is one the record's read-only list does not declare."""
-    return bool(control.dropdown_read_only) and value not in {item[0] for item in control.dropdown_values}
+    return bool(getattr(control, "dropdown_read_only", False)) and value not in {item[0] for item in control.dropdown_values}
 
 
 def stored_values_outside_read_only_lists(profile: GameProfile, inspection: TableInspection) -> list[dict[str, object]]:
@@ -1910,7 +1924,7 @@ def startup_left_on(profile: GameProfile, inspection: TableInspection) -> tuple[
     user chose. Whoever said the startup succeeded owes the user these names.
     """
     expanded, controls, ambiguous = _startup_expansion(
-        _effective_startup_preferences(profile), inspection, _startup_configured(profile),
+        _effective_startup_preferences(profile), inspection, _startup_configured(profile), _startup_chosen(profile),
     )
     return tuple(sorted(
         record_id
@@ -2032,9 +2046,14 @@ def _switch_off_key(control: object) -> str | None:
 
 def _startup_expansion(
     preferences: Iterable[StartupPreference], inspection: TableInspection,
-    configured: dict[int, str] | None = None,
+    configured: dict[int, str] | None = None, chosen: dict[int, str] | None = None,
 ) -> tuple[list[StartupPreference], dict[int, object], set[int]]:
-    """The preferences a startup plan acts on, before the switches it holds off."""
+    """The preferences a startup plan acts on, before the switches it holds off.
+
+    Each carries the value that will be written and no other, so whoever asks
+    what this plan already does to a record is not told of a write that a later
+    step leaves out.
+    """
     controls = {}
     ambiguous: set[int] = set()
     for control in inspection.controls:
@@ -2059,7 +2078,53 @@ def _startup_expansion(
         _without_values_nothing_reads(_with_enclosing_scripts(kept, controls, ambiguous), controls, configured or {}),
         controls,
     )
+    expanded = [
+        preference if (control := controls.get(preference.record_id)) is None
+        else replace(preference, value=_startup_value(
+            control, preference, (configured or {}).get(preference.record_id), (chosen or {}).get(preference.record_id),
+        ))
+        for preference in expanded
+    ]
     return expanded, controls, ambiguous
+
+
+def _startup_value(
+    control: object, preference: StartupPreference, typed: str | None, chosen: str | None,
+) -> str | None:
+    """The value startup writes for this record, with the table's own answer first.
+
+    A record switched on whose value the table settles gets that value whatever
+    the profile holds: the one entry of a read-only list, and a switch's on key.
+    An activation with nothing written freezes whatever the game holds, and one
+    beside the off key freezes the cheat off while it reads as on.
+
+    Except a switch that was a field until 0.9.40 and was frozen at a number
+    typed there: freezing a flag at `0` is how such a cheat was kept off. That
+    stands until its toggle is used, which leaves the on key in `chosen` and
+    decides from then on, over the number still typed in the profile.
+
+    A value outside a read-only list was stored before this list was read as
+    read-only, when any value could be typed into it, and is never written.
+    Refusing it refused every Apply and every Auto-load of the table over one
+    record the panel no longer offers a way to edit.
+    """
+    if preference.active is True:
+        if (only := _sole_listed_value(control)) is not None:
+            return only
+        if on := getattr(control, "switch_on_value", None):
+            frozen_at_a_typed_number = (
+                getattr(control, "switch_source", None) not in (None, "list")
+                and typed is not None and chosen in (None, typed) and not outside_read_only_list(control, typed)
+            )
+            return typed if frozen_at_a_typed_number else on
+    value = preference.value
+    return None if value is not None and outside_read_only_list(control, value) else value
+
+
+def _sole_listed_value(control: object) -> str | None:
+    """The one value a read-only list with a single entry ever takes, as the panel reads it."""
+    values = getattr(control, "dropdown_values", ())
+    return values[0][0] if getattr(control, "dropdown_read_only", False) and len(values) == 1 else None
 
 
 def _without_values_nothing_reads(
@@ -2196,9 +2261,9 @@ def _typed_for_startup(control: object, preference: StartupPreference, typed: st
 
 def _startup_actions(
     preferences: Iterable[StartupPreference], inspection: TableInspection,
-    configured: dict[int, str] | None = None,
+    configured: dict[int, str] | None = None, chosen: dict[int, str] | None = None,
 ) -> list[StartupAction]:
-    expanded, controls, ambiguous = _startup_expansion(preferences, inspection, configured)
+    expanded, controls, ambiguous = _startup_expansion(preferences, inspection, configured, chosen)
     actions: list[StartupAction] = []
     # A held-off key joins what the plan already asks of that record, such as
     # making it inactive, so one record carries one value write and at most one
@@ -2216,18 +2281,9 @@ def _startup_actions(
             raise ValueError(f"startup MemoryRecord {preference.record_id} is not present in exact table SHA")
         if control.kind == "group" or control.group_header:
             raise ValueError(f"startup MemoryRecord {preference.record_id} is a presentation-only group header")
-        value = preference.value
-        if value is not None and outside_read_only_list(control, value):
-            # Stored before this list was read as read-only, when any value
-            # could be typed into it, and never written now. Refusing it
-            # refused every Apply and every Auto-load of the table over one
-            # record the panel no longer offers a way to edit. A switch on
-            # still gets its on key, because its toggle is its value and an
-            # activation with nothing written freezes whatever the game holds.
-            value = control.switch_on_value if preference.active is True else None
-        if value is not None:
+        if preference.value is not None:
             actions.append(StartupAction(
-                preference.record_id, "value", value, control.path, structure=control.structure,
+                preference.record_id, "value", preference.value, control.path, structure=control.structure,
             ))
         if preference.active is not None:
             actions.append(StartupAction(

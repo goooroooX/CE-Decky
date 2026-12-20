@@ -10,9 +10,10 @@ import pytest
 
 from ce_decky import session_protocol
 from ce_decky.ct_flags import two_valued_flags
+from ce_decky.ct_hooks import flags_safe_to_switch_off
 from ce_decky.ct_inspector import inspect_table
 from ce_decky.profiles import ConfiguredValue, GameProfile, StartupPreference
-from ce_decky.session_protocol import effective_startup_plan, script_switch_ids, switch_off_values
+from ce_decky.session_protocol import effective_startup_plan, script_switch_ids, startup_left_on, switch_off_values
 
 ON_OFF = "<DropDownList>0:Disabled\n1:Enabled</DropDownList>"
 
@@ -188,6 +189,7 @@ newmem:
   jne _Exit
   mov [rcx+14],#100
 _Exit:
+  mov eax,[rcx+18]
   jmp _Back
 iEnableOne:
   dd 1
@@ -269,8 +271,9 @@ def test_a_record_past_the_symbol_or_of_another_type_stays_a_number(tmp_path: Pa
 def test_a_flag_nothing_tests_is_not_proven(tmp_path: Path):
     assert two_valued_flags(["x:\ndd 1"], [], {"x": 4}) == frozenset()
     assert two_valued_flags(["cmp [x],0\nje out"], [], {"x": 4}) == frozenset()
-    assert two_valued_flags(["x:\ndd 1\ncmp [x],0\nje out"], [], {"x": 4}) == frozenset({"x"})
-    assert two_valued_flags(["x:\ndd 1\ncmp [x],0\nje out"], [], {}) == frozenset()
+    gate = "x:\ndd 1\nhook:\ncmp [x],0\nje out\nmov [rcx],5\nout:\nmov eax,[rcx]\njmp back"
+    assert two_valued_flags([gate], [], {"x": 4}) == frozenset({"x"})
+    assert two_valued_flags([gate], [], {}) == frozenset()
 
 
 # What startup does with what a profile already holds.
@@ -385,3 +388,199 @@ def test_a_flag_proven_safe_is_one_startup_holds_off(tmp_path: Path):
     assert (2, "0") in switch_off_values(inspection)
     refused = _inspect(tmp_path, _script(1, SKIPPED.replace("mov ecx,[edi+14]\njmp", "jmp"), _entry(2, "Armor", address="iEnable")))
     assert 2 not in dict(switch_off_values(refused))
+
+
+# Which of the two numbers is on.
+
+def _gate(*lines: str) -> str:
+    return "\n".join(["[ENABLE]", "bFlag:", "dd 1", "hook:", *lines, "other:", "jmp hook", "[DISABLE]", "other:", "db 89 51 08 90 90"])
+
+
+CHEAT = "mov [rcx],5"
+GAME = "mov eax,[rcx]"
+
+
+@pytest.mark.parametrize("gate", [
+    ("cmp [bFlag],0", "je out", CHEAT, "out:", GAME, "jmp back"),
+    ("cmp [bFlag],1", "jne @f", CHEAT, "@@:", GAME, "jmp back"),
+    ("mov [rcx+8],edx", "cmp [bFlag],1", "jne out", CHEAT, "out:", "jmp back"),
+    ("db 89 51 08", "cmp [bFlag],1", "jne out", CHEAT, "out:", "jmp back"),
+    ("cmp [bFlag],1", "jne out", CHEAT, "out:", "cmp dword ptr [rcx],0", "jmp back"),
+    ("cmp [bFlag],1", "jne out", CHEAT, "jmp back", "out:", "readmem(code,5)", "jmp back"),
+    ("cmp [bFlag],1", "je cheat", "readmem(code,5)", "jmp back", "cheat:", CHEAT, "jmp back"),
+    ("cmp [bFlag],1", "je out", "db 89 51 08", "out:", "jmp back"),
+], ids=["zero skips", "not one skips", "the game's write first", "the game's bytes first", "the game's comparison last",
+        "two ways out", "one goes to the cheat", "one leaves the game's code out"])
+def test_one_is_on_where_every_test_says_so(gate: tuple[str, ...]):
+    assert two_valued_flags([_gate(*gate)], [], {"bflag": 4}) == frozenset({"bflag"})
+
+
+@pytest.mark.parametrize("gate", [
+    ("cmp [bFlag],1", "je out", CHEAT, "out:", GAME, "jmp back"),
+    ("cmp [bFlag],0", "jne @f", CHEAT, "@@:", GAME, "jmp back"),
+    ("cmp [bFlag],1", "je out", CHEAT, "jmp back", "out:", "readmem(code,5)", "jmp back"),
+    ("cmp [bFlag],0", "je out", "db 89 51 08", "out:", "jmp back"),
+    ("cmp [bFlag],0", "je out", CHEAT, "out:", "jmp back"),
+    ("cmp [bFlag],1", "je out", "db C7 01 05 00 00 00", "jmp back", "out:", GAME, "jmp back"),
+    ("cmp [bFlag],1", "je out", "db C7 01 05 00 00 00", "out:", GAME, "jmp back"),
+    ("cmp [bFlag],0", "je out", CHEAT, "out:"),
+    ("cmp [bFlag],0", "je out", CHEAT, "jmp back", "out:", GAME, "jmp back"),
+    ("cmp [bFlag],0", "je out", CHEAT, "jmp done", "out:", "readmem(code,5)", "done:", "jmp back"),
+    ("cmp [bOther],0", "je past", "mov [rcx+4],6", "past:", "cmp [bFlag],0", "je out", CHEAT, "out:", "jmp back"),
+    ("cmp [bFlag],0", "je back", CHEAT, GAME, "jmp back"),
+    ("again:", GAME, "cmp [bFlag],0", "je again", CHEAT, "jmp back"),
+], ids=["one skips", "not zero skips", "one goes to the game's code", "zero leaves the game's code out", "no game's code read",
+        "the cheat in bytes, two ways out", "the cheat in bytes", "no way back",
+        "neither side known", "the sides meet", "another cheat's line", "out of the script", "backwards"])
+def test_a_number_whose_on_side_is_not_proven_stays_a_number(gate: tuple[str, ...]):
+    assert two_valued_flags([_gate(*gate)], [], {"bflag": 4}) == frozenset()
+
+
+def test_two_hooks_that_disagree_prove_neither_side(tmp_path: Path):
+    forward = ("cmp [bFlag],1", "jne out", CHEAT, "out:", GAME, "jmp back")
+    inverse = ("second:", "cmp [bFlag],1", "je out2", CHEAT, "out2:", GAME, "jmp back")
+    assert two_valued_flags([_gate(*forward, *inverse)], [], {"bflag": 4}) == frozenset()
+    # And a table's record of it is the field it was, with nothing written by itself.
+    def switches(*gate: str):
+        script = _gate(*gate).replace("[ENABLE]", "[ENABLE]\nalloc(bFlag,4)")
+        return _inspect(tmp_path, _script(1, script, _entry(2, "bFlag", address="bFlag")))
+
+    assert _switches(switches(*forward)) == {2: ("1", "0", "code")}
+    inspection = switches("cmp [bFlag],1", "je out", CHEAT, "out:", GAME, "jmp back")
+    assert _switches(inspection) == {} and switch_off_values(inspection) == ()
+    assert _plan(inspection, [StartupPreference(1, True, None)]) == []
+
+
+# An off key that lands on the flag and on nothing else.
+
+def _narrow(data: str) -> str:
+    return (
+        "[ENABLE]\nalloc(bFlag,16)\nhook:\ncmp byte ptr [bFlag],1\njne out\nmov [rcx],5\nout:\nmov [rcx+8],edx\njmp hookRet\n"
+        f"bFlag:\n{data}\ndb 7\n[DISABLE]")
+
+
+@pytest.mark.parametrize("record", [
+    _entry(2, "Cheat (1 = On, 0 = Off)", address="bFlag"),
+    _link(2, "Cheat", "List").replace("game.exe+10", "bFlag"),
+    _entry(2, "Cheat", address="bFlag", more=ON_OFF),
+], ids=["name", "link", "list"])
+def test_an_off_key_wider_than_its_flag_is_not_safe_to_write(tmp_path: Path, record: str):
+    narrow = _narrow("db 1")
+    assert "bflag" in flags_safe_to_switch_off(narrow)
+    list_of = _group(9, "List", ON_OFF)
+
+    def read(script: str, entry: str, detached: bool):
+        inspection = _inspect(tmp_path, list_of, _script(1, script, "" if detached else entry), entry if detached else "")
+        control = next(one for one in inspection.controls if one.id == 2)
+        assert control.switch_on_value == "1" and control.declared_default == "1"
+        plan = _plan(inspection, [StartupPreference(1, True, None)])
+        profile = GameProfile(
+            app_id=1, name="Game", is_shortcut=False, table_sha256=inspection.sha256, target_process="game.exe",
+            execution_consent_sha256=inspection.sha256, autoload_enabled=True, remembered=[StartupPreference(1, True, None)],
+        )
+        return control.switch_off_is_safe, plan, startup_left_on(profile, inspection)
+
+    for detached in (False, True):
+        assert read(narrow, record, detached) == (False, [], (2,))
+        # As wide as the record, and the record as narrow as the flag.
+        assert read(_narrow("dd 1"), record, detached) == (True, [(2, "value", "0")], ())
+        assert read(narrow, record.replace("4 Bytes", "Byte"), detached) == (True, [(2, "value", "0")], ())
+
+
+def test_two_records_of_one_flag_that_disagree_leave_it_alone(tmp_path: Path):
+    flag = _entry(2, "Cheat", address="bFlag", more=ON_OFF)
+    safe = lambda entries: {one.id: one.switch_off_is_safe for one in _inspect(tmp_path, _script(1, _narrow("dd 1"), entries)).controls if one.id != 1}
+    assert safe(flag + _entry(3, "Again", address="bFlag", more=ON_OFF)) == {2: True, 3: True}
+    swapped = _entry(3, "Other way", address="bFlag", more="<DropDownList>1:Disabled\n0:Enabled</DropDownList>")
+    assert safe(flag + swapped) == {2: False, 3: False}
+    assert safe(flag + _entry(3, "Wider", address="bFlag", kind="8 Bytes", more=ON_OFF)) == {2: False, 3: False}
+
+
+@pytest.mark.parametrize("declared", ["1", "#1", "01", "00000001", "0x1", "(int)1"])
+def test_a_default_is_its_key_however_the_script_writes_it(tmp_path: Path, declared: str):
+    records = {
+        "list": _entry(2, "Cheat", address="bFlag", more=ON_OFF),
+        "link": _link(2, "Cheat", "List").replace("game.exe+10", "bFlag"),
+        "name": _entry(2, "Cheat (1 = On, 0 = Off)", address="bFlag"),
+        "bit": _entry(2, "Cheat", address="bFlag", kind="Binary", more="<BitStart>0</BitStart><BitLength>1</BitLength>"),
+        "padded keys": _entry(2, "Cheat", address="bFlag", more="<DropDownList>00:Disabled\n01:Enabled</DropDownList>"),
+    }
+    for source, record in records.items():
+        inspection = _inspect(tmp_path, _group(9, "List", ON_OFF), _script(1, _narrow(f"dd {declared}"), record))
+        control = next(one for one in inspection.controls if one.id == 2)
+        assert control.declared_default == control.switch_on_value, source
+        assert _plan(inspection, [StartupPreference(1, True, None)]) == [(2, "value", control.switch_off_value)], source
+
+
+def test_a_default_that_is_another_number_is_not_taken_for_a_key(tmp_path: Path):
+    def declared(data: str, **entry) -> str | None:
+        inspection = _inspect(tmp_path, _script(1, _narrow(data), _entry(2, "Cheat", address="bFlag", **entry)))
+        return next(one for one in inspection.controls if one.id == 2).declared_default
+
+    assert declared("dd #10", more=ON_OFF) == "#10"
+    assert declared("dd (float)1", more=ON_OFF) == "(float)1"
+    assert declared("dd #1", more=ON_OFF, kind="Float") == "#1"
+    # The second bit of a number is what that number holds there.
+    bit = "<BitStart>1</BitStart><BitLength>1</BitLength>"
+    assert declared("dd #1", more=bit, kind="Binary") == "0"
+    assert declared("dd #2", more=bit, kind="Binary") == "1"
+
+
+# What startup writes for a cheat the profile holds on.
+
+def _inverted(record_id: int) -> str:
+    return _entry(record_id, "Cheat", more="<DropDownList>1:Disabled\n0:Enabled</DropDownList>")
+
+
+@pytest.mark.parametrize("entries, on, off", [
+    ([_entry(2, "Cheat", more=ON_OFF)], "1", "0"),
+    ([_inverted(2)], "0", "1"),
+    ([_inverted(3), _link(2, "Cheat", "Cheat")], "0", "1"),
+    ([_entry(2, "Cheat", kind="Binary", more="<BitLength>1</BitLength>")], "1", "0"),
+    ([_entry(2, "Cheat (1 = On, 0 = Off)")], "1", "0"),
+    ([_script(1, GATED, GATED_RECORDS)], "1", "0"),
+], ids=["list", "inverted list", "inverted link", "bit", "name", "code"])
+def test_a_switch_remembered_on_starts_at_its_on_key(tmp_path: Path, entries: list[str], on: str, off: str):
+    inspection = _inspect(tmp_path, *entries)
+    started = [(2, "value", on), (2, "active", "1")]
+    for value in (None, off, on, "7"):
+        assert _plan(inspection, [StartupPreference(2, True, value)]) == started, value
+    # Typed while it had a field, and switched on since.
+    assert _plan(inspection, [StartupPreference(2, True, on)], [ConfiguredValue(2, off)]) == started
+
+
+def test_a_switch_frozen_at_a_typed_number_stays_there_until_it_is_used(tmp_path: Path):
+    """Freezing a flag at `0` is how a cheat its script brings on was kept off in a field."""
+    inspection = _inspect(tmp_path, _entry(2, "Cheat (1 = On, 0 = Off)"))
+    for value in (None, "0"):
+        plan = _plan(inspection, [StartupPreference(2, True, value)], [ConfiguredValue(2, "0")])
+        assert plan == [(2, "value", "0"), (2, "active", "1")]
+    # A list of its own never had a field, and one that has since become
+    # read-only accepts nothing outside it.
+    listed = _inspect(tmp_path, _entry(2, "Cheat", more=ON_OFF))
+    assert (2, "value", "1") in _plan(listed, [StartupPreference(2, True, None)], [ConfiguredValue(2, "0")])
+    only = '<DropDownList ReadOnly="1">0:Disabled\n1:Enabled</DropDownList>'
+    linked = _inspect(tmp_path, _group(9, "List", only), _link(2, "Cheat", "List"))
+    assert (2, "value", "1") in _plan(linked, [StartupPreference(2, True, None)], [ConfiguredValue(2, "7")])
+
+
+def test_the_one_entry_of_a_read_only_list_is_written_with_its_activation(tmp_path: Path):
+    inspection = _inspect(tmp_path, _entry(2, "Cheat", more='<DropDownList ReadOnly="1">3:Max</DropDownList>'))
+    for value in (None, "3", "1"):
+        assert _plan(inspection, [StartupPreference(2, True, value)]) == [(2, "value", "3"), (2, "active", "1")]
+    assert _plan(inspection, [StartupPreference(2, False, None)]) == [(2, "active", "0")]
+
+
+def test_a_typed_value_that_is_never_written_does_not_stop_a_default_being_held_off(tmp_path: Path):
+    running = StartupPreference(1, True, None)
+    only = '<DropDownList ReadOnly="1">0:Disabled\n1:Enabled</DropDownList>'
+    linked = _link(2, "Cheat", "List").replace("game.exe+10", "bFlag")
+    script = _narrow("dd 1")
+    nested = _inspect(tmp_path, _group(9, "List", only), _script(1, script, linked))
+    assert _plan(nested, [running], [ConfiguredValue(2, "7")]) == [(2, "value", "0")]
+    # One its list does declare is what the user asked for.
+    assert _plan(nested, [running], [ConfiguredValue(2, "1")]) == [(2, "value", "1")]
+    # Filed beside its script, where nothing typed is ever written.
+    beside = _inspect(tmp_path, _script(1, script), _entry(2, "Cheat (1 = On, 0 = Off)", address="bFlag"))
+    for typed in ("0", "1"):
+        assert _plan(beside, [running], [ConfiguredValue(2, typed)]) == [(2, "value", "0")]

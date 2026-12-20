@@ -609,6 +609,13 @@ describe("controller UI model", () => {
       dropdown_values: [["0", "Disabled"], ["1", "Enabled"]] as [string, string][],
       dropdown_read_only: false, switch_on_value: "1",
     };
+    // Nothing could be read after the press, so it is the key it was left on,
+    // and not the one remembered from before it.
+    for (const [active, key, before] of [[true, "1", "0"], [false, "0", "1"]] as const) {
+      expect(rememberedSelection([flag], [{ record_id: 4, active, value: "??" }],
+        [{ record_id: 4, active: !active, value: before }], new Set([4]), new Set()))
+        .toEqual([{ record_id: 4, active, value: key }]);
+    }
     expect(rememberedSelection([flag], [{ record_id: 4, active: true, value: "1" }], [], new Set([4]), new Set()))
       .toEqual([{ record_id: 4, active: true, value: "1" }]);
     // And switched off it remembers the off key, not the on one it had.

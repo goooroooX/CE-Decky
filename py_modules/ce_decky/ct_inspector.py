@@ -11,7 +11,7 @@ import unicodedata
 
 from .atomic import read_regular_bytes
 from .ct_flags import two_valued_flags, zero_or_one
-from .ct_hooks import flags_safe_to_switch_off, flags_that_skip_to_the_games_code
+from .ct_hooks import bytes_held, flags_safe_to_switch_off, flags_that_skip_to_the_games_code
 from .ct_machinery import inert_alone
 from .ct_scans import TableScan, read_scans
 from .table_markers import is_auto_assembler_marker, is_embedded_file, is_form_marker, is_lua_marker, local_tag
@@ -571,6 +571,8 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
     controls, linked_lists, unresolved_links = _with_linked_lists(controls, records, unrecognised)
     lua_texts = [element.text or "" for element in root.iter() if local_tag(element.tag) == "LuaScript"]
     controls = _with_flags_the_code_proves(controls, records, script_facts, lua_texts)
+    controls = _with_defaults_as_their_keys(controls, records)
+    controls = _with_only_writes_that_fit(controls, records, script_facts)
     controls = _with_hooks_that_skip_the_cheat(controls, records, script_facts, lua_texts)
 
     id_counts: dict[int, int] = {}
@@ -764,6 +766,7 @@ def _walk_entry(
         name=_plain_name(_child_text(element, "Description")),
         linked_to=_plain_name(_child_text(element, "DropDownListLink")) or None,
         symbol=symbol_at(address) if offsets is None or not len(offsets) else None,
+        **_bits_of(element, variable_type),
     )
     if records is not None:
         records.append(facts)
@@ -1116,6 +1119,23 @@ class RecordFacts:
     linked_to: str | None
     # The one symbol this record's address is, where it is nothing more.
     symbol: str | None
+    # How many bytes from that address a write to this record may change, or
+    # `None` where its type does not say.
+    reaches: int | None = None
+    # For a `Binary` record, which bit it starts at.
+    first_bit: int | None = None
+
+
+def _bits_of(element: ET.Element, variable_type: str | None) -> dict[str, int | None]:
+    """What `RecordFacts` holds about the memory this record stands for."""
+    kind = (variable_type or "").casefold()
+    if kind != "binary":
+        return {"reaches": _NUMBER_BYTES.get(kind)}
+    first, length = ((_child_text(element, name) or "").strip() for name in ("BitStart", "BitLength"))
+    if not re.fullmatch(r"[0-9]{0,3}", first) or not re.fullmatch(r"[0-9]{1,3}", length):
+        return {"reaches": None}
+    # Nothing written is bit 0, which is what Cheat Engine starts a record at.
+    return {"reaches": max(1, (int(first or 0) + int(length) + 7) // 8), "first_bit": int(first or 0)}
 
 
 def _plain_name(text: str | None) -> str:
@@ -1208,9 +1228,7 @@ def _with_flags_the_code_proves(
     """Mark the records whose number the table's own scripts read only as off or on.
 
     Asked only of a plain whole number at a symbol exactly one script
-    allocates and declares as 0 or 1. The declaration is then rewritten to the
-    key it spells, because everything that asks what a script brings with it
-    compares the two as text and a script may write `#1`.
+    allocates and declares as 0 or 1.
     """
     allocated: dict[str, int] = {}
     for script in scripts:
@@ -1231,10 +1249,79 @@ def _with_flags_the_code_proves(
     if not proven:
         return controls
     return [
-        replace(control, switch_on_value="1", switch_off_value="0", switch_source="code",
-                declared_default=zero_or_one(control.declared_default))
+        replace(control, switch_on_value="1", switch_off_value="0", switch_source="code")
         if asked.get(index) in proven else control
         for index, control in enumerate(controls)
+    ]
+
+
+# One digit, which is the same number in every base, as a list or a script writes it.
+_ONE_DIGIT_RE = re.compile(r"(?:\(int\))?[#$]?(?:0x)?0*([0-9])", re.IGNORECASE)
+
+
+def _one_digit(text: str | None) -> str | None:
+    found = _ONE_DIGIT_RE.fullmatch((text or "").strip())
+    return found.group(1) if found else None
+
+
+def _with_defaults_as_their_keys(controls: list[TableControl], records: list[RecordFacts]) -> list[TableControl]:
+    """Write what a script declares for a switch as the key it equals.
+
+    Everything that asks whether a script brings a cheat on with it compares
+    the declaration with the on key as text, here and in the panel, and a
+    script writes `#1`, `01` or `00000001` as readily as the list beside it
+    writes `1`. Read literally such a cheat came on with its script, neither
+    held off nor named. Only one digit is compared, which is one number
+    whatever base either side is in; a bit of a wider number is read out of the
+    digit declared for the whole, and a floating-point record is left alone,
+    because `dd 1` is not the number 1 there.
+    """
+    answer = []
+    for control, facts in zip(controls, records):
+        declared, kind = _one_digit(control.declared_default), (control.variable_type or "").casefold()
+        if control.switch_on_value is not None and declared is not None and kind not in {"float", "double"}:
+            if facts.first_bit and control.switch_source == "bit":
+                declared = str(int(declared) >> facts.first_bit & 1)
+            for key in (control.switch_on_value, control.switch_off_value):
+                if _one_digit(key) == declared:
+                    control = replace(control, declared_default=key)
+        answer.append(control)
+    return answer
+
+
+def _with_only_writes_that_fit(
+    controls: list[TableControl], records: list[RecordFacts], scripts: list[ScriptFacts],
+) -> list[TableControl]:
+    """Take back the safety of a switch whose off key is not known to land on its flag alone.
+
+    `flags_safe_to_switch_off` answers for a symbol, and what is written is a
+    record: one of four bytes over a `db` flag writes the three bytes the
+    script put after it as well. So the record has to fit in what the script
+    declares there, and two records of one flag have to agree on which key is
+    off, because holding the cheat off through one of them would switch it on
+    through the other. Either way the whole flag is left alone, as the proof
+    read from the hook itself leaves it. Where two scripts use one name, it is
+    the smaller declaration that a record has to fit.
+    """
+    if not any(control.switch_off_is_safe and control.switch_off_value is not None for control in controls):
+        return controls
+    held: dict[str, int] = {}
+    for script in scripts:
+        for name, size in bytes_held(script.text).items():
+            held[name] = min(size, held.get(name, size))
+    keys: dict[str, set[str]] = {}
+    fits: dict[str, bool] = {}
+    for control, facts in zip(controls, records):
+        if control.switch_off_value is None or facts.symbol is None or not control.script_owned:
+            continue
+        keys.setdefault(facts.symbol, set()).add(_one_digit(control.switch_off_value) or control.switch_off_value)
+        fits[facts.symbol] = (
+            fits.get(facts.symbol, True) and facts.reaches is not None and facts.reaches <= held.get(facts.symbol, 0))
+    return [
+        replace(control, switch_off_is_safe=False)
+        if control.switch_off_is_safe and control.switch_off_value is not None
+        and not (facts.symbol in fits and fits[facts.symbol] and len(keys[facts.symbol]) == 1) else control
+        for control, facts in zip(controls, records)
     ]
 
 

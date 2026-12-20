@@ -3950,7 +3950,10 @@ function rememberedSelection(controls, states, previous, touchedActive, touchedV
         const keys = read === null ? undefined : switchValuesFor(control);
         const observed = keys && read !== null
             ? [keys.on, keys.off].find((key) => sameWrittenValue(read, key)) ?? read : read;
-        const value = valueTouched ? observed ?? prior?.value ?? null : prior?.value ?? null;
+        // Where nothing could be read, the key its toggle was just left on, and not
+        // the one remembered from before that press.
+        const pressed = touchedActive.has(recordId) ? switchValueFor(control, state.active) : null;
+        const value = valueTouched ? observed ?? pressed ?? prior?.value ?? null : prior?.value ?? null;
         if (active !== null || value !== null)
             remembered.push({ record_id: recordId, active, value });
     }
@@ -12706,10 +12709,18 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             // script has not created yet: Apply switches that script on first.
             // One that reads nothing proves nothing and is left alone.
             const offer = new Set(effectiveStartupPreferences(startupPreferences, rememberedPreferences).flatMap((preference) => preference.active === true && next[preference.record_id]?.active === false ? [preference.record_id] : []));
-            setStaged(offer.size === 0 ? next : Object.fromEntries(Object.entries(next).map(([recordId, state]) => [recordId, offer.has(Number(recordId)) ? { ...state, active: true } : state])));
+            // Offered is switched on here as a press would: a list with one entry
+            // brings that entry with it, or the cheat holds whatever the game does.
+            const onlyValue = (recordId) => {
+                const control = controlById.get(recordId);
+                return control ? soleListedValue(control) : null;
+            };
+            setStaged(offer.size === 0 ? next : Object.fromEntries(Object.entries(next).map(([recordId, state]) => [recordId, offer.has(Number(recordId))
+                    ? { active: true, value: onlyValue(Number(recordId)) ?? state.value } : state])));
             setLastConfirmed(next);
             if (offer.size > 0) {
                 setTouchedActive(new Set(offer));
+                setTouchedValues(new Set([...offer].filter((recordId) => onlyValue(recordId) !== null)));
                 setOffered(offer);
                 setOfferedIds([...offer]);
                 logUi("cheats.remembered_offered", { app_id: appId, table: inspection.sha256.slice(0, 12), count: offer.size });
@@ -13147,9 +13158,19 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                 if (control.id === null)
                     return [];
                 const state = effective[control.id];
-                return state
-                    ? [{ record_id: control.id, active: state.active, value: state.value, switch_values: switchValuesFor(control) }]
-                    : [];
+                if (!state)
+                    return [];
+                // A switch used here is remembered at the key its toggle stands for.
+                // What is staged beside it is the number read before the press, and
+                // with nothing running no read ever comes to replace it.
+                const pressed = effectiveTouchedActive.has(control.id) && state.active !== null
+                    ? switchValueFor(control, state.active) : null;
+                return [{
+                        record_id: control.id,
+                        active: state.active,
+                        value: pressed ?? state.value,
+                        switch_values: switchValuesFor(control),
+                    }];
             });
             // A field emptied here drops the value remembered beside it as well.
             // `rememberedSelection` keeps the previous one where it observes none,
@@ -13178,7 +13199,8 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                 const value = displayableControlValue(effective[recordId]?.value);
                 const previous = nextConfigured.get(recordId) ?? null;
                 if (value === null) {
-                    configuredChanged || (configuredChanged = nextConfigured.delete(recordId));
+                    if (nextConfigured.delete(recordId))
+                        configuredChanged = true;
                     continue;
                 }
                 if (value !== previous)
@@ -13313,9 +13335,14 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             // that was asked for while the game runs everything the script declared:
             // one real table turns on 22 of its 24 flags this way.
             //
-            // A switch a typed value still answers for was asked about already.
-            const stillTyped = switchesStillTyped(safeControls, configuredByIdRef.current, rememberedPreferences);
-            const asked = new Set([...touchedIds, ...stillTyped]);
+            // First the settings saved for what those scripts read, which Auto-load writes
+            // when it starts them: started here instead, they would run on the
+            // table's own defaults while the rows showed the saved values. What the
+            // toggles say is read as this press leaves them.
+            const settings = settingsForStartedScripts(startedHere, safeControls, activeById, configuredByIdRef.current, touchedIds, switchesStillTyped(safeControls, configuredByIdRef.current, prospectiveRemembered));
+            // A switch a typed value is written to was asked about already. One whose
+            // typed value is not written here was not: its script brings it on.
+            const asked = new Set([...touchedIds, ...settings.map(({ control }) => control.id)]);
             const heldOff = switchesToHoldOff(startedHere, safeControls, asked, activeById);
             // What the same rule refuses to write: cheats that are on in the game
             // because this table's own code was not read as surviving them being
@@ -13336,10 +13363,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                     ...(after ? { after } : {}),
                 });
             }
-            // And the settings saved for what those scripts read, which Auto-load
-            // writes when it starts them: started here instead, they would run on
-            // the table's own defaults while the rows showed the saved values.
-            for (const { control, value, running } of settingsForStartedScripts(startedHere, safeControls, activeById, configuredByIdRef.current, touchedIds, stillTyped)) {
+            for (const { control, value, running } of settings) {
                 desired.push({
                     record_id: control.id,
                     active: null,
@@ -13537,8 +13561,9 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         // already committed. Anything left behind is acknowledged first.
         // An offer left as it was is not an edit: closing over it changes nothing
         // anywhere, and asking whether to discard it would ask the reader to
-        // decline what they never chose.
-        const pendingOffer = [...offered].filter((recordId) => !touchedValues.has(recordId)
+        // decline what they never chose. A value staged with the offer, which is
+        // the one entry of its list, is part of it.
+        const pendingOffer = [...offered].filter((recordId) => (!touchedValues.has(recordId) || soleListedValue(controlById.get(recordId)) !== null)
             && staged[recordId]?.active === true && lastConfirmed[recordId]?.active !== true).length;
         if (unsavedCount - pendingOffer > 0 || partialCommit) {
             setConfirmingClose(true);
@@ -19132,16 +19157,16 @@ function Content() {
             ? [...ancestors, ...(control.id !== null && control.kind === "script" ? [control] : [])]
             : [];
         const configuredById = new Map((current.configured_values ?? []).map((item) => [item.record_id, item.value]));
-        // A switch a typed value still answers for was asked about already.
-        const stillTyped = switchesStillTyped(controls, configuredById, current.remembered);
-        const asked = new Set([recordId, ...stillTyped]);
+        // The settings saved for what those scripts read, as Configure cheats and
+        // Auto-load write them when they start the same scripts.
+        const settings = settingsForStartedScripts(startedHere, controls, projected, configuredById, new Set([recordId]), switchesStillTyped(controls, configuredById, current.remembered));
+        // A switch a typed value is written to was asked about already. One whose
+        // typed value is not written here was not: its script brings it on.
+        const asked = new Set([recordId, ...settings.map(({ control: setting }) => setting.id)]);
         const heldOff = switchesToHoldOff(startedHere, controls, asked, projected);
         // The other half of the same rule: what it refuses to write, which is a
         // cheat running in somebody's game that they did not ask for.
         const leftOn = switchesLeftOn(startedHere, controls, asked, projected);
-        // The settings saved for what those scripts read, as Configure cheats and
-        // Auto-load write them when they start the same scripts.
-        const settings = settingsForStartedScripts(startedHere, controls, projected, configuredById, new Set([recordId, ...heldOff.flatMap(({ control: held }) => held.id === null ? [] : [held.id])]), stillTyped);
         const waitsFor = (waiting) => {
             const after = scriptsToWaitFor(waiting, controls, startedHere);
             return after.length > 0 ? { after } : {};

@@ -5602,6 +5602,156 @@ describe("Cheat selection workflow", () => {
     ]);
   });
 
+  it("writes the only entry of a read-only list for a cheat offered from last time too", async () => {
+    const single = {
+      id: 308, description: "Mode", path: ["Mode"], structure: ["Mode"], variable_type: "4 Bytes",
+      kind: "dropdown", group_header: false, has_assembler_script: false,
+      dropdown_values: [["3", "Hardcore"]], dropdown_read_only: true, declared_default: null, switch_on_value: null,
+    };
+    const live = liveRuntime();
+    const results = [{ generation: 1, record_id: 308, ok: true, active: false, value: "1", error: null }];
+    runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results, unavailable: [] });
+    runtimeClient.applyRuntimeSelection.mockResolvedValue({ envelope: live, results });
+    const onCancel = vi.fn();
+    renderCheatModal({
+      inspection: { ...inspect, total_entries: 1, controls: [single] } as any,
+      onCancel,
+      rememberedPreferences: [{ record_id: 308, active: true, value: null }],
+    });
+
+    await screen.findByTestId("cheats-remembered-offered");
+    expect(screen.getByTestId("cheat-row-308").textContent).toContain("= 3");
+    // Left as it was, it is still an offer and not an edit to ask about.
+    fireEvent.click(screen.getByRole("button", { name: "Controller Back" }));
+    expect(screen.queryByTestId("unsaved-prompt")).toBeNull();
+    expect(onCancel).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalledTimes(1));
+    expect(runtimeClient.applyRuntimeSelection.mock.calls[0][1]).toEqual([
+      expect.objectContaining({ record_id: 308, active: true, value: "3" }),
+    ]);
+  });
+
+  const storedSwitch = (source: string, values: [string, string][], on: string, off: string) => ({
+    id: 320, description: "God", path: ["God"], structure: ["God"], variable_type: "4 Bytes",
+    kind: values.length > 0 ? "dropdown" : "value", group_header: false, has_assembler_script: false,
+    dropdown_values: values, dropdown_read_only: false, declared_default: null,
+    switch_on_value: on, switch_off_value: off, switch_source: source,
+  });
+  const inverted: [string, string][] = [["1", "Disabled"], ["0", "Enabled"]];
+
+  it.each([
+    ["list", inverted, "0", "1"], ["link", inverted, "0", "1"], ["bit", [], "1", "0"], ["code", [], "1", "0"],
+  ] as [string, [string, string][], string, string][])(
+    "remembers the key of a %s switch set with nothing running", async (source, values, on, off) => {
+      for (const [remembered, configured] of [
+        [[], []],
+        [[{ record_id: 320, active: false, value: off }], []],
+        // Typed while the record still had a field.
+        [[{ record_id: 320, active: false, value: off }], [{ record_id: 320, value: off }]],
+      ]) {
+        const onApplied = vi.fn().mockResolvedValue(undefined);
+        renderCheatModal({
+          live: false, onApplied, rememberedPreferences: remembered, configuredValues: configured,
+          inspection: { ...inspect, total_entries: 1, controls: [storedSwitch(source, values, on, off)] } as any,
+        });
+        const toggle = () => within(screen.getByTestId("cheat-row-320")).getByTestId("toggle");
+        await screen.findByTestId("cheat-row-320");
+        fireEvent.click(toggle());
+        fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+        await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(1));
+        expect(onApplied.mock.calls[0][0]).toEqual([{ record_id: 320, active: true, value: on }]);
+
+        fireEvent.click(toggle());
+        fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+        await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(2));
+        expect(onApplied.mock.calls[1][0]).toEqual([{ record_id: 320, active: false, value: off }]);
+        cleanup();
+      }
+    });
+
+  it("drops every field cleared in one Apply, not only the first one changed", async () => {
+    const field = (id: number) => ({
+      id, description: `Stat ${id}`, path: [`Stat ${id}`], structure: [`Stat ${id}`], variable_type: "4 Bytes",
+      kind: "value", group_header: false, has_assembler_script: false, dropdown_values: [], dropdown_read_only: false,
+    });
+    const apply = async (typed: Record<number, string>) => {
+      const onSaveConfiguredValues = vi.fn().mockResolvedValue(undefined);
+      renderCheatModal({
+        live: false, onSaveConfiguredValues,
+        configuredValues: [331, 332, 333].map((record_id) => ({ record_id, value: "5" })),
+        inspection: { ...inspect, total_entries: 3, controls: [331, 332, 333].map(field) } as any,
+      });
+      for (const [id, value] of Object.entries(typed)) {
+        fireEvent.click(within(await screen.findByTestId(`cheat-row-${id}`)).getByRole("button", { name: "More" }));
+        fireEvent.change(screen.getByLabelText("Value"), { target: { value } });
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      await waitFor(() => expect(onSaveConfiguredValues).toHaveBeenCalledTimes(1));
+      cleanup();
+      return onSaveConfiguredValues.mock.calls[0][0];
+    };
+
+    expect(await apply({ 331: "", 332: "" })).toEqual([{ record_id: 333, value: "5" }]);
+    expect(await apply({ 331: "7", 332: "" })).toEqual([{ record_id: 331, value: "7" }, { record_id: 333, value: "5" }]);
+  });
+
+  it.each(["Configure cheats", "the panel"])(
+    "holds off a default from %s whose typed value is never written, and writes one that is", async (where) => {
+      const script = {
+        id: 500, description: "Enable", path: ["Enable"], structure: ["Enable"], variable_type: "Auto Assembler Script",
+        kind: "script", group_header: false, has_assembler_script: true,
+        dropdown_values: [], dropdown_read_only: false, switch_on_value: null,
+      };
+      const flag = (id: number, structure: string[], more: Record<string, unknown> = {}) => ({
+        id, description: structure.at(-1), path: structure, structure, variable_type: "4 Bytes",
+        kind: "value", group_header: false, has_assembler_script: false, dropdown_values: [], dropdown_read_only: false,
+        switch_on_value: "1", switch_off_value: "0", switch_source: "code",
+        declared_default: "1", switch_off_is_safe: true, owner_script_id: 500, ...more,
+      });
+      const pair: [string, string][] = [["0", "Disabled"], ["1", "Enabled"]];
+      const controls = [
+        script,
+        // Beside its script, where nothing typed is written whatever it says.
+        flag(501, ["bBeside"]), flag(502, ["bRisky"], { switch_off_is_safe: false }),
+        // A value its list no longer takes, and one it does.
+        flag(503, ["Enable", "bObsolete"], { kind: "dropdown", dropdown_values: pair, dropdown_read_only: true, switch_source: "link" }),
+        flag(504, ["Enable", "bTyped"]),
+      ];
+      const configured = [
+        { record_id: 501, value: "0" }, { record_id: 502, value: "0" }, { record_id: 503, value: "7" }, { record_id: 504, value: "1" },
+      ];
+      const results = controls.map(({ id }) => ({ generation: 1, record_id: id, ok: true, active: false, value: id === 500 ? null : "1", error: null }));
+      const live = liveRuntime();
+      live.status.results = results;
+      api.getRuntimeStatus.mockResolvedValue(live);
+      api.setRememberedCheats.mockResolvedValue({});
+      runtimeClient.applyRuntimeSelection.mockResolvedValue({ envelope: live, results });
+      runtimeClient.queryRuntimeControls.mockResolvedValue({ envelope: live, results });
+      runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results, unavailable: [] });
+      const inspection = { ...inspect, total_entries: 5, controls };
+      if (where === "the panel") {
+        const snapshot = status(true);
+        snapshot.profiles[0].pinned = [500];
+        snapshot.profiles[0].configured_values = configured;
+        api.getStatus.mockResolvedValue(snapshot);
+        api.inspectTableSha.mockResolvedValue(inspection);
+        renderContent();
+        fireEvent.click(within(await screen.findByTestId("pinned-cheat-500")).getByTestId("toggle"));
+      } else {
+        renderCheatModal({ inspection: inspection as any, configuredValues: configured });
+        fireEvent.click(within(await screen.findByTestId("show-scripts")).getByTestId("toggle"));
+        fireEvent.click(within(await screen.findByTestId("cheat-row-500")).getByTestId("toggle"));
+        fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      }
+
+      await waitFor(() => expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalled());
+      const sent = runtimeClient.applyRuntimeSelection.mock.calls.at(-1)![1];
+      expect(sent.map((state: any) => [state.record_id, state.value, state.held_off === true]).sort()).toEqual([
+        [500, null, false], [501, "0", true], [503, "0", true], [504, "1", false],
+      ]);
+    });
+
   it("draws a flag the code proves as a switch, and says what the game holds", async () => {
     // Four records of this shape each drew a number field, and a script that
     // starts with them on left every row reading off over a running cheat.

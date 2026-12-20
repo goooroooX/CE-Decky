@@ -28,6 +28,10 @@ when the flag is off and runs the rest either way. It compares the hook with
 those lines and without them, so a register they load is no longer a refusal by
 itself, only one that something after them relies on.
 
+`Gates` answers a question before either of those: which of two numbers is the
+one that runs the cheat, for `ct_flags.py`, which has no on/off list to read it
+from.
+
 **It answers in one direction only.** A flag comes back as safe when every
 mention of it is a test this could follow and every path through those tests
 leaves the hook the way it found it. Anything else - a mention this does not
@@ -39,6 +43,7 @@ of a finding is never evidence that a table is well written.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections import Counter
 
 # A script longer than this is not read at all. The same bound the scan reader
@@ -342,6 +347,20 @@ def flags_safe_to_switch_off(script: str | None) -> frozenset[str]:
         for _balance, because in reader.unbalanced_exits(start):
             refused |= because
     return frozenset(tested - used_otherwise - refused)
+
+
+def bytes_held(script: str | None) -> dict[str, int]:
+    """How many bytes this script declares right at each of its symbols, casefolded, fewest first."""
+    if not script or len(script) > MAX_SCRIPT_CHARS:
+        return {}
+    lines = [line for line in (_without_comment(line) for line in _enable_section(script)) if line.strip()]
+    held: dict[str, int] = {}
+    for line, after in zip(lines, lines[1:]):
+        if (found := _LABEL.match(line)) and (holds := _HOLDS.match(after)):
+            name = found.group(1).casefold()
+            size = len(holds.group(2).split()) * _HOLDS_BYTES[holds.group(1).lower()]
+            held[name] = min(size, held.get(name, size))
+    return held
 
 
 # The branches decided on equality alone, and whether being equal takes them.
@@ -766,6 +785,140 @@ def flags_that_skip_to_the_games_code(script: str | None, off_keys: dict[str, tu
                 for index in uses):
             answer.add(symbol)
     return frozenset(answer)
+
+
+class Gates:
+    """One script's lines, and which side of a test of its own number is the cheat.
+
+    Knowing that a number is only ever asked about as 0 or 1 does not say which
+    of them is on. `cmp [flag],1` and `je` past the cheat switches it on with 0,
+    and everything that writes this number by itself would then switch on what
+    it was meant to switch off. What tells the sides apart is the game's own
+    code, which the hook has to run whichever way the number goes.
+
+    `lines` is the whole script without its comments and blank lines, its
+    `[DISABLE]` included, because the bytes written back there are what tells a
+    copy of the game's code from a cheat spelled out in bytes.
+    """
+
+    def __init__(self, lines: list[str]) -> None:
+        self.lines = lines
+        self.places: dict[str, list[int]] = {}
+        for at, line in enumerate(lines):
+            if found := _LABEL.match(line):
+                self.places.setdefault(found.group(1).casefold(), []).append(at)
+            elif _ANONYMOUS.match(line):
+                self.places.setdefault("@f", []).append(at)
+        self.own = self.places.keys() | {found.group(1).casefold() for line in lines if (found := _ALLOCATED.match(line))}
+        disabled = next((at for at, line in enumerate(lines) if line.upper() == "[DISABLE]"), len(lines))
+        self.restored = "|".join(found for line in lines[disabled:] if (found := self._bytes(line)))
+        self.copies: dict[int, bool] = {}
+        self.judged: dict[tuple[int, bool], bool] = {}
+
+    def cheat_side(self, test: int, number: str) -> str | None:
+        """`0` or `1`, whichever runs the cheat at this test against `number`, or `None` where neither is proven.
+
+        The lines the jump passes over are extra where the rest runs after them
+        as well, and then the side that falls into them is the cheat: the game's
+        own code has to be read outside them. Where those lines are the only
+        ones holding a copy of it, the side that leaves it out is the cheat
+        instead. Where the two sides never meet, it is the side with no copy.
+        """
+        lines = self.lines
+        jump = lines[test + 1].split() if test + 1 < len(lines) else []
+        target = self._target(test + 1)
+        if (not jump or jump[0].lower() not in _EQUAL_JUMPS or target is None
+                or not test + 2 < target < test + MAX_HOOK_LINES):
+            return None
+        end = next((at for at in range(target, min(len(lines), target + MAX_HOOK_LINES))
+                    if _leaves(lines[at]) or lines[at].startswith("[")), None)
+        if end is None or not _leaves(lines[end]):
+            return None
+        jumps = number if _EQUAL_JUMPS[jump[0].lower()] else "10"[int(number)]
+        falls = "10"[int(jumps)]
+        passed, rest, before = range(test + 2, target), range(target, end), range(self._start(test), test)
+        copied, copied_after, copied_before = (any(map(self._is_a_copy, part)) for part in (passed, rest, before))
+        if any(_leaves(lines[at]) for at in passed):
+            if not _leaves(lines[target - 1]) or copied == copied_after or copied_before:
+                return None
+            into = self._target(target - 1)
+            # Meeting again further down is neither of the two shapes.
+            return None if into is not None and into < end else falls if copied_after else jumps
+        if copied:
+            return None if copied_after or copied_before else jumps
+        # How far the jumps so far go. A line one of them goes past is run for
+        # a reason of its own, such as another cheat, and a jump this cannot
+        # follow may go past any.
+        reached = 0
+        for at in range(before.start, end):
+            if at >= reached and (at in before or at in rest) and self._is_the_games(at, at > test):
+                return falls
+            if _ANY_JUMP.match(lines[at]):
+                into = self._target(at)
+                reached = max(reached, end if into is None else into)
+        return None
+
+    def _target(self, jump: int) -> int | None:
+        """The line a jump goes to, forwards and in these lines, or `None`."""
+        if jump >= len(self.lines):
+            return None
+        places = self.places.get(self.lines[jump].split()[-1].casefold(), [])
+        found = bisect_right(places, jump)
+        return places[found] if found < len(places) else None
+
+    def _start(self, test: int) -> int:
+        """Where the lines that run into this test begin."""
+        at = test
+        while at > 0 and test - at < MAX_HOOK_LINES:
+            line = self.lines[at - 1]
+            if _leaves(line) or line.startswith("[") or (
+                    not self._is_a_copy(at - 1) and (_HOLDS.match(line) or re.match(r"\w+\s*\(", line))):
+                break
+            at -= 1
+        return at
+
+    def _is_a_copy(self, at: int) -> bool:
+        """Whether this line is the game's own code written out again.
+
+        Copied by a command that names where from, or as bytes the script puts
+        back when it is switched off. Any other bytes may be the cheat's.
+        """
+        if at not in self.copies:
+            written = self._bytes(self.lines[at])
+            self.copies[at] = bool(_COPIED.match(self.lines[at])) or bool(written) and written in self.restored
+        return self.copies[at]
+
+    @staticmethod
+    def _bytes(line: str) -> str:
+        """The bytes a `db` line writes, spelled one way, or nothing for one byte or for anything else."""
+        found = _HOLDS.match(line)
+        if not found or found.group(1).lower() != "b" or _PADDING.match(line):
+            return ""
+        written = [one.upper().zfill(2) for one in found.group(2).split()]
+        return " ".join(written) + " " if len(written) > 1 and all(re.fullmatch(r"[0-9A-F]{2}", one) for one in written) else ""
+
+    def _is_the_games(self, at: int, after: bool) -> bool:
+        """Whether this line does something neither the cheat nor the hook has a use for.
+
+        Before the test a register is loaded for the test as readily as for the
+        game, so there a load is not one.
+        """
+        if (at, after) not in self.judged:
+            self.judged[at, after] = self._judge(at, after)
+        return self.judged[at, after]
+
+    def _judge(self, at: int, after: bool) -> bool:
+        line = self.lines[at]
+        if self._is_a_copy(at):
+            return True
+        if (_LABEL.match(line) or _ANONYMOUS.match(line) or _DATA.match(line) or _ANY_JUMP.match(line)
+                or any(kind.match(line) for kind in (_PUSH, _POP, _PADDING)) or _words(line) & self.own):
+            return False
+        if _COMPARES.match(line):
+            # What the game compares for itself is left for the code the hook
+            # goes back to; a jump decided here is the hook's own question.
+            return _leaves(self.lines[at + 1]) or not _ANY_JUMP.match(self.lines[at + 1])
+        return after or not _effect(line)[1]
 
 
 def _is_the_games(read: _Hooks, index: int, hook: _Hook, after: bool) -> bool:

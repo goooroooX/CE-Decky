@@ -3403,21 +3403,19 @@ function Content() {
       ? [...ancestors, ...(control.id !== null && control.kind === "script" ? [control] : [])]
       : [];
     const configuredById = new Map((current.configured_values ?? []).map((item) => [item.record_id, item.value]));
-    // A switch a typed value still answers for was asked about already.
-    const stillTyped = switchesStillTyped(controls, configuredById, current.remembered);
-    const asked = new Set([recordId, ...stillTyped]);
+    // The settings saved for what those scripts read, as Configure cheats and
+    // Auto-load write them when they start the same scripts.
+    const settings = settingsForStartedScripts(
+      startedHere, controls, projected, configuredById, new Set([recordId]),
+      switchesStillTyped(controls, configuredById, current.remembered),
+    );
+    // A switch a typed value is written to was asked about already. One whose
+    // typed value is not written here was not: its script brings it on.
+    const asked = new Set([recordId, ...settings.map(({ control: setting }) => setting.id)]);
     const heldOff = switchesToHoldOff(startedHere, controls, asked, projected);
     // The other half of the same rule: what it refuses to write, which is a
     // cheat running in somebody's game that they did not ask for.
     const leftOn = switchesLeftOn(startedHere, controls, asked, projected);
-    // The settings saved for what those scripts read, as Configure cheats and
-    // Auto-load write them when they start the same scripts.
-    const settings = settingsForStartedScripts(
-      startedHere, controls, projected,
-      configuredById,
-      new Set([recordId, ...heldOff.flatMap(({ control: held }) => held.id === null ? [] : [held.id])]),
-      stillTyped,
-    );
     const waitsFor = (waiting: TableControl) => {
       const after = scriptsToWaitFor(waiting, controls, startedHere);
       return after.length > 0 ? { after } : {};
