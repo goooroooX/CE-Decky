@@ -151,6 +151,23 @@ def test_a_mutation_that_does_not_name_exactly_one_place_writes_nothing(tmp_path
     assert path.read_bytes() == before
 
 
+def test_a_mutant_that_leaves_a_line_ending_in_whitespace_is_refused_before_it_runs(tmp_path: Path):
+    # The run ends with `git diff --check`, which fails such a line before the
+    # test judges anything: emptying a statement left its indentation behind,
+    # and the selection ran in full for no verdict.
+    path = tmp_path / "source.py"
+    path.write_text("def f():\n    check()\n    return 1\nloose = 1   \n", encoding="utf-8")
+    before = path.read_bytes()
+    for replace, replacement in (("check()", ""), ("check()\n", "check()  \n"), ("    return 1", "    return 1\t")):
+        with pytest.raises(mutation.Refused, match="line 2 ending in whitespace|line 3 ending in whitespace"):
+            mutation.run_mutation(path, replace, replacement, ["qa"], lambda command: pytest.fail("ran"))
+        assert path.read_bytes() == before
+    # Whitespace on a line the mutation does not touch is not this mutant's.
+    assert mutation.mutate(before, "check()", "pass  # removed") == before.replace(b"check()", b"pass  # removed")
+    # And a mutation that removes whole lines leaves none behind.
+    assert mutation.mutate(before, "    check()\n", "") == before.replace(b"    check()\n", b"")
+
+
 def test_only_tracked_source_inside_the_repository_is_touched(tmp_path: Path):
     with pytest.raises(mutation.Refused, match="not inside this repository"):
         mutation.target_file(str(tmp_path / "elsewhere.py"))

@@ -19,7 +19,9 @@ Exit codes are the verdict:
 - 1: the mutant survived. The selection passed with the code broken, so the
   test passes for a reason other than the code it is meant to guard.
 - 2: refused before anything was written: a path outside the repository or not
-  a regular file, or a `--replace` text that is not there exactly once.
+  a regular file, a `--replace` text that is not there exactly once, or a
+  mutant that leaves a line ending in whitespace, which the run's own
+  `git diff --check` would fail before the test judged anything.
 - 4: no verdict. `qa.py` reported INCOMPLETE, its summary could not be read,
   or it failed without naming a test case that ran and failed: a `--name`
   nothing matched, a file that could not be collected or imported, a timeout,
@@ -93,7 +95,23 @@ def mutate(original: bytes, replace: str, replacement: str) -> bytes:
     count = original.count(old)
     if count != 1:
         raise Refused(f"--replace occurs {count} times; a mutation names exactly one place")
-    return original.replace(old, new, 1)
+    mutated = original.replace(old, new, 1)
+    # The run ends with `git diff --check`, which fails a changed line that ends
+    # in a space or a tab before anything judges the test: replacing a whole
+    # statement with nothing leaves its indentation behind, and that run is a
+    # full selection spent on no verdict. Refused here instead, for free.
+    at = original.index(old)
+    start = mutated.rfind(b"\n", 0, at) + 1
+    end = mutated.find(b"\n", at + len(new))
+    for offset, line in enumerate(mutated[start:len(mutated) if end < 0 else end].split(b"\n")):
+        if line.rstrip(b"\r").endswith((b" ", b"\t")):
+            number = mutated.count(b"\n", 0, start) + offset + 1
+            raise Refused(
+                f"the mutant leaves line {number} ending in whitespace, which `git diff --check` "
+                "fails before the test can judge it; give --with text that ends the line, "
+                "such as `pass  # removed`"
+            )
+    return mutated
 
 
 def read_summary(output: str) -> dict[str, object] | None:
