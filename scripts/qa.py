@@ -10,7 +10,7 @@ frontend, and pnpm is used only by the explicit bootstrap path.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import hashlib
 import json
@@ -201,6 +201,10 @@ class Stage:
     # narrowing: `vitest -t` skips every test and reports a green run, so a
     # reader who mistyped a name is told their case passes when it never ran.
     named_cases: bool = False
+    # Which run of a repeated selection this is, from 1, or 0 for a stage that
+    # is not one. A repeat is never recorded for reuse: it is the same stage
+    # asked again, and the record keeps one answer per stage.
+    repeat: int = 0
 
 
 LINUX_ONLY_TEST_FILES = {
@@ -1559,6 +1563,30 @@ def _check_environment() -> int:
     return EXIT_OK
 
 
+MAX_REPEAT = 10
+EXPLICIT_STAGE_KEYS = {"backend-explicit", "backend-linux-explicit", "frontend-explicit"}
+
+
+def _repeated(stages: list[Stage], times: int) -> list[Stage]:
+    """The named selections `times` over, each run under a name of its own.
+
+    Only the stages a `--pytest` or `--vitest` produced: the repository rules
+    and the whitespace check say the same thing every time on one tree. Each
+    copy has its own key, so its log is its own rather than the last run's, and
+    the result names which of the runs failed rather than that one did.
+    """
+    if times == 1:
+        return stages
+    result: list[Stage] = []
+    for stage in stages:
+        if stage.key not in EXPLICIT_STAGE_KEYS:
+            result.append(stage)
+            continue
+        for attempt in range(1, times + 1):
+            result.append(replace(stage, key=f"{stage.key}-run{attempt}", repeat=attempt))
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1584,6 +1612,11 @@ def main(argv: list[str] | None = None) -> int:
         "--no-reuse", action="store_true",
         help="run every selected stage even where nothing it could read has changed since it passed",
     )
+    parser.add_argument(
+        "--repeat", type=int, default=1, metavar="N",
+        help=f"run a --pytest or --vitest selection N times, at most {MAX_REPEAT}, and report every run;"
+             " the check for a flake, with the repository rules run once",
+    )
     parser.add_argument("--check-env", action="store_true", help="detect tools without installing or testing")
     parser.add_argument("--run-id", default=None)
     args = parser.parse_args(argv)
@@ -1596,6 +1629,11 @@ def main(argv: list[str] | None = None) -> int:
         # It narrows a selection, so without one it would quietly narrow
         # nothing: a run that looks focused and is the whole gate.
         parser.error("--name and --exclude narrow --pytest or --vitest; name one of those too")
+    if args.repeat != 1 and not (args.pytest or args.vitest):
+        # The whole gate N times is not a flake check, it is N gates.
+        parser.error("--repeat repeats a --pytest or --vitest selection; name one of those too")
+    if not 1 <= args.repeat <= MAX_REPEAT:
+        parser.error(f"--repeat takes 1 to {MAX_REPEAT}: a flake check is a bounded number of runs, not a loop")
     try:
         preliminary = _profile_stages(args.profile, changed, args.pytest, args.vitest, args.name, args.exclude)
     except ValueError as exc:
@@ -1624,6 +1662,7 @@ def main(argv: list[str] | None = None) -> int:
         stages = _select_stage(stages, args.stage)
     except ValueError as exc:
         parser.error(str(exc))
+    stages = _repeated(stages, args.repeat)
 
     run_id = args.run_id or time.strftime("%Y%m%dT%H%M%S")
     run_root = QA_ROOT / run_id
@@ -1697,6 +1736,8 @@ def main(argv: list[str] | None = None) -> int:
     # reads it read the new one.
     _tree_fingerprint.cache_clear()
     for stage in passed_here:
+        if stage.repeat:
+            continue
         fingerprint = _stage_fingerprint(stage)
         if fingerprint:
             record[stage.key] = fingerprint

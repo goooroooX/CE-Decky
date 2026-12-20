@@ -118,6 +118,7 @@ An entry states what is true of the device now, not how the change came about. A
 | Ordinary or docs-only change | `python scripts/qa.py` (`--profile repo` only when explicitly needed) |
 | Exact Python case | `python scripts/qa.py --pytest <path-or-node>` |
 | Exact frontend test file | `python scripts/qa.py --vitest <path-or-pattern>` |
+| A selection checked for flakes, a bounded number of times | `python scripts/qa.py --vitest/--pytest <selection> --repeat <n>` |
 | Only the frontend type check, between edits | `python scripts/qa.py --profile frontend --stage frontend-typecheck` |
 | A regression proved against the revision it was written for | `python3 scripts/qa_baseline_check.py --rev <sha> --vitest/--pytest <selection> [--name <case>]` |
 | A regression proved to fail without its fix, in the working tree | `python3 scripts/qa_mutation_check.py --file <path> --replace <text> --with <text> --pytest/--vitest <selection> [--name <case>]`; the file comes back byte for byte on every path |

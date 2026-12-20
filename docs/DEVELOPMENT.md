@@ -86,7 +86,10 @@ python scripts/qa.py --pytest tests/test_profiles.py --vitest tests/providerCata
 python scripts/qa.py --vitest tests/workflowUi.cheats.test.tsx --name "holds off the flags"
 python scripts/qa.py --pytest tests/test_service.py --name "quiesce"
 python scripts/qa.py --pytest tests/test_service.py --name "quiesce" --exclude "stop"
+python scripts/qa.py --vitest tests/workflowUi --repeat 3
 ```
+
+`--repeat N` runs the named selection N times, at most ten, each under a name of its own (`frontend-explicit-run2`), and the repository rules once; it is the check for a flake, so a case that fails one run in three is named by the run it failed. Every run is reported and none of them is kept for reuse. It needs a `--pytest` or a `--vitest`, because the whole gate N times is N gates rather than a flake check.
 
 `pytest.ini` supplies the production Python path, so commands are the same on PowerShell and POSIX shells.
 

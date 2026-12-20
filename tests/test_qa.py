@@ -385,6 +385,42 @@ def test_the_run_reuses_a_stage_only_while_its_fingerprint_holds(monkeypatch, tm
     assert flow.ran == ["backend-full"]
 
 
+def test_a_repeated_selection_runs_each_time_under_its_own_name_and_records_none(monkeypatch, tmp_path: Path, capsys):
+    """A flake check is the selection a bounded number of times, and nothing else.
+
+    It was a loop written by hand around the runner, outside the environment
+    the gate gives it, and the repository rules went with every pass. Each run
+    has a name of its own so the result says which one failed, and none of them
+    is the stage's answer for reuse: that is one answer per stage.
+    """
+    stages = [
+        qa.Stage("repository", (sys.executable, "-c", "pass"), precondition=True),
+        qa.Stage("backend-explicit", (sys.executable, "-c", "pass")),
+        qa.Stage("frontend-explicit", (sys.executable, "-c", "pass")),
+        qa.Stage("diff-whitespace", (sys.executable, "-c", "pass")),
+    ]
+    flow = _Orchestration(monkeypatch, tmp_path, stages)
+
+    assert flow.run("--pytest", "tests/test_qa.py", "--repeat", "3") == qa.EXIT_OK
+    assert flow.ran == [
+        "repository",
+        "backend-explicit-run1", "backend-explicit-run2", "backend-explicit-run3",
+        "frontend-explicit-run1", "frontend-explicit-run2", "frontend-explicit-run3",
+        "diff-whitespace",
+    ]
+    assert "PASSED     backend-explicit-run3" in capsys.readouterr().out
+    assert sorted(json.loads(qa.REUSE_RECORD.read_text(encoding="utf-8"))) == ["diff-whitespace", "repository"]
+
+
+def test_a_repeat_is_bounded_and_needs_a_selection(monkeypatch):
+    monkeypatch.setattr(qa, "_changed_files", lambda: ([], "test"))
+    for argv in (["--repeat", "3"], ["--pytest", "tests/test_qa.py", "--repeat", "0"],
+                 ["--pytest", "tests/test_qa.py", "--repeat", str(qa.MAX_REPEAT + 1)]):
+        with pytest.raises(SystemExit) as refused:
+            qa.main(argv)
+        assert refused.value.code == 2, argv
+
+
 def test_a_stage_that_failed_is_asked_again_on_the_same_tree(monkeypatch, tmp_path: Path, capsys):
     # Leaving an earlier pass in the record would reuse it on the very next run
     # and report a green gate for a stage that is failing now.
