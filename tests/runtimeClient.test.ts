@@ -1483,6 +1483,16 @@ describe("Disable all and switches already off", () => {
     expect(result).toMatchObject({ deactivatedIds: [1, 9], correctedIds: [2] });
   });
 
+  it("recognises the on key of a record Cheat Engine shows as hexadecimal", async () => {
+    const state = new Map<number, Held>([[1, { active: false, value: "00000001", exists: true }]]);
+    const sent = fakeBridge(state);
+
+    const result = await deactivateAllActiveControls(10, [1], new Map([[1, "0"]]), new Map([[1, "1"]]));
+
+    expect(sent()).toEqual([["set_value", 1, "0"]]);
+    expect(result).toMatchObject({ corrected: 1 });
+  });
+
   it("does not call a correction made that did not read back", async () => {
     // The game kept its on value: the write is reported, not counted as made.
     const state = new Map<number, Held>([[1, { active: false, value: "1", exists: true }]]);

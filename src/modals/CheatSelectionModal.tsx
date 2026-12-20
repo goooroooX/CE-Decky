@@ -63,6 +63,10 @@ import {
   enclosingScripts,
   readByRunningScripts,
   settingsForStartedScripts,
+  sameWrittenValue,
+  soleListedValue,
+  switchDisagreement,
+  switchesStillTyped,
 } from "../uiModel";
 import type { ConfiguredValue, RuntimeEnvelope, RuntimeResult, StartupPreference, TableControl, TableInspection } from "../types";
 import { describeError, leadWithCause } from "../errors";
@@ -609,7 +613,20 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     // this exact record, and switching it off or filling its value is the
     // reader doing what it asked.
     clearError();
-    update(recordId, { active });
+    const control = controlById.get(recordId);
+    // A list with one entry leaves nothing to choose: the press is the answer,
+    // and taken back it leaves no value behind to be written without it.
+    const only = control ? soleListedValue(control) : null;
+    if (only === null) update(recordId, { active });
+    else {
+      update(recordId, { active, value: active ? only : lastConfirmed[recordId]?.value ?? null });
+      setTouchedValues((current) => {
+        const next = new Set(current);
+        if (active) next.add(recordId);
+        else next.delete(recordId);
+        return next;
+      });
+    }
     setTouchedActive((current) => new Set(current).add(recordId));
     setOffered((current) => {
       if (!current.has(recordId)) return current;
@@ -620,8 +637,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     // Rows open only when asked. A cheat switched on here with no value is the
     // one press that asks: Apply refuses it until a value is typed, so the
     // press opens the field it is about to need.
-    const control = controlById.get(recordId);
-    if (active && control && controlNeedsValueInput(control) && displayableControlValue(staged[recordId]?.value) === null) {
+    if (active && only === null && control && controlNeedsValueInput(control) && displayableControlValue(staged[recordId]?.value) === null) {
       setExpanded(recordId);
     }
   };
@@ -991,12 +1007,15 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         && control.kind === "script"
         && activeById.get(control.id) === true
         && activeBefore.get(control.id) !== true);
-      const heldOff = switchesToHoldOff(startedHere, safeControls, touchedIds, activeById);
+      // A switch a typed value still answers for was asked about already.
+      const stillTyped = switchesStillTyped(safeControls, configuredByIdRef.current, rememberedPreferences);
+      const asked = new Set([...touchedIds, ...stillTyped]);
+      const heldOff = switchesToHoldOff(startedHere, safeControls, asked, activeById);
       // What the same rule refuses to write: cheats that are on in the game
       // because this table's own code was not read as surviving them being
       // switched off. Only this press knows which scripts it started, so this
       // is where that list comes from.
-      leftOnRef.current = switchesLeftOn(startedHere, safeControls, touchedIds, activeById);
+      leftOnRef.current = switchesLeftOn(startedHere, safeControls, asked, activeById);
       for (const { control, value, after } of heldOff) {
         if (control.id === null) continue;
         desired.push({
@@ -1014,7 +1033,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       // writes when it starts them: started here instead, they would run on
       // the table's own defaults while the rows showed the saved values.
       for (const { control, value, running } of settingsForStartedScripts(
-        startedHere, safeControls, activeById, configuredByIdRef.current, touchedIds,
+        startedHere, safeControls, activeById, configuredByIdRef.current, touchedIds, stillTyped,
       )) {
         desired.push({
           record_id: control.id,
@@ -1081,7 +1100,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
             session: confirmed.envelope?.prepared?.session_id ?? null,
             script_record_id: scriptId,
             written: mine.length,
-            failed: mine.filter((item) => item.control.id !== null && finalById.get(item.control.id)?.value !== item.value).length,
+            failed: mine.filter((item) => item.control.id !== null && !sameWrittenValue(finalById.get(item.control.id)?.value ?? "", item.value)).length,
           });
         }
       }
@@ -1422,8 +1441,9 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
                 // corpus holds 332 of them. What that record has is a value, so
                 // it gets the field and no list - unless the author declared the
                 // list read-only, because then that one entry is the only value
-                // the record may take and there is no field to offer instead.
-                const listed = control.kind === "dropdown" && !controlIsSwitch(control)
+                // the record may take: the toggle writes it, and the row says it.
+                const only = soleListedValue(control);
+                const listed = control.kind === "dropdown" && !controlIsSwitch(control) && only === null
                   && (control.dropdown_values.length > 1 || !controlAcceptsTypedValue(control));
                 const choices = listed && isExpanded
                   ? matchingDropdownValues(
@@ -1462,6 +1482,10 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
                   notInTable ? "not in the running table" : null,
                   value ? `= ${value}` : null,
                   currentValue !== null && currentValue !== value && !controlIsSwitch(control) ? `Current: ${currentValue}` : null,
+                  // Against the state the game confirmed, not an edit waiting
+                  // for Apply, which is expected to differ from it.
+                  state?.active === lastConfirmed[recordId]?.active
+                    ? switchDisagreement(control, state?.active, currentValuesRef.current.get(recordId)) : null,
                   isPinned ? "pinned" : null,
                   // Said on the row, before anything is pressed: a cheat this
                   // table switches on by itself and that CE Decky may not
@@ -1529,6 +1553,9 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
                               onChange={traceUiAction("cheat_selection_modal.value", (option) => touchValue(recordId, String(option.data)), { record_id: recordId })}
                               disabled={applying || pinning}
                             />
+                          )}
+                          {only !== null && (
+                            <Field label="Value" description={`${control.dropdown_values[0][1] || only}. The only one this record takes; switching it on writes it.`} />
                           )}
                           {control.kind === "dropdown" && control.dropdown_read_only && control.dropdown_values.length === 0 && (
                             <Field label="Value" description="This read-only dropdown declares no values, so it cannot be changed." />

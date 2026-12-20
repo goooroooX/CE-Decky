@@ -2,6 +2,14 @@
 
 Versions are listed newest first. Entries are concise summaries of notable outcomes; the version-session rules and allowed labels are defined in `AGENTS.md`.
 
+## 0.9.40 — 2026-12-20
+
+- [New] A cheat that can only be on or off is a switch even where its table gives it no on/off list, so there is no `0` or `1` to type: a number the table's own code only ever compares with 0 and 1, a single bit, a name that says what both 0 and 1 mean, and a list that says activated and deactivated. Switching one off writes its off value, where it used to be released with the cheat still running. A value you typed into such a field still counts until you use its toggle.
+- [Fixed] A cheat that takes its value list from another record of the table, which large tables do for most of their lists, now has that list: an on/off pair is a switch, any other list is a picker, and one the author marked read-only takes nothing else. Each of them used to be a bare number field. A value saved for such a record that its read-only list does not offer is kept and no longer written.
+- [New] A switch says **on in the game** or **off in the game** when the game holds the other answer, in Configure cheats and on a pinned row. A script that starts with its own cheats on no longer leaves every row reading off with nothing said.
+- [Changed] **Disable all** puts a switch that was already off back to its off value only where a script of the table owns it or your saved choices for that table name it. A bit of the game's own memory that happens to read on, such as an item unlocked or a quest completed, is left alone.
+- [Fixed] A cheat whose value is the only entry of a read-only list no longer shows a picker with one choice; switching it on writes that value, in Configure cheats and from a pinned row.
+
 ## 0.9.39 — 2026-12-07
 
 - [Fixed] Starting a table, choosing one while the game runs, and **Load last table & cheats** no longer say the table loaded while Cheat Engine is still opening it or is not attached to the game, once Cheat Engine has exited or another one has taken the game over during its startup, or while CE Decky's own backend has stopped answering; a moment's lost reply or detachment is waited through, and anything longer is said as what it is.

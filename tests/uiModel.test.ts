@@ -5,6 +5,10 @@ import {
   enclosingScripts,
   readByRunningScripts,
   settingsForStartedScripts,
+  sameWrittenValue,
+  soleListedValue,
+  switchDisagreement,
+  switchesStillTyped,
   selfTestCheckLabel,
   selfTestSummary,
   blockedRowLabel,
@@ -1122,6 +1126,106 @@ describe("compact cheat rows", () => {
     // knows which flags a script allocates and which of those are safe.
     expect([...switchOffValues({ switch_off_values: [[7, "0"], [9, "0"]] }, [flag])]).toEqual([[7, "0"]]);
     expect([...switchOffValues({}, [flag])]).toEqual([]);
+  });
+
+  it("draws a flag without a list of its own as the same switch", () => {
+    const flag = {
+      ...base, path: ["Enable", "God mode"], structure: ["Enable", "God mode"], variable_type: "4 Bytes",
+      switch_on_value: "1", switch_off_value: "0", switch_source: "code" as const,
+    };
+    expect(controlIsSwitch(flag)).toBe(true);
+    expect(controlAcceptsTypedValue(flag)).toBe(false);
+    expect(controlNeedsValueInput(flag)).toBe(false);
+    expect(switchValuesFor(flag)).toEqual({ on: "1", off: "0" });
+    // An on key with nothing that says off is no switch: nothing could end it.
+    expect(controlIsSwitch({ ...flag, switch_off_value: null })).toBe(false);
+  });
+
+  it("says when the game holds the other answer, and only then", () => {
+    const flag = {
+      ...base, path: ["God mode"], structure: ["God mode"], switch_on_value: "1", switch_off_value: "0",
+    };
+    expect(switchDisagreement(flag, false, "1")).toBe("on in the game");
+    expect(switchDisagreement(flag, false, "00000001")).toBe("on in the game");
+    expect(switchDisagreement(flag, true, "0")).toBe("off in the game");
+    expect(switchDisagreement(flag, false, "0")).toBeNull();
+    expect(switchDisagreement(flag, true, "1")).toBeNull();
+    // Neither key, unread, or a toggle nobody knows: nothing is claimed.
+    expect(switchDisagreement(flag, false, "7")).toBeNull();
+    expect(switchDisagreement(flag, false, "??")).toBeNull();
+    expect(switchDisagreement(flag, false, null)).toBeNull();
+    expect(switchDisagreement(flag, null, "1")).toBeNull();
+    expect(switchDisagreement({ ...flag, switch_on_value: null }, false, "1")).toBeNull();
+  });
+
+  it("remembers a switch by its own key, however the game's answer is padded", () => {
+    const flag = { ...base, path: ["God mode"], structure: ["God mode"], switch_on_value: "1", switch_off_value: "0" };
+    const remembered = (active: boolean, value: string) =>
+      rememberedSelection([flag], [{ record_id: 7, active, value }], [], new Set([7]), new Set());
+    expect(remembered(false, "00000000")).toEqual([{ record_id: 7, active: false, value: "0" }]);
+    expect(remembered(true, "00000001")).toEqual([{ record_id: 7, active: true, value: "1" }]);
+    expect(remembered(true, "5")).toEqual([{ record_id: 7, active: true, value: "5" }]);
+  });
+
+  it("says on a pinned row what the game holds", () => {
+    const flag = { ...base, path: ["God mode"], structure: ["God mode"], switch_on_value: "1", switch_off_value: "0", declared_default: null };
+    const row = (active: boolean, value: string) =>
+      pinnedCheatRows([flag], [7], [{ generation: 1, record_id: 7, ok: true, active, value, error: null } as any])[0].summary;
+    expect(row(false, "1")).toBe("on in the game");
+    expect(row(true, "1")).toBe("");
+  });
+
+  it("reads a value back in any padding and never takes two numbers for one", () => {
+    expect(sameWrittenValue("00000001", "1")).toBe(true);
+    expect(sameWrittenValue("1.0", "1")).toBe(true);
+    expect(sameWrittenValue("1.50", "1.5")).toBe(true);
+    expect(sameWrittenValue("-0", "0")).toBe(true);
+    expect(sameWrittenValue("0", "00")).toBe(true);
+    expect(sameWrittenValue("10", "1")).toBe(false);
+    expect(sameWrittenValue("-1", "1")).toBe(false);
+    expect(sameWrittenValue("", "0")).toBe(false);
+    // Past what a number holds exactly, and never through an exponent.
+    expect(sameWrittenValue("9007199254740993", "9007199254740992")).toBe(false);
+    expect(sameWrittenValue("1e1", "10")).toBe(false);
+  });
+
+  it("asks nothing about a read-only list with one entry", () => {
+    const only = {
+      ...base, path: ["Mode"], structure: ["Mode"], kind: "dropdown" as const,
+      dropdown_values: [["3", "Hardcore"]] as [string, string][], dropdown_read_only: true,
+    };
+    expect(soleListedValue(only)).toBe("3");
+    // Nor is one sent to be switched on without it.
+    expect(controlsMissingRequiredValue([only], new Map([[7, { active: true, value: "3" }]]), new Set([7]))).toEqual([]);
+    expect(pinnedMissingRequiredValue([only], new Map(), [7])).toEqual([]);
+    expect(soleListedValue({ ...only, dropdown_read_only: false })).toBeNull();
+    expect(soleListedValue({ ...only, dropdown_values: [["3", "a"], ["4", "b"]] })).toBeNull();
+    expect(soleListedValue({ ...only, dropdown_values: [] })).toBeNull();
+  });
+
+  it("keeps the answer typed into a switch that used to have a field", () => {
+    const script = { ...base, id: 1, path: ["Enable"], structure: ["Enable"], kind: "script" as const, has_assembler_script: true };
+    const flag = {
+      ...base, id: 2, path: ["Enable", "God mode"], structure: ["Enable", "God mode"],
+      switch_on_value: "1", switch_off_value: "0", switch_source: "code" as const, declared_default: "1", switch_off_is_safe: true,
+    };
+    const controls = [script, flag];
+    const typed = new Map([[2, "1"]]);
+    const asked = switchesStillTyped(controls, typed, []);
+    expect([...asked]).toEqual([2]);
+    // The script started by hand leaves it on, as Auto-load does.
+    const after = new Map<number, boolean | null>([[1, true], [2, false]]);
+    expect(switchesToHoldOff([script], controls, asked)).toEqual([]);
+    expect(settingsForStartedScripts([script], controls, after, typed, new Set(), asked))
+      .toEqual([{ control: flag, value: "1", running: [] }]);
+    // A toggle touched since is the later answer, and an author's own on/off
+    // list never had a field whose value meant this.
+    expect([...switchesStillTyped(controls, typed, [{ record_id: 2, active: false, value: "1" }])]).toEqual([]);
+    expect([...switchesStillTyped([script, { ...flag, switch_source: "list" }], typed, [])]).toEqual([]);
+    // Off typed and off toggled say the same thing.
+    expect([...switchesStillTyped(controls, new Map([[2, "0"]]), [{ record_id: 2, active: false, value: null }])]).toEqual([2]);
+    expect([...switchesStillTyped(controls, new Map([[2, "0"]]), [{ record_id: 2, active: true, value: "1" }])]).toEqual([]);
+    expect(settingsForStartedScripts([script], controls, after, typed, new Set())).toEqual([]);
   });
 
   it("writes the key the author gave each side, whatever its number", () => {

@@ -256,14 +256,22 @@ export interface TableControl {
   dropdown_values: [string, string][];
   dropdown_read_only: boolean;
   /**
-   * The key this record's list uses for on, when its two entries are an on/off
-   * pair rather than a choice between two named things.
+   * The key that switches this record on, when the table says it is either on
+   * or off: by a two-entry list of its own or borrowed, by being one bit, by
+   * the code that reads it, or by its name.
    *
    * Set, the record is drawn as a plain switch: no list, no field, and the
-   * toggle writes this key for on and the other one for off. The list itself is
-   * still carried, because it is what says which key the other one is.
+   * toggle writes this key for on and `switch_off_value` for off.
    */
   switch_on_value: string | null;
+  /**
+   * The key that switches it off, set whenever `switch_on_value` is. Absent
+   * from an inspection made before a record without a list could be a switch,
+   * where it is the other entry of the two.
+   */
+  switch_off_value?: string | null;
+  /** What said so. Absent with `switch_off_value`. */
+  switch_source?: "list" | "link" | "bit" | "code" | "name" | null;
   /**
    * What the enclosing script declares this record's address to hold, where the
    * address is a symbol that script allocates and the declaration can be read.
@@ -366,6 +374,21 @@ export interface TableInspection {
    * which leaves every switch released rather than written.
    */
   switch_off_values?: [number, string][];
+  /**
+   * The on/off records standing in memory one of the table's scripts
+   * allocates, which nothing but a cheat reads. Any other one holding its on
+   * value may be the game's own state. Absent from an older backend.
+   */
+  script_switch_ids?: number[];
+}
+
+/**
+ * An inspection as the backend sends it. Thousands of records can borrow one
+ * list, so a borrowed list is sent once and each record names it by index.
+ */
+export interface SentTableInspection extends Omit<TableInspection, "controls"> {
+  controls: (TableControl & { dropdown_list?: number })[];
+  dropdown_lists?: [string, string][][];
 }
 
 export interface StartupPreference {

@@ -90,7 +90,7 @@ import { canAutoImportLocalMember, forgetAllRejectedArtifacts } from "./tableImp
 import { isDeckyFilePickerCancellation } from "./deckyFilePicker";
 import { DIFFERENT_BUILD_EXPLANATION, type RefusedActivation, EVERY_PATTERN_FOUND, NO_PATTERNS_SCANNED, MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControlsPartial, sendRuntimeCommandAndWait } from "./runtimeClient";
 import { aggregateTableHolders, tableHolderIds, tableOwnerNames } from "./tableHolders";
-import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
+import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, sameWrittenValue, soleListedValue, switchDisagreement, switchesStillTyped, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
 import { HomePanel } from "./components/HomePanel";
 import { PLUGIN_DIALOG_CLASS, focusFirstEnabled } from "./components/PanelDensity";
 import { showActionFailure, showCheatsNotSwitchedOn } from "./modals/ActionFailureModal";
@@ -3340,8 +3340,11 @@ function Content() {
     // row shows, what has to exist before the switch may be pressed, and what
     // the press writes. Reading one source to decide and another to send is how
     // a row reading `100` sent nothing and activated on whatever the game held.
-    const needsValue = controlNeedsValueInput(control);
-    const valueToApply = needsValue
+    // A read-only list with one entry leaves nothing to choose, so the press
+    // writes that entry and nothing has to be entered for it first.
+    const only = soleListedValue(control);
+    const needsValue = only === null && controlNeedsValueInput(control);
+    const valueToApply = only ?? (needsValue
       // A saved value its read-only list does not declare is never one of them:
       // the backend refuses that write, and startup leaves it out. What the
       // game holds is, because it is only ever written back where it differs.
@@ -3350,7 +3353,7 @@ function Content() {
           declaredValue(control, current.remembered?.find((item) => item.record_id === recordId)?.value ?? null),
           declaredValue(control, current.configured_values?.find((item) => item.record_id === recordId)?.value ?? null),
         )
-      : null;
+      : null);
     if (active && needsValue && valueToApply === null) {
       setError(`${controlRowLabel(control)} needs a value before it can be switched on. Open Configure cheats, enter one there, and apply.`);
       return;
@@ -3399,16 +3402,21 @@ function Content() {
       // files beside it holds none of them and still brings them on.
       ? [...ancestors, ...(control.id !== null && control.kind === "script" ? [control] : [])]
       : [];
-    const heldOff = switchesToHoldOff(startedHere, controls, new Set([recordId]), projected);
+    const configuredById = new Map((current.configured_values ?? []).map((item) => [item.record_id, item.value]));
+    // A switch a typed value still answers for was asked about already.
+    const stillTyped = switchesStillTyped(controls, configuredById, current.remembered);
+    const asked = new Set([recordId, ...stillTyped]);
+    const heldOff = switchesToHoldOff(startedHere, controls, asked, projected);
     // The other half of the same rule: what it refuses to write, which is a
     // cheat running in somebody's game that they did not ask for.
-    const leftOn = switchesLeftOn(startedHere, controls, new Set([recordId]), projected);
+    const leftOn = switchesLeftOn(startedHere, controls, asked, projected);
     // The settings saved for what those scripts read, as Configure cheats and
     // Auto-load write them when they start the same scripts.
     const settings = settingsForStartedScripts(
       startedHere, controls, projected,
-      new Map((current.configured_values ?? []).map((item) => [item.record_id, item.value])),
+      configuredById,
       new Set([recordId, ...heldOff.flatMap(({ control: held }) => held.id === null ? [] : [held.id])]),
+      stillTyped,
     );
     const desired = active
       ? [
@@ -3505,7 +3513,7 @@ function Content() {
               session: confirmed.envelope?.prepared?.session_id ?? null,
               script_record_id: script.id,
               written: mine.length,
-              failed: mine.filter((item) => item.control.id !== null && finalById.get(item.control.id)?.value !== item.value).length,
+              failed: mine.filter((item) => item.control.id !== null && !sameWrittenValue(finalById.get(item.control.id)?.value ?? "", item.value)).length,
             });
           }
         }
@@ -3526,7 +3534,7 @@ function Content() {
         const managedScripts = new Set<number>(released);
         for (const ancestor of ancestors) if (ancestor.id !== null) managedScripts.add(ancestor.id);
         const remembered = offWithoutSwitchKeys(
-          rememberedSelection(controls, finalState.results, current.remembered, touched, new Set<number>(), managedScripts),
+          rememberedSelection(controls, finalState.results, current.remembered, touched, new Set(active && only !== null ? [recordId] : []), managedScripts),
           new Set(under.map(({ control: child }) => child.id)),
           controls,
         );
@@ -3611,9 +3619,18 @@ function Content() {
       dropLiveSnapshot();
       const offValues = switchOffValues(currentInspection, controls);
       // And the key each of those reads when it is on, which is how a switch
-      // already off that still holds its on value is recognised.
+      // already off that still holds its on value is recognised. Only a flag a
+      // script of the table allocates, and one this game's profile has an
+      // answer for: any other such record is the game's own memory, where an
+      // on value may be an item unlocked or a quest done, never a cheat left.
+      const correctable = new Set([
+        ...(currentInspection.script_switch_ids ?? []),
+        ...current.remembered.map((item) => item.record_id),
+        ...(current.configured_values ?? []).map((item) => item.record_id),
+      ]);
       const onValues = new Map(controls.flatMap((control) => {
-        const keys = control.id !== null && offValues.has(control.id) ? switchValuesFor(control) : undefined;
+        const keys = control.id !== null && offValues.has(control.id) && correctable.has(control.id)
+          ? switchValuesFor(control) : undefined;
         return keys ? [[control.id as number, keys.on] as const] : [];
       }));
       const result = await deactivateAllActiveControls(game.appId, recordIds, offValues, onValues);
@@ -3643,7 +3660,19 @@ function Content() {
       const alreadyOff = finalState.results.flatMap((state) =>
         state.record_id !== null && state.ok && state.active === false && rememberedOn.has(state.record_id)
           && !result.deactivatedIds.includes(state.record_id) ? [state.record_id] : []);
-      const touched = new Set<number>([...result.deactivatedIds, ...goneWithScript, ...alreadyOff]);
+      // And a switch a typed value still answers for, put back to off here:
+      // left at that, Auto-load would write the typed value again.
+      const stillTyped = switchesStillTyped(
+        controls, new Map((current.configured_values ?? []).map((item) => [item.record_id, item.value])), current.remembered,
+      );
+      const typedOff = result.correctedIds.filter((recordId) => stillTyped.has(recordId));
+      const touched = new Set<number>([...result.deactivatedIds, ...goneWithScript, ...alreadyOff, ...typedOff]);
+      const controlById = new Map(controls.map((control) => [control.id, control]));
+      const leftOnInGame = finalState.results.flatMap((state) => {
+        const control = controlById.get(state.record_id);
+        return control && state.record_id !== null && state.active === false
+          && switchDisagreement(control, false, state.value) !== null ? [state.record_id] : [];
+      });
       logUi("cheats.disable_all_remembered", {
         app_id: game.appId,
         deactivated: result.deactivatedIds.length,
@@ -3653,6 +3682,10 @@ function Content() {
         already_off_ids: alreadyOff.slice(0, 16),
         corrected: result.corrected,
         corrected_ids: result.correctedIds.slice(0, 16),
+        // Off, on in the game and not this call's to write: what a report that
+        // a cheat stayed on after Disable all would have to be read from.
+        left_on_in_game: leftOnInGame.length,
+        left_on_in_game_ids: leftOnInGame.slice(0, 16),
       });
       // Every script is off after this, so a switch that went off inside one
       // is remembered off with no key, exactly as when its script is switched

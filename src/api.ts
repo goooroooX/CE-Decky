@@ -31,6 +31,7 @@ import type {
   SelfTestResult,
   TableCodeBody,
   TableCodeIndex,
+  SentTableInspection,
   TableInspection,
   TableSourceInspection,
   StopResult,
@@ -59,7 +60,18 @@ export const inspectTableSource = callable<[selection: string], TableSourceInspe
 export const importTable = callable<[selection: string, memberPath?: string | null, password?: string | null, appId?: number | null], TableStatus>("import_table");
 /** A copy repaired outside CE Decky, recorded as derived from a held table. Reached by the agent repair procedure, not by a panel control. */
 export const importRepairedTable = callable<[selection: string, sourceSha256: string, appId?: number | null], TableStatus>("import_repaired_table");
-export const inspectTableSha = callable<[digest: string, appId?: number | null], TableInspection>("inspect_table_sha");
+/** As sent, with borrowed lists by index; every caller wants `inspectTableSha`. */
+export const requestTableInspection = callable<[digest: string, appId?: number | null], SentTableInspection>("inspect_table_sha");
+
+/** The inspection with every borrowed list back on the records that borrow it, one array shared by all of them. */
+export async function inspectTableSha(digest: string, appId?: number | null): Promise<TableInspection> {
+  const { dropdown_lists: lists = [], ...inspection } = await requestTableInspection(digest, appId);
+  return {
+    ...inspection,
+    controls: inspection.controls.map(({ dropdown_list: borrowed, ...control }) =>
+      borrowed === undefined ? control : { ...control, dropdown_values: lists[borrowed] ?? [] }),
+  };
+}
 /** The cheats this game's startup leaves on that nobody asked for, by record ID. */
 export const startupLeftOn = callable<[appId: number], { table_sha256: string | null; record_ids: number[] }>("startup_left_on");
 /**

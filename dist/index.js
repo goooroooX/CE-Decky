@@ -1017,7 +1017,16 @@ const inspectTableSource = callable("inspect_table_source");
 const importTable = callable("import_table");
 /** A copy repaired outside CE Decky, recorded as derived from a held table. Reached by the agent repair procedure, not by a panel control. */
 callable("import_repaired_table");
-const inspectTableSha = callable("inspect_table_sha");
+/** As sent, with borrowed lists by index; every caller wants `inspectTableSha`. */
+const requestTableInspection = callable("inspect_table_sha");
+/** The inspection with every borrowed list back on the records that borrow it, one array shared by all of them. */
+async function inspectTableSha(digest, appId) {
+    const { dropdown_lists: lists = [], ...inspection } = await requestTableInspection(digest, appId);
+    return {
+        ...inspection,
+        controls: inspection.controls.map(({ dropdown_list: borrowed, ...control }) => borrowed === undefined ? control : { ...control, dropdown_values: lists[borrowed] ?? [] }),
+    };
+}
 /** The cheats this game's startup leaves on that nobody asked for, by record ID. */
 const startupLeftOn = callable("startup_left_on");
 /**
@@ -3933,9 +3942,14 @@ function rememberedSelection(controls, states, previous, touchedActive, touchedV
         // Cheat Engine reports `??` for a record it cannot read yet. Remembering
         // that would replay a meaningless write on the next session and would erase
         // the value the user actually chose, so keep the previous one instead.
-        const observed = valueTouched
+        const read = valueTouched
             ? (control.kind === "value" || control.kind === "dropdown" ? displayableControlValue(state.value) : null)
             : null;
+        // A switch's key as the table writes it, because a startup compares it with
+        // that key and a record shown as hexadecimal reads back `00000000`.
+        const keys = read === null ? undefined : switchValuesFor(control);
+        const observed = keys && read !== null
+            ? [keys.on, keys.off].find((key) => sameWrittenValue(read, key)) ?? read : read;
         const value = valueTouched ? observed ?? prior?.value ?? null : prior?.value ?? null;
         if (active !== null || value !== null)
             remembered.push({ record_id: recordId, active, value });
@@ -4893,9 +4907,9 @@ function controlRowContext(control) {
 /**
  * True when this record is drawn as a plain on/off switch.
  *
- * Its two list entries are an on/off pair, so the list and the field would both
- * be asking the reader to say again what the toggle beside them already says.
- * The backend decides this from the author's own labels; see `ct_inspector`.
+ * The table itself says it only ever holds two values and which one is on, so a
+ * list or a field would be asking the reader to say again what the toggle
+ * beside it already says. The backend decides this; see `ct_inspector`.
  */
 function controlIsSwitch(control) {
     // A string, not merely "not null": a backend that predates this field sends
@@ -4903,19 +4917,91 @@ function controlIsSwitch(control) {
     // every two-entry record in the table.
     return typeof control.switch_on_value === "string"
         && control.switch_on_value !== ""
-        && control.dropdown_values.length === 2;
+        && switchOffKey(control) !== null;
+}
+/**
+ * The key that switches this record off, whatever number the author gave it.
+ *
+ * Sent with the on key, except by a backend from before a record without a list
+ * could be a switch, where it is the other entry of the two.
+ */
+function switchOffKey(control) {
+    if (typeof control.switch_off_value === "string")
+        return control.switch_off_value || null;
+    if (control.dropdown_values.length !== 2)
+        return null;
+    return control.dropdown_values.find(([value]) => value !== control.switch_on_value)?.[0] ?? null;
 }
 /** The key a switch record's toggle writes, or `null` when it is not one. */
 function switchValueFor(control, active) {
     if (active === null || !controlIsSwitch(control))
         return null;
-    const on = control.switch_on_value;
-    if (active)
-        return on;
-    // The off key is the other entry, whatever number the author gave it. It has
-    // to be written: a record left at its on value with the freeze released is a
-    // cheat still running under a switch that says it is off.
-    return control.dropdown_values.find(([value]) => value !== on)?.[0] ?? null;
+    // The off key has to be written: a record left at its on value with the
+    // freeze released is a cheat still running under a switch that says off.
+    return active ? control.switch_on_value : switchOffKey(control);
+}
+/**
+ * Whether a read-back is the value that was written, as the bridge judges it.
+ *
+ * Cheat Engine answers in the record's own notation, so a `1` written to a
+ * record shown as hexadecimal reads back `00000001` and one written to a float
+ * may read back `1.0`. Compared as text with the padding dropped rather than
+ * through a number, which would call two different 64-bit values the same.
+ */
+function sameWrittenValue(left, right) {
+    const plain = (text) => {
+        const digits = /^(-?)0*(\d+?)(?:\.(\d*?)0*)?$/.exec(text.trim());
+        if (!digits)
+            return text.trim();
+        const number = digits[2] + (digits[3] ? `.${digits[3]}` : "");
+        return number === "0" ? "0" : digits[1] + number;
+    };
+    return plain(left) === plain(right);
+}
+/**
+ * What a switch's row says when the game holds the other answer, else `null`.
+ *
+ * The toggle is whether Cheat Engine holds the record, and the game can differ:
+ * a script starts with its own flags on, and a game writes its own bits. A row
+ * reading off over a cheat that is running would otherwise be the only account
+ * of it. Any third value is neither, and nothing is claimed about it.
+ */
+function switchDisagreement(control, active, live) {
+    if (typeof active !== "boolean" || live == null || !controlIsSwitch(control))
+        return null;
+    if (!sameWrittenValue(live, switchValueFor(control, !active)))
+        return null;
+    return active ? "off in the game" : "on in the game";
+}
+/**
+ * The one value a record may ever take, where its read-only list has one entry.
+ *
+ * There is nothing to choose and nothing else it accepts, so switching it on is
+ * the whole answer and the value is written with it.
+ */
+function soleListedValue(control) {
+    return control.kind === "dropdown" && control.dropdown_read_only
+        && control.dropdown_values.length === 1 && !controlIsSwitch(control)
+        ? control.dropdown_values[0][0] : null;
+}
+/**
+ * Switches a value typed into a field still answers for.
+ *
+ * Until 0.9.40 a switch without a list of its own was drawn with a field, and
+ * the value typed there was written while its script ran, whatever the toggle
+ * said. It is still the answer until the toggle is touched, and after that only
+ * where the two agree, here as in Auto-load (`_typed_for_startup`).
+ */
+function switchesStillTyped(controls, configured, remembered) {
+    const toggled = new Map(remembered.map((item) => [item.record_id, item.active]));
+    return new Set(controls.flatMap((control) => {
+        const typed = control.id === null ? undefined : configured.get(control.id);
+        if (control.id === null || typed === undefined || !controlIsSwitch(control)
+            || control.switch_source == null || control.switch_source === "list")
+            return [];
+        const active = toggled.get(control.id) ?? null;
+        return active === null || (!active && typed === switchValueFor(control, false)) ? [control.id] : [];
+    }));
 }
 /** Both keys of a switch record, for a desired state to carry, else undefined. */
 function switchValuesFor(control) {
@@ -5484,7 +5570,7 @@ function unsavedChangeCount(staged, confirmed, touched) {
 function pinnedMissingRequiredValue(controls, desired, pinned) {
     const shown = new Set(pinned);
     return controls.filter((control) => {
-        if (control.id === null || !shown.has(control.id))
+        if (control.id === null || !shown.has(control.id) || soleListedValue(control) !== null)
             return false;
         return controlNeedsValueInput(control)
             && displayableControlValue(desired.get(control.id)?.value ?? null) === null;
@@ -5646,6 +5732,7 @@ function pinnedCheatRows(controls, pinned, results, remembered = [], configured 
                 isWaiting ? "its script has not run yet" : null,
                 value ? `= ${value}` : null,
                 currentValue !== null && currentValue !== value && !controlIsSwitch(control) ? `Current: ${currentValue}` : null,
+                isWaiting ? null : switchDisagreement(control, latest.active, latest.value),
                 unsafeToSwitchOff ? "not safe to switch off" : null,
             ].filter(Boolean).join(" · "),
             active: isWaiting ? false : latest.active,
@@ -5847,8 +5934,9 @@ function enclosingScripts(control, controls) {
  * switched on. A switch is never a setting, because its value is its toggle.
  */
 function readByRunningScripts(control, controls, activeById) {
-    if (controlIsSwitch(control))
-        return false;
+    return !controlIsSwitch(control) && everyScriptAroundRuns(control, controls, activeById);
+}
+function everyScriptAroundRuns(control, controls, activeById) {
     const scripts = enclosingScripts(control, controls);
     return scripts.length > 0 && scripts.every((script) => activeById.get(script.id) === true);
 }
@@ -5858,9 +5946,10 @@ function readByRunningScripts(control, controls, activeById) {
  * Every record left off under one of `started`, with a value saved in
  * Configure cheats, whose scripts are all on once the press is done: what
  * Auto-load writes when it starts the same scripts, once and unfrozen. A
- * record in `skip` is already being written by the press for its own reasons.
+ * record in `skip` is already being written by the press for its own reasons,
+ * and `stillTyped` is `switchesStillTyped`, whose value is an answer of the same kind.
  */
-function settingsForStartedScripts(started, controls, activeById, configured, skip) {
+function settingsForStartedScripts(started, controls, activeById, configured, skip, stillTyped = new Set()) {
     const startedIds = new Set(started.flatMap((script) => script.id === null ? [] : [script.id]));
     if (startedIds.size === 0)
         return [];
@@ -5868,12 +5957,13 @@ function settingsForStartedScripts(started, controls, activeById, configured, sk
         if (control.id === null || skip.has(control.id) || activeById.get(control.id) === true)
             return [];
         const value = configured.get(control.id);
-        if (value == null || displayableControlValue(declaredValue(control, value)) === null || !controlNeedsValueInput(control))
+        if (value == null || displayableControlValue(declaredValue(control, value)) === null
+            || !(controlNeedsValueInput(control) || stillTyped.has(control.id)))
             return [];
         const scripts = enclosingScripts(control, controls);
         if (!scripts.some((script) => startedIds.has(script.id)))
             return [];
-        if (!readByRunningScripts(control, controls, activeById))
+        if (!everyScriptAroundRuns(control, controls, activeById))
             return [];
         return [{
                 control: control,
@@ -9635,7 +9725,7 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
         // Against what was actually asked for, which for a switch record is the key
         // its toggle writes rather than whatever value was staged beside it.
         const wanted = wantedValue(desired);
-        if (wanted !== null && result.value !== wanted) {
+        if (wanted !== null && !holdsWritten(result.value, wanted)) {
             const name = desired.label ?? `MemoryRecord ${result.record_id}`;
             throw new RuntimeOperationError(desired.held_off
                 // Whose ask it was, first. This record is not one the reader chose:
@@ -9756,14 +9846,14 @@ async function deactivateAllActiveControls(appId, recordIds, offValues = new Map
     // leaves the value it was frozen at, so the record says off while the game
     // runs the cheat. Each one with an off key the backend allows is put back
     // to it after everything active has been switched off. Only a value that is
-    // exactly its on key: any other is not a cheat this can prove is running,
-    // and may be the off key in another spelling, which a write could never read
-    // back as written. Numeric records have no keys here and are never touched.
+    // its on key: any other is not a cheat this can prove is running, and may be
+    // the off key in another spelling. Numeric records have no keys here and are
+    // never touched.
     const holdsOnKey = (result) => {
         if (result.record_id === null || !result.ok || result.active !== false)
             return false;
         const on = onValues.get(result.record_id);
-        return offValues.has(result.record_id) && on !== undefined && readValue(result.value) === on;
+        return offValues.has(result.record_id) && on !== undefined && holdsWritten(result.value, on);
     };
     const staleOff = queried.results.flatMap((result) => holdsOnKey(result) ? [result.record_id] : []);
     if (activeIds.length === 0 && staleOff.length === 0) {
@@ -9865,7 +9955,7 @@ async function deactivateAllActiveControls(appId, recordIds, offValues = new Map
             const written = await runForRecordChunks(appId, correcting, (recordId) => ({ kind: "set_value", record_id: recordId, value: offValues.get(recordId) }), (results, _completedBefore, batchEnvelope) => {
                 // Still at its on key is the failure; another spelling of off is not.
                 const failed = results.find((result) => !result.ok
-                    || (result.record_id !== null && readValue(result.value) === onValues.get(result.record_id)));
+                    || (result.record_id !== null && holdsWritten(result.value, onValues.get(result.record_id))));
                 if (!failed)
                     return;
                 throw new RuntimeOperationError(leadWithCause(failed.error ?? `MemoryRecord ${failed.record_id ?? "unknown"} read back ${describeReadBack(failed.value)}`, "A cheat that was already switched off still held its on value and could not be put back to off, so it may still be running in the game."), batchEnvelope);
@@ -9884,10 +9974,9 @@ async function deactivateAllActiveControls(appId, recordIds, offValues = new Map
         envelope,
     };
 }
-/** The value Cheat Engine read, or null for a blank or `??`, which is no value. */
-function readValue(value) {
-    const text = (value ?? "").trim();
-    return text && text !== "??" ? text : null;
+/** Whether a record still reads the value written to it, in any spelling of it. */
+function holdsWritten(value, written) {
+    return value !== null && sameWrittenValue(value, written);
 }
 /** How Cheat Engine answered a read-back, in words a user can act on. */
 function describeReadBack(value) {
@@ -12797,7 +12886,23 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         // this exact record, and switching it off or filling its value is the
         // reader doing what it asked.
         clearError();
-        update(recordId, { active });
+        const control = controlById.get(recordId);
+        // A list with one entry leaves nothing to choose: the press is the answer,
+        // and taken back it leaves no value behind to be written without it.
+        const only = control ? soleListedValue(control) : null;
+        if (only === null)
+            update(recordId, { active });
+        else {
+            update(recordId, { active, value: active ? only : lastConfirmed[recordId]?.value ?? null });
+            setTouchedValues((current) => {
+                const next = new Set(current);
+                if (active)
+                    next.add(recordId);
+                else
+                    next.delete(recordId);
+                return next;
+            });
+        }
         setTouchedActive((current) => new Set(current).add(recordId));
         setOffered((current) => {
             if (!current.has(recordId))
@@ -12809,8 +12914,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         // Rows open only when asked. A cheat switched on here with no value is the
         // one press that asks: Apply refuses it until a value is typed, so the
         // press opens the field it is about to need.
-        const control = controlById.get(recordId);
-        if (active && control && controlNeedsValueInput(control) && displayableControlValue(staged[recordId]?.value) === null) {
+        if (active && only === null && control && controlNeedsValueInput(control) && displayableControlValue(staged[recordId]?.value) === null) {
             setExpanded(recordId);
         }
     };
@@ -13176,12 +13280,15 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                 && control.kind === "script"
                 && activeById.get(control.id) === true
                 && activeBefore.get(control.id) !== true);
-            const heldOff = switchesToHoldOff(startedHere, safeControls, touchedIds, activeById);
+            // A switch a typed value still answers for was asked about already.
+            const stillTyped = switchesStillTyped(safeControls, configuredByIdRef.current, rememberedPreferences);
+            const asked = new Set([...touchedIds, ...stillTyped]);
+            const heldOff = switchesToHoldOff(startedHere, safeControls, asked, activeById);
             // What the same rule refuses to write: cheats that are on in the game
             // because this table's own code was not read as surviving them being
             // switched off. Only this press knows which scripts it started, so this
             // is where that list comes from.
-            leftOnRef.current = switchesLeftOn(startedHere, safeControls, touchedIds, activeById);
+            leftOnRef.current = switchesLeftOn(startedHere, safeControls, asked, activeById);
             for (const { control, value, after } of heldOff) {
                 if (control.id === null)
                     continue;
@@ -13199,7 +13306,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             // And the settings saved for what those scripts read, which Auto-load
             // writes when it starts them: started here instead, they would run on
             // the table's own defaults while the rows showed the saved values.
-            for (const { control, value, running } of settingsForStartedScripts(startedHere, safeControls, activeById, configuredByIdRef.current, touchedIds)) {
+            for (const { control, value, running } of settingsForStartedScripts(startedHere, safeControls, activeById, configuredByIdRef.current, touchedIds, stillTyped)) {
                 desired.push({
                     record_id: control.id,
                     active: null,
@@ -13255,7 +13362,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                         session: confirmed.envelope?.prepared?.session_id ?? null,
                         script_record_id: scriptId,
                         written: mine.length,
-                        failed: mine.filter((item) => item.control.id !== null && finalById.get(item.control.id)?.value !== item.value).length,
+                        failed: mine.filter((item) => item.control.id !== null && !sameWrittenValue(finalById.get(item.control.id)?.value ?? "", item.value)).length,
                     });
                 }
             }
@@ -13455,8 +13562,9 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                                             // corpus holds 332 of them. What that record has is a value, so
                                             // it gets the field and no list - unless the author declared the
                                             // list read-only, because then that one entry is the only value
-                                            // the record may take and there is no field to offer instead.
-                                            const listed = control.kind === "dropdown" && !controlIsSwitch(control)
+                                            // the record may take: the toggle writes it, and the row says it.
+                                            const only = soleListedValue(control);
+                                            const listed = control.kind === "dropdown" && !controlIsSwitch(control) && only === null
                                                 && (control.dropdown_values.length > 1 || !controlAcceptsTypedValue(control));
                                             const choices = listed && isExpanded
                                                 ? matchingDropdownValues(control.dropdown_values, (searchable && valueQuery?.id === recordId ? valueQuery.text : ""), state?.value ?? null)
@@ -13491,6 +13599,10 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                                                 notInTable ? "not in the running table" : null,
                                                 value ? `= ${value}` : null,
                                                 currentValue !== null && currentValue !== value && !controlIsSwitch(control) ? `Current: ${currentValue}` : null,
+                                                // Against the state the game confirmed, not an edit waiting
+                                                // for Apply, which is expected to differ from it.
+                                                state?.active === lastConfirmed[recordId]?.active
+                                                    ? switchDisagreement(control, state?.active, currentValuesRef.current.get(recordId)) : null,
                                                 isPinned ? "pinned" : null,
                                                 // Said on the row, before anything is pressed: a cheat this
                                                 // table switches on by itself and that CE Decky may not
@@ -13502,7 +13614,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                                             ].filter(Boolean).join(" \u00b7 ");
                                             return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(CheatRow, { testId: `cheat-row-${recordId}`, label: controlRowLabel(control), summary: summary, active: state?.active ?? null, disabled: applying || pinning, highlighted: isExpanded, onActiveChange: traceUiAction("cheat_selection_modal.active", (checked) => touchActive(recordId, checked), (active) => ({ app_id: appId, table_sha: inspection.sha256, record_id: recordId, active })), actions: (SP_JSX.jsx(DFL.DialogButton, { style: cheatRowActionStyle, disabled: applying, onClick: traceUiAction("cheat_selection_modal.expand_record", () => { clearError(); setExpanded((current) => current === recordId ? null : recordId); }, { record_id: recordId, open: expanded !== recordId }), children: isExpanded ? "Less" : "More" })), body: isExpanded ? (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(PanelNote, { children: control.path.join(" \u203a ") }), control.description.trim() && control.description.trim() !== controlRowLabel(control)
                                                                 ? SP_JSX.jsx(PanelNote, { children: control.description.trim() })
-                                                                : null, searchable && listed && (SP_JSX.jsx(DFL.TextField, { label: "Find a value", value: valueQuery?.id === recordId ? valueQuery.text : "", onChange: traceUiEdit("cheat_selection_modal.find_a_value", (event) => setValueQuery({ id: recordId, text: String(event.target.value ?? "") }), { record_id: recordId }), disabled: applying })), choices && choices.total > 0 && (SP_JSX.jsx(DFL.DropdownItem, { label: "Value", description: searchable ? describeValueChoices(choices) : undefined, rgOptions: choices.options.map(([value, label]) => ({ data: value, label: label || value })), selectedOption: state?.value ?? "", onChange: traceUiAction("cheat_selection_modal.value", (option) => touchValue(recordId, String(option.data)), { record_id: recordId }), disabled: applying || pinning })), control.kind === "dropdown" && control.dropdown_read_only && control.dropdown_values.length === 0 && (SP_JSX.jsx(DFL.Field, { label: "Value", description: "This read-only dropdown declares no values, so it cannot be changed." })), keptOutsideList !== null && (SP_JSX.jsx(PanelNote, { children: `Saved value \u201c${keptOutsideList}\u201d is not one this list offers, so it is never written.${choices && choices.total > 0 ? " Choosing one replaces it." : ""}` })), blockedBy(control) && state?.active === true && (storedOnly || touchedActive.has(recordId)) ? (SP_JSX.jsx(PanelNote, { children: `Also switches on \u201c${controlRowLabel(blockedBy(control))}\u201d.` })) : controlAcceptsTypedValue(control) && state?.active !== true
+                                                                : null, searchable && listed && (SP_JSX.jsx(DFL.TextField, { label: "Find a value", value: valueQuery?.id === recordId ? valueQuery.text : "", onChange: traceUiEdit("cheat_selection_modal.find_a_value", (event) => setValueQuery({ id: recordId, text: String(event.target.value ?? "") }), { record_id: recordId }), disabled: applying })), choices && choices.total > 0 && (SP_JSX.jsx(DFL.DropdownItem, { label: "Value", description: searchable ? describeValueChoices(choices) : undefined, rgOptions: choices.options.map(([value, label]) => ({ data: value, label: label || value })), selectedOption: state?.value ?? "", onChange: traceUiAction("cheat_selection_modal.value", (option) => touchValue(recordId, String(option.data)), { record_id: recordId }), disabled: applying || pinning })), only !== null && (SP_JSX.jsx(DFL.Field, { label: "Value", description: `${control.dropdown_values[0][1] || only}. The only one this record takes; switching it on writes it.` })), control.kind === "dropdown" && control.dropdown_read_only && control.dropdown_values.length === 0 && (SP_JSX.jsx(DFL.Field, { label: "Value", description: "This read-only dropdown declares no values, so it cannot be changed." })), keptOutsideList !== null && (SP_JSX.jsx(PanelNote, { children: `Saved value \u201c${keptOutsideList}\u201d is not one this list offers, so it is never written.${choices && choices.total > 0 ? " Choosing one replaces it." : ""}` })), blockedBy(control) && state?.active === true && (storedOnly || touchedActive.has(recordId)) ? (SP_JSX.jsx(PanelNote, { children: `Also switches on \u201c${controlRowLabel(blockedBy(control))}\u201d.` })) : controlAcceptsTypedValue(control) && state?.active !== true
                                                                 && (touchedValues.has(recordId) || configuredByIdRef.current.has(recordId)) ? (SP_JSX.jsx(PanelNote, { children: enclosingScripts(control, safeControls).length > 0
                                                                     ? "Value saved; written while its script runs."
                                                                     : "Value saved; written when this record is switched on." })) : null, controlAcceptsTypedValue(control) && listed && !typing && (SP_JSX.jsx(SmallButton, { disabled: applying || pinning, onClick: traceUiAction("cheat_selection_modal.type_a_value", () => setTypedValue(recordId), { record_id: recordId }), children: "Type a value instead" })), typing && (SP_JSX.jsx(DFL.TextField, { label: listed ? "Custom value" : "Value", value: state?.value ?? "", onChange: traceUiEdit("cheat_selection_modal.edit_value", (event) => {
@@ -18922,13 +19034,16 @@ function Content() {
         // row shows, what has to exist before the switch may be pressed, and what
         // the press writes. Reading one source to decide and another to send is how
         // a row reading `100` sent nothing and activated on whatever the game held.
-        const needsValue = controlNeedsValueInput(control);
-        const valueToApply = needsValue
+        // A read-only list with one entry leaves nothing to choose, so the press
+        // writes that entry and nothing has to be entered for it first.
+        const only = soleListedValue(control);
+        const needsValue = only === null && controlNeedsValueInput(control);
+        const valueToApply = only ?? (needsValue
             // A saved value its read-only list does not declare is never one of them:
             // the backend refuses that write, and startup leaves it out. What the
             // game holds is, because it is only ever written back where it differs.
             ? pinnedControlValue(latestRuntimeResult(liveSnapshot.results, recordId)?.value, declaredValue(control, current.remembered?.find((item) => item.record_id === recordId)?.value ?? null), declaredValue(control, current.configured_values?.find((item) => item.record_id === recordId)?.value ?? null))
-            : null;
+            : null);
         if (active && needsValue && valueToApply === null) {
             setError(`${controlRowLabel(control)} needs a value before it can be switched on. Open Configure cheats, enter one there, and apply.`);
             return;
@@ -18982,13 +19097,17 @@ function Content() {
             // files beside it holds none of them and still brings them on.
             ? [...ancestors, ...(control.id !== null && control.kind === "script" ? [control] : [])]
             : [];
-        const heldOff = switchesToHoldOff(startedHere, controls, new Set([recordId]), projected);
+        const configuredById = new Map((current.configured_values ?? []).map((item) => [item.record_id, item.value]));
+        // A switch a typed value still answers for was asked about already.
+        const stillTyped = switchesStillTyped(controls, configuredById, current.remembered);
+        const asked = new Set([recordId, ...stillTyped]);
+        const heldOff = switchesToHoldOff(startedHere, controls, asked, projected);
         // The other half of the same rule: what it refuses to write, which is a
         // cheat running in somebody's game that they did not ask for.
-        const leftOn = switchesLeftOn(startedHere, controls, new Set([recordId]), projected);
+        const leftOn = switchesLeftOn(startedHere, controls, asked, projected);
         // The settings saved for what those scripts read, as Configure cheats and
         // Auto-load write them when they start the same scripts.
-        const settings = settingsForStartedScripts(startedHere, controls, projected, new Map((current.configured_values ?? []).map((item) => [item.record_id, item.value])), new Set([recordId, ...heldOff.flatMap(({ control: held }) => held.id === null ? [] : [held.id])]));
+        const settings = settingsForStartedScripts(startedHere, controls, projected, configuredById, new Set([recordId, ...heldOff.flatMap(({ control: held }) => held.id === null ? [] : [held.id])]), stillTyped);
         const desired = active
             ? [
                 ...ancestors.flatMap((ancestor) => ancestor.id === null ? [] : [{
@@ -19079,7 +19198,7 @@ function Content() {
                             session: confirmed.envelope?.prepared?.session_id ?? null,
                             script_record_id: script.id,
                             written: mine.length,
-                            failed: mine.filter((item) => item.control.id !== null && finalById.get(item.control.id)?.value !== item.value).length,
+                            failed: mine.filter((item) => item.control.id !== null && !sameWrittenValue(finalById.get(item.control.id)?.value ?? "", item.value)).length,
                         });
                     }
                 }
@@ -19102,7 +19221,7 @@ function Content() {
                 for (const ancestor of ancestors)
                     if (ancestor.id !== null)
                         managedScripts.add(ancestor.id);
-                const remembered = offWithoutSwitchKeys(rememberedSelection(controls, finalState.results, current.remembered, touched, new Set(), managedScripts), new Set(under.map(({ control: child }) => child.id)), controls);
+                const remembered = offWithoutSwitchKeys(rememberedSelection(controls, finalState.results, current.remembered, touched, new Set(active && only !== null ? [recordId] : []), managedScripts), new Set(under.map(({ control: child }) => child.id)), controls);
                 // Cheat Engine already holds this change, so Home must show it whether
                 // or not the durable half lands. Publishing the snapshot first also
                 // keeps a failed persistence from leaving the panel showing the state
@@ -19183,9 +19302,18 @@ function Content() {
             dropLiveSnapshot();
             const offValues = switchOffValues(currentInspection, controls);
             // And the key each of those reads when it is on, which is how a switch
-            // already off that still holds its on value is recognised.
+            // already off that still holds its on value is recognised. Only a flag a
+            // script of the table allocates, and one this game's profile has an
+            // answer for: any other such record is the game's own memory, where an
+            // on value may be an item unlocked or a quest done, never a cheat left.
+            const correctable = new Set([
+                ...(currentInspection.script_switch_ids ?? []),
+                ...current.remembered.map((item) => item.record_id),
+                ...(current.configured_values ?? []).map((item) => item.record_id),
+            ]);
             const onValues = new Map(controls.flatMap((control) => {
-                const keys = control.id !== null && offValues.has(control.id) ? switchValuesFor(control) : undefined;
+                const keys = control.id !== null && offValues.has(control.id) && correctable.has(control.id)
+                    ? switchValuesFor(control) : undefined;
                 return keys ? [[control.id, keys.on]] : [];
             }));
             const result = await deactivateAllActiveControls(game.appId, recordIds, offValues, onValues);
@@ -19214,7 +19342,17 @@ function Content() {
                 .filter((recordId) => rememberedOn.has(recordId));
             const alreadyOff = finalState.results.flatMap((state) => state.record_id !== null && state.ok && state.active === false && rememberedOn.has(state.record_id)
                 && !result.deactivatedIds.includes(state.record_id) ? [state.record_id] : []);
-            const touched = new Set([...result.deactivatedIds, ...goneWithScript, ...alreadyOff]);
+            // And a switch a typed value still answers for, put back to off here:
+            // left at that, Auto-load would write the typed value again.
+            const stillTyped = switchesStillTyped(controls, new Map((current.configured_values ?? []).map((item) => [item.record_id, item.value])), current.remembered);
+            const typedOff = result.correctedIds.filter((recordId) => stillTyped.has(recordId));
+            const touched = new Set([...result.deactivatedIds, ...goneWithScript, ...alreadyOff, ...typedOff]);
+            const controlById = new Map(controls.map((control) => [control.id, control]));
+            const leftOnInGame = finalState.results.flatMap((state) => {
+                const control = controlById.get(state.record_id);
+                return control && state.record_id !== null && state.active === false
+                    && switchDisagreement(control, false, state.value) !== null ? [state.record_id] : [];
+            });
             logUi("cheats.disable_all_remembered", {
                 app_id: game.appId,
                 deactivated: result.deactivatedIds.length,
@@ -19224,6 +19362,10 @@ function Content() {
                 already_off_ids: alreadyOff.slice(0, 16),
                 corrected: result.corrected,
                 corrected_ids: result.correctedIds.slice(0, 16),
+                // Off, on in the game and not this call's to write: what a report that
+                // a cheat stayed on after Disable all would have to be read from.
+                left_on_in_game: leftOnInGame.length,
+                left_on_in_game_ids: leftOnInGame.slice(0, 16),
             });
             // Every script is off after this, so a switch that went off inside one
             // is remembered off with no key, exactly as when its script is switched

@@ -524,22 +524,28 @@ def _corpus(roots: list[Path], one, *, progress: bool = False) -> dict[str, obje
             "host": platform.platform(), "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "corpus_sha256": sha256("\n".join(sorted(seen)).encode()).hexdigest(),
             "source_sha256": {name: sha256((ROOT / "py_modules" / "ce_decky" / name).read_bytes()).hexdigest()
-                              for name in ("ct_inspector.py", "profiles.py", "session_protocol.py")}, "results": tables}
+                              for name in ("ct_inspector.py", "ct_flags.py", "ct_hooks.py", "profiles.py", "session_protocol.py")
+                              # A baseline from before a file existed has none to name.
+                              if (ROOT / "py_modules" / "ce_decky" / name).is_file()}, "results": tables}
 
 
 def dropdowns_one(table: Path) -> dict[str, object]:
-    """How one table's value lists read: which are read-only and which are switches.
+    """What one table's value records are drawn as: switches, lists and bare fields.
 
     Through the production inspector, so the counts are what Configure cheats
     draws: a switch is a toggle and nothing else, a read-only list offers its
-    entries and no field, and every other list can also be typed into.
+    entries and no field, and every other list can also be typed into. Lists
+    are counted on every record that has one, its own or borrowed from another.
+    `switches_by` says what made each record a switch, and how many of those a
+    running cheat may be written off for is `switches_safe_to_write_off`.
     """
     data = table.read_bytes()
     if len(data) > MAX_TABLE_BYTES:
         raise ValueError("that table is larger than one this reads")
     found = inspect_table(table, sha256(data).hexdigest())
     lists = [control for control in found.controls if control.kind == "dropdown"]
-    switches = [control for control in lists if control.switch_on_value]
+    switches = [control for control in found.controls if control.switch_on_value]
+    values = [control for control in found.controls if control.kind == "value"]
     return {
         "table": table.name,
         "sha256": found.sha256,
@@ -547,8 +553,19 @@ def dropdowns_one(table: Path) -> dict[str, object]:
         "lists": len(lists),
         "read_only": sum(control.dropdown_read_only for control in lists),
         "switches": len(switches),
+        # A revision from before a record could be a switch without a list of
+        # its own names no source, and every switch it has is that one.
+        "switches_by": dict(sorted(collections.Counter(
+            getattr(control, "switch_source", None) or "list" for control in switches).items())),
+        "switches_safe_to_write_off": sum(control.switch_off_is_safe is True for control in switches if control.script_owned),
+        "switches_a_script_allocates": sum(control.script_owned for control in switches),
         "read_only_switches": sum(control.dropdown_read_only for control in switches),
+        "read_only_single_entry": sum(
+            control.dropdown_read_only and len(control.dropdown_values) == 1 and not control.switch_on_value for control in lists),
         "accept_a_typed_value": sum(not control.dropdown_read_only and not control.switch_on_value for control in lists),
+        "bare_fields": sum(not control.switch_on_value for control in values),
+        "linked_lists": getattr(found, "linked_lists", 0),
+        "unresolved_links": getattr(found, "unresolved_links", 0),
     }
 
 
@@ -556,8 +573,15 @@ def dropdowns_corpus(roots: list[Path]) -> dict[str, object]:
     answer = _corpus(roots, dropdowns_one)
     answer["method"] = "static_inspection_no_execution"
     tables = answer["results"]
-    for key in ("lists", "read_only", "switches", "read_only_switches", "accept_a_typed_value"):
+    for key in ("lists", "read_only", "switches", "switches_safe_to_write_off", "switches_a_script_allocates",
+                "read_only_switches", "read_only_single_entry", "accept_a_typed_value", "bare_fields",
+                "linked_lists", "unresolved_links"):
         answer[key] = sum(int(table[key]) for table in tables)
+    sources = sorted({source for table in tables for source in table["switches_by"]})
+    answer["switches_by"] = {source: {
+        "records": sum(table["switches_by"].get(source, 0) for table in tables),
+        "tables": sum(source in table["switches_by"] for table in tables),
+    } for source in sources}
     answer["tables_with_a_read_only_list"] = sum(bool(table["read_only"]) for table in tables)
     return answer
 
@@ -1099,7 +1123,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--dropdowns", action="store_true",
-        help="how many value lists are read-only, are drawn as switches, or also take a typed value",
+        help="how many records are drawn as switches and what says so, how many lists are read-only, "
+             "borrowed, or also take a typed value, and how many records are left a bare field",
     )
     parser.add_argument(
         "--baseline", metavar="REV",

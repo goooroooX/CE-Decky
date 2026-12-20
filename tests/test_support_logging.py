@@ -91,6 +91,10 @@ def test_the_log_counts_the_switches_and_names_a_pair_it_could_not_place(tmp_pat
       <VariableType>4 Bytes</VariableType><Address>game.exe+14</Address>
       <DropDownList>0:Male
 1:Female</DropDownList></CheatEntry>
+    <CheatEntry><ID>3</ID><Description>Ammo</Description><DropDownListLink>God mode</DropDownListLink>
+      <VariableType>4 Bytes</VariableType><Address>game.exe+18</Address></CheatEntry>
+    <CheatEntry><ID>4</ID><Description>Lost</Description><DropDownListLink>Nobody</DropDownListLink>
+      <VariableType>4 Bytes</VariableType><Address>game.exe+1c</Address></CheatEntry>
   </CheatEntries>
 </CheatTable>
 """,
@@ -105,8 +109,11 @@ def test_the_log_counts_the_switches_and_names_a_pair_it_could_not_place(tmp_pat
     inspected = [line for line in _messages(caplog) if "event=table.inspected" in line]
     pairs = [line for line in _messages(caplog) if "event=table_inspect.unrecognised_pair" in line]
     assert len(inspected) == 1 and len(pairs) == 1
-    assert "switches=1" in inspected[0]
-    assert "dropdowns=2" in inspected[0]
+    assert "switches=2" in inspected[0]
+    assert "dropdowns=3" in inspected[0]
+    # And what said a record is a switch, and which borrowed lists were found.
+    assert "switches_by=link:1,list:1" in inspected[0]
+    assert "linked_lists=1" in inspected[0] and "unresolved_links=1" in inspected[0]
     assert "off=Male" in pairs[0] and "on=Female" in pairs[0]
 
 

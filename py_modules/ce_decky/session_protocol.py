@@ -1894,9 +1894,7 @@ def _script_default_switches(
             inside = len(at) > len(script_at) and at[:len(script_at)] == script_at
             if (owner != getattr(script, "id", None)) if owner is not None else not inside:
                 continue
-            on = getattr(control, "switch_on_value", None)
-            values = getattr(control, "dropdown_values", ())
-            if not isinstance(on, str) or not on or len(values) != 2 or getattr(control, "declared_default", None) != on:
+            if _switch_off_key(control) is None or getattr(control, "declared_default", None) != control.switch_on_value:
                 continue
             found[record_id] = control
     return found
@@ -1964,6 +1962,7 @@ def switch_off_values(inspection: TableInspection) -> tuple[tuple[int, str], ...
         if control.id is not None:
             seen[control.id] = seen.get(control.id, 0) + 1
     found: dict[int, str] = {}
+    order: list[tuple[bool, bool, int]] = []
     for control in inspection.controls:
         record_id = control.id
         if record_id is None or seen[record_id] > 1:
@@ -1972,13 +1971,32 @@ def switch_off_values(inspection: TableInspection) -> tuple[tuple[int, str], ...
             continue
         if control.script_owned and control.switch_off_is_safe is not True:
             continue
-        on = control.switch_on_value
-        if not isinstance(on, str) or not on or len(control.dropdown_values) != 2:
-            continue
-        off = next((value for value, _ in control.dropdown_values if value != on), None)
+        off = _switch_off_key(control)
         if off is not None:
             found[record_id] = off
-    return tuple(sorted(found.items())[:MAX_SWITCH_OFF_VALUES])
+            order.append((not control.script_owned, control.switch_source != "list", record_id))
+    # What the bound drops is a write after a release, so it is dropped last
+    # where the record is most surely a cheat: a flag a script of the table
+    # allocates, then one its author wrote an on/off list for. A table can
+    # carry thousands of one-bit fields of the game's own data beside them.
+    kept = (record_id for _owned, _list, record_id in sorted(order)[:MAX_SWITCH_OFF_VALUES])
+    return tuple(sorted((record_id, found[record_id]) for record_id in kept))
+
+
+def script_switch_ids(inspection: TableInspection) -> tuple[int, ...]:
+    """The on/off records that stand in memory one of the table's scripts allocates.
+
+    What **Disable all** may put back to off although its toggle already says
+    off: such a flag is on because a script brought it on or because a cheat
+    was released at its on value, and nothing but a cheat reads it. A record in
+    the game's own memory holding its on value is as likely the game's own
+    state, an item unlocked or a quest completed, and is put back only where
+    the user switched it themselves, which the panel knows.
+    """
+    return tuple(sorted({
+        control.id for control in inspection.controls
+        if control.id is not None and control.script_owned and _switch_off_key(control) is not None
+    }))
 
 
 def _switch_off_value(control: object) -> str | None:
@@ -2007,11 +2025,9 @@ def _switch_off_value(control: object) -> str | None:
 
 def _switch_off_key(control: object) -> str | None:
     """The key that switches this record off, when it is a switch at all."""
-    on = getattr(control, "switch_on_value", None)
-    values = getattr(control, "dropdown_values", ())
-    if not isinstance(on, str) or not on or len(values) != 2:
+    if not getattr(control, "switch_on_value", None):
         return None
-    return next((value for value, _ in values if value != on), None)
+    return getattr(control, "switch_off_value", None) or None
 
 
 def _startup_expansion(
@@ -2071,7 +2087,8 @@ def _without_values_nothing_reads(
     last session, so replaying it because the script runs wrote memory nobody
     chose and put the game back where it was. A
     switch takes no typed value, because its value is its toggle and its on key
-    is the cheat on; what an off switch keeps is its off key: under scripts this
+    is the cheat on, except one drawn with a field before it was known to be a
+    switch (`_typed_for_startup`); what an off switch keeps is its off key: under scripts this
     startup runs, or on a switch no script creates or allocates, which is there
     to be written whatever else startup does.
 
@@ -2106,9 +2123,12 @@ def _without_values_nothing_reads(
             continue
         enclosing = _enclosing_script_ids(control, controls)
         running = bool(enclosing) and all(script_id in on for script_id in enclosing)
-        off_key = preference.value is not None and preference.value == _switch_off_key(control)
+        off_key = (
+            preference.value is not None and preference.value == _switch_off_key(control)
+            and not _kept_as_a_number(control, preference)
+        )
         if preference.active is not True and not off_key:
-            typed = configured.get(preference.record_id) if _switch_off_key(control) is None else None
+            typed = _typed_for_startup(control, preference, configured.get(preference.record_id))
             if running and typed is not None:
                 kept.append(replace(preference, value=typed))
             elif preference.value is None:
@@ -2139,6 +2159,39 @@ def _without_values_nothing_reads(
         if preference.active is not None:
             kept.append(replace(preference, value=None))
     return kept
+
+
+def _kept_as_a_number(control: object, preference: StartupPreference) -> bool:
+    """Whether a switch that is not on is startup's to treat as the number it was drawn as.
+
+    Until 0.9.40 only a record with an on/off list of its own was a switch, and
+    the rest were fields. One whose toggle was never touched still is one here:
+    what a profile holds for it was typed or read back, and a `0` read back is
+    not somebody's choice of off. Nor is the off key written for one standing
+    in the game's own memory: there `0` may be an item still locked or a quest
+    still open, and the game's own answer since is the one that is right. A
+    flag a script allocates starts at whatever that script declares, so its off
+    key is written like any other switch's.
+    """
+    return (
+        getattr(control, "switch_source", None) not in (None, "list")
+        and (preference.active is None or not getattr(control, "script_owned", False))
+    )
+
+
+def _typed_for_startup(control: object, preference: StartupPreference, typed: str | None) -> str | None:
+    """The value typed for a record that is not on, where it still says what the user wants.
+
+    A switch with a list of its own never had a field, so nothing typed for it
+    means anything. For any other switch the typed value is the answer until
+    its toggle is touched, and from then on only where the two agree.
+    """
+    off = _switch_off_key(control)
+    if off is None:
+        return typed
+    if getattr(control, "switch_source", None) == "list":
+        return None
+    return typed if preference.active is None or typed == off else None
 
 
 def _startup_actions(

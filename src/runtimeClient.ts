@@ -1,7 +1,7 @@
 import { logUi, logUiWarning } from "./supportLog";
 import { confirmTableWorking, getRuntimeStatus, writeRuntimeCommands } from "./api";
 import type { RuntimeEnvelope, RuntimeResult, TableControl } from "./types";
-import { inertScriptsToStart } from "./uiModel";
+import { inertScriptsToStart, sameWrittenValue } from "./uiModel";
 import { describeError, leadWithCause } from "./errors";
 import { isPreCommitRefusal } from "./durableWrite";
 import { monotonicNow } from "./elapsed";
@@ -1198,7 +1198,7 @@ export async function applyRuntimeSelection(
     // Against what was actually asked for, which for a switch record is the key
     // its toggle writes rather than whatever value was staged beside it.
     const wanted = wantedValue(desired);
-    if (wanted !== null && result.value !== wanted) {
+    if (wanted !== null && !holdsWritten(result.value, wanted)) {
       const name = desired.label ?? `MemoryRecord ${result.record_id}`;
       throw new RuntimeOperationError(
         desired.held_off
@@ -1341,13 +1341,13 @@ export async function deactivateAllActiveControls(
   // leaves the value it was frozen at, so the record says off while the game
   // runs the cheat. Each one with an off key the backend allows is put back
   // to it after everything active has been switched off. Only a value that is
-  // exactly its on key: any other is not a cheat this can prove is running,
-  // and may be the off key in another spelling, which a write could never read
-  // back as written. Numeric records have no keys here and are never touched.
+  // its on key: any other is not a cheat this can prove is running, and may be
+  // the off key in another spelling. Numeric records have no keys here and are
+  // never touched.
   const holdsOnKey = (result: RuntimeResult): boolean => {
     if (result.record_id === null || !result.ok || result.active !== false) return false;
     const on = onValues.get(result.record_id);
-    return offValues.has(result.record_id) && on !== undefined && readValue(result.value) === on;
+    return offValues.has(result.record_id) && on !== undefined && holdsWritten(result.value, on);
   };
   const staleOff = queried.results.flatMap((result) => holdsOnKey(result) ? [result.record_id as number] : []);
   if (activeIds.length === 0 && staleOff.length === 0) {
@@ -1480,7 +1480,7 @@ export async function deactivateAllActiveControls(
         (results, _completedBefore, batchEnvelope) => {
           // Still at its on key is the failure; another spelling of off is not.
           const failed = results.find((result) => !result.ok
-            || (result.record_id !== null && readValue(result.value) === onValues.get(result.record_id)));
+            || (result.record_id !== null && holdsWritten(result.value, onValues.get(result.record_id)!)));
           if (!failed) return;
           throw new RuntimeOperationError(
             leadWithCause(
@@ -1507,10 +1507,9 @@ export async function deactivateAllActiveControls(
   };
 }
 
-/** The value Cheat Engine read, or null for a blank or `??`, which is no value. */
-function readValue(value: string | null): string | null {
-  const text = (value ?? "").trim();
-  return text && text !== "??" ? text : null;
+/** Whether a record still reads the value written to it, in any spelling of it. */
+function holdsWritten(value: string | null, written: string): boolean {
+  return value !== null && sameWrittenValue(value, written);
 }
 
 /** How Cheat Engine answered a read-back, in words a user can act on. */

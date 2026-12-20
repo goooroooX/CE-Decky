@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from hashlib import sha256 as _sha256
 import io
@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 import unicodedata
 
 from .atomic import read_regular_bytes
+from .ct_flags import two_valued_flags, zero_or_one
 from .ct_hooks import flags_safe_to_switch_off
 from .ct_machinery import inert_alone
 from .ct_scans import TableScan, read_scans
@@ -149,6 +150,12 @@ def _meaningful_script_lines(body: str) -> list[str]:
     return lines
 
 
+# What can say that a record is an on/off cheat, in the order it is asked:
+# the record's own list, the list of another record it names, a width of one
+# bit, the table's own code (`ct_flags`), and a name that states both sides.
+SWITCH_SOURCES = ("list", "link", "bit", "code", "name")
+
+
 @dataclass(frozen=True)
 class TableControl:
     id: int | None
@@ -160,12 +167,18 @@ class TableControl:
     has_assembler_script: bool
     dropdown_values: tuple[tuple[str, str], ...] = ()
     dropdown_read_only: bool = False
-    # The key this record's list uses for on, when its two entries are an
-    # on/off pair rather than a choice between two named things. Set, the panel
-    # draws a switch and writes this key for on and the other one for off; the
-    # values themselves stay exactly as the author wrote them, so nothing
-    # downstream loses the list.
+    # What this record is written for on and for off, where it is an on/off
+    # cheat rather than a number or a choice between named things. Set, the
+    # panel draws a switch and nothing else. Both or neither, and a list, where
+    # the record has one, stays exactly as the author wrote it.
     switch_on_value: str | None = None
+    switch_off_value: str | None = None
+    # What said so, which is one of `SWITCH_SOURCES`.
+    switch_source: str | None = None
+    # The list above is another record's, which this one names. Cheat Engine
+    # reads such a list from that record, so one list may stand behind
+    # thousands of these; it is carried once, in `TableInspection.as_dict`.
+    dropdown_linked: bool = False
     # What the enclosing Auto Assembler script declares this record's address to
     # hold, where that address is a symbol the script itself allocates and the
     # declaration can be read: `bEnableGodMode:\n  dd 1` gives `1`.
@@ -227,8 +240,11 @@ class TableControl:
     structure: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, object]:
-        value = asdict(self)
+        # Not `asdict`, which copies every entry of a list thousands of records
+        # may share before any of them is written out.
+        value: dict[str, object] = {item.name: getattr(self, item.name) for item in fields(self)}
         value.pop("script_owned", None)
+        value.pop("dropdown_linked", None)
         value["path"] = list(self.path)
         value["structure"] = list(self.structure)
         value["dropdown_values"] = [list(item) for item in self.dropdown_values]
@@ -296,8 +312,26 @@ class TableInspection:
     # about the cheats the other owns. Named here so that what is said about
     # them is that they could not be reduced to one answer.
     repeated_scans: tuple[str, ...] = ()
+    # Records that name another record's list: how many were given it, and how
+    # many were left as they are because no record of that name has one, or
+    # several do and disagree.
+    linked_lists: int = 0
+    unresolved_links: int = 0
 
     def as_dict(self) -> dict[str, object]:
+        controls: list[dict[str, object]] = []
+        lists: list[list[list[str]]] = []
+        shared: dict[int, int] = {}
+        for control in self.controls:
+            item = control.as_dict() if not control.dropdown_linked else replace(control, dropdown_values=()).as_dict()
+            if control.dropdown_linked:
+                # By identity: every record given one list was given that object.
+                key = id(control.dropdown_values)
+                if key not in shared:
+                    shared[key] = len(lists)
+                    lists.append([list(entry) for entry in control.dropdown_values])
+                item["dropdown_list"] = shared[key]
+            controls.append(item)
         return {
             "sha256": self.sha256,
             "table_version": self.table_version,
@@ -316,7 +350,11 @@ class TableInspection:
             "scan_count": len(self.scans),
             "embedded_files": self.embedded_files,
             "process_candidates": list(self.process_candidates),
-            "controls": [control.as_dict() for control in self.controls],
+            # A list several records borrow is sent once and named by its place
+            # here. Copied onto each of them, one table's answer went from
+            # 0.4 MB to 2.5 MB.
+            "dropdown_lists": lists,
+            "controls": controls,
             "ambiguous_record_ids": list(self.ambiguous_record_ids),
             "unsupported_record_id_count": self.unsupported_record_id_count,
         }
@@ -480,6 +518,7 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
     allocated: set[str] = set()
     owners: list[frozenset[str]] = []
     script_facts: list[ScriptFacts] = []
+    records: list[RecordFacts] = []
     has_lua = False
     has_auto_assembler = False
     has_forms = False
@@ -517,6 +556,7 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
                 total_entries += _walk_entry(
                     child, (), controls, processes, sanitized, dropped, unrecognised, None, scans, repeated,
                     allocated=allocated, owners=owners, structure=(str(position),), script_facts=script_facts,
+                    records=records,
                 )
                 position += 1
                 if total_entries > MAX_INSPECTION_ENTRIES:
@@ -528,6 +568,11 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
         if not owner.isdisjoint(allocated) else control
         for control, owner in zip(controls, owners)
     ]
+    controls, linked_lists, unresolved_links = _with_linked_lists(controls, records, unrecognised)
+    controls = _with_flags_the_code_proves(
+        controls, records, script_facts,
+        [element.text or "" for element in root.iter() if local_tag(element.tag) == "LuaScript"],
+    )
 
     id_counts: dict[int, int] = {}
     unsupported_ids = 0
@@ -565,6 +610,8 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
         controls=tuple(controls),
         ambiguous_record_ids=tuple(sorted(record_id for record_id, count in id_counts.items() if count > 1)),
         unsupported_record_id_count=unsupported_ids,
+        linked_lists=linked_lists,
+        unresolved_links=unresolved_links,
     )
 
 
@@ -609,6 +656,7 @@ def _walk_entry(
     structure: tuple[str, ...] = (),
     script_facts: list[ScriptFacts] | None = None,
     declarers: dict[str, int | None] | None = None,
+    records: list[RecordFacts] | None = None,
 ) -> int:
     if len(parents) >= MAX_INSPECTION_DEPTH:
         raise ValueError(f".CT inspection exceeds nesting depth limit ({MAX_INSPECTION_DEPTH})")
@@ -686,7 +734,7 @@ def _walk_entry(
         if script_facts is not None:
             script_facts.append(ScriptFacts(
                 record_id, structure, frozenset(names), _declared_defaults(assembler_text),
-                own_safe,
+                own_safe, assembler_text,
             ))
     for candidate in _process_candidates(address, "CT Address"):
         processes.add(candidate)
@@ -710,6 +758,23 @@ def _walk_entry(
         else "value"
     )
     switch_on_value, unrecognised_pair = _switch_on_value(dropdown) if kind == "dropdown" else (None, None)
+    switch_off_value = _other_key(dropdown, switch_on_value)
+    switch_source = None if switch_on_value is None else "list"
+    offsets = _first_child(element, "Offsets")
+    facts = RecordFacts(
+        name=_plain_name(_child_text(element, "Description")),
+        linked_to=_plain_name(_child_text(element, "DropDownListLink")) or None,
+        symbol=symbol_at(address) if offsets is None or not len(offsets) else None,
+    )
+    if records is not None:
+        records.append(facts)
+    if kind == "value" and facts.linked_to is None:
+        if (variable_type or "").casefold() == "binary" and (_child_text(element, "BitLength") or "").strip() == "1":
+            # One bit holds 0 or 1 and nothing else, and Cheat Engine reads and
+            # writes that bit alone.
+            switch_on_value, switch_off_value, switch_source = "1", "0", "bit"
+        elif (variable_type or "").casefold() in _NUMBER_BYTES and _name_states_both_sides(description):
+            switch_on_value, switch_off_value, switch_source = "1", "0", "name"
     # What the script above this record says its address holds. The address is a
     # symbol that script allocates, so this is read from the enclosing script
     # rather than from this record's own.
@@ -742,6 +807,8 @@ def _walk_entry(
             dropdown_values=dropdown,
             dropdown_read_only=dropdown_read_only,
             switch_on_value=switch_on_value,
+            switch_off_value=switch_off_value,
+            switch_source=switch_source,
             declared_default=declared_default,
             owner_script_id=declaring_script,
             switch_off_is_safe=switch_off_is_safe,
@@ -780,7 +847,7 @@ def _walk_entry(
                 count += _walk_entry(
                     child, path, controls, processes, sanitized, dropped, unrecognised, nested_declared, scans, repeated, nested_safe,
                     allocated=allocated, owners=owners, structure=structure + (str(position),),
-                    script_facts=script_facts, declarers=nested_declarers,
+                    script_facts=script_facts, declarers=nested_declarers, records=records,
                 )
                 position += 1
                 if count > MAX_INSPECTION_ENTRIES:
@@ -826,10 +893,14 @@ def _unique_dropdown_label(label: str, value: str, seen: set[str]) -> str:
 # is why a negative word alone is not enough to decide a side.
 _SWITCH_OFF_WORDS = frozenset({
     "no", "off", "disabled", "disable", "inactive", "locked", "false", "unavailable", "none",
+    "deactivated", "deactivate",
+    # The misspelling one author carried through every list of a table.
+    "disbaled",
     "\u043d\u0435\u0442", "\u5426",
 })
 _SWITCH_ON_WORDS = frozenset({
     "yes", "on", "enabled", "enable", "active", "unlocked", "true", "available",
+    "activated", "activate",
     "\u0434\u0430", "\u662f",
 })
 # Words, and nothing else: a label is `\U0001f44d ON`, `Enabled (default)` or
@@ -880,6 +951,7 @@ class ScriptFacts:
     allocates: frozenset[str]
     declares: dict[str, str]
     safe: frozenset[str]
+    text: str = field(default="", repr=False)
 
 
 def _with_detached_owner(
@@ -1009,6 +1081,162 @@ def _switch_on_value(dropdown: tuple[tuple[str, str], ...]) -> tuple[str | None,
     if sides == (1, -1):
         return first_value, None
     return None, (first_label, second_label)
+
+
+def _other_key(dropdown: tuple[tuple[str, str], ...], on: str | None) -> str | None:
+    """The key of a two-entry list that is not `on`, where `on` is one of them."""
+    return None if on is None else next((value for value, _ in dropdown if value != on), None)
+
+
+# How many bytes a record of each plain number type reads and writes.
+_NUMBER_BYTES = {"byte": 1, "2 bytes": 2, "4 bytes": 4, "8 bytes": 8, "float": 4, "double": 8}
+_STATED_KEY_RE = re.compile(r"(?<![\w.])(\d+)\s*[=:]")
+# One word and then the end of what was said about that number. More than one
+# word is a description, `0 = no reduction`, rather than a side of a switch.
+_STATED_SIDE_RE = re.compile(
+    r"(?<![\w.])(\d+)\s*[=:]\s*([^\W\d_]+)\s*(?=[,;:/|)\]}&]|\d+\s*[=:]|$)", re.UNICODE)
+
+
+def _name_states_both_sides(name: str) -> bool:
+    """Whether this name says what 0 is and what 1 is, as off and on, and no third.
+
+    `Infinite coin (1 = On, 0 = Off)`. One side alone says nothing about the
+    other: `Minimum amount (0 = Off)` is a real number everywhere but at zero.
+    Only a name that gives 1 the on side, because that is the only one any
+    sampled table writes and the keys here are not read from a list.
+    """
+    sides = {key: _switch_side(word) for key, word in _STATED_SIDE_RE.findall(name)}
+    return sides == {"0": -1, "1": 1} and len(_STATED_KEY_RE.findall(name)) == 2
+
+
+@dataclass(frozen=True)
+class RecordFacts:
+    """What settling a record after the walk needs beside its control."""
+
+    name: str
+    linked_to: str | None
+    # The one symbol this record's address is, where it is nothing more.
+    symbol: str | None
+
+
+def _plain_name(text: str | None) -> str:
+    """A record's name as one record names another: its quotes off, nothing else."""
+    name = text or ""
+    return name[1:-1] if len(name) > 1 and name[0] == name[-1] == '"' else name
+
+
+def symbol_at(address: str) -> str | None:
+    """The symbol this address is, casefolded, or `None` where it is more than one name."""
+    name = address.strip().strip('"').strip()
+    return name.casefold() if re.fullmatch(r"[A-Za-z_]\w*", name) else None
+
+
+def _with_linked_lists(
+    controls: list[TableControl], records: list[RecordFacts], unrecognised: list[tuple[str, str]],
+) -> tuple[list[TableControl], int, int]:
+    """Give each record that names another record's list that list.
+
+    `<DropDownListLink>` is how a table shares one list among many records, and
+    everything about the list is then the other record's: its entries and
+    whether it may be typed over (`getlinkedDropDownMemrec` and the getters
+    beside it in `MemoryRecordUnit.pas` at `ec45d5f4`). A record's own list is
+    not read once it names another. The name is looked up without regard to
+    case, and a group header may hold the list as well as a cheat may.
+
+    Cheat Engine keeps one record per name, the last it was told of. Several of
+    one name are used here only where those with a list agree, because which
+    of them it keeps is the order it loaded them in. A record that names one
+    that itself names another is followed; a circle has no list.
+    """
+    by_name: dict[str, list[int]] = {}
+    for index, facts in enumerate(records):
+        if facts.name:
+            by_name.setdefault(facts.name.casefold(), []).append(index)
+    settled: dict[str, tuple[tuple[tuple[str, str], ...], bool] | None] = {}
+
+    def list_of(name: str) -> tuple[tuple[tuple[str, str], ...], bool] | None:
+        # Walked rather than recursed: a chain is as long as the table says.
+        chain: list[str] = []
+        found: tuple[tuple[tuple[str, str], ...], bool] | None = None
+        key = name.casefold()
+        while key not in settled and key not in chain:
+            chain.append(key)
+            own = [controls[index] for index in by_name.get(key, ()) if records[index].linked_to is None
+                   and controls[index].dropdown_values]
+            if own:
+                first = own[0]
+                if all((other.dropdown_values, other.dropdown_read_only) == (first.dropdown_values, first.dropdown_read_only)
+                       for other in own):
+                    found = (first.dropdown_values, first.dropdown_read_only)
+                break
+            onward = {records[index].linked_to.casefold() for index in by_name.get(key, ())
+                      if records[index].linked_to is not None}
+            if len(onward) != 1:
+                break
+            key = onward.pop()
+        else:
+            found = settled.get(key)
+        for step in chain:
+            settled[step] = found
+        return found
+
+    answer: list[TableControl] = []
+    linked = unresolved = 0
+    for control, facts in zip(controls, records):
+        if facts.linked_to is None or control.kind not in {"value", "dropdown"}:
+            answer.append(control)
+            continue
+        found = list_of(facts.linked_to)
+        if found is None:
+            unresolved += 1
+            answer.append(control)
+            continue
+        linked += 1
+        values, read_only = found
+        on, pair = _switch_on_value(values)
+        if pair is not None and pair not in unrecognised and len(unrecognised) < MAX_UNRECOGNISED_PAIRS:
+            unrecognised.append(pair)
+        answer.append(replace(
+            control, kind="dropdown", dropdown_values=values, dropdown_read_only=read_only, dropdown_linked=True,
+            switch_on_value=on, switch_off_value=_other_key(values, on), switch_source=None if on is None else "link",
+        ))
+    return answer, linked, unresolved
+
+
+def _with_flags_the_code_proves(
+    controls: list[TableControl], records: list[RecordFacts], scripts: list[ScriptFacts], lua: list[str],
+) -> list[TableControl]:
+    """Mark the records whose number the table's own scripts read only as off or on.
+
+    Asked only of a plain whole number at a symbol exactly one script
+    allocates and declares as 0 or 1. The declaration is then rewritten to the
+    key it spells, because everything that asks what a script brings with it
+    compares the two as text and a script may write `#1`.
+    """
+    allocated: dict[str, int] = {}
+    for script in scripts:
+        for name in script.allocates:
+            allocated[name] = allocated.get(name, 0) + 1
+    asked: dict[int, str] = {}
+    widths: dict[str, int] = {}
+    for index, (control, facts) in enumerate(zip(controls, records)):
+        width = _NUMBER_BYTES.get((control.variable_type or "").casefold())
+        if (control.kind != "value" or control.switch_on_value is not None or facts.symbol is None
+                or control.owner_script_id is None or width is None
+                or (control.variable_type or "").casefold() in {"float", "double"}
+                or allocated.get(facts.symbol) != 1 or zero_or_one(control.declared_default) is None):
+            continue
+        asked[index] = facts.symbol
+        widths[facts.symbol] = max(width, widths.get(facts.symbol, 0))
+    proven = two_valued_flags((script.text for script in scripts), lua, widths)
+    if not proven:
+        return controls
+    return [
+        replace(control, switch_on_value="1", switch_off_value="0", switch_source="code",
+                declared_default=zero_or_one(control.declared_default))
+        if asked.get(index) in proven else control
+        for index, control in enumerate(controls)
+    ]
 
 
 def _parse_dropdown(raw: str, sanitized: list[str] | None = None, dropped: list[str] | None = None) -> tuple[tuple[str, str], ...]:

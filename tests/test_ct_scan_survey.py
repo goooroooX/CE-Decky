@@ -271,6 +271,13 @@ def test_dropdowns_counts_what_configure_cheats_draws_for_each_list(tmp_path: Pa
         + listed(2, "-1:Default\n0:Unlocked\n1:Locked", marked)
         + listed(3, "0:Pistol\n1:Rifle")
         + listed(4, "0:Off\n1:On")
+        + listed(5, "3:Hardcore", marked)
+        + '<CheatEntry><ID>6</ID><Description>"Bit"</Description><VariableType>Binary</VariableType>'
+          '<BitLength>1</BitLength><Address>game.exe+6</Address></CheatEntry>'
+        + '<CheatEntry><ID>7</ID><Description>"Borrows"</Description><DropDownListLink>"L4"</DropDownListLink>'
+          '<VariableType>Byte</VariableType><Address>game.exe+7</Address></CheatEntry>'
+        + '<CheatEntry><ID>8</ID><Description>"Gold"</Description><VariableType>4 Bytes</VariableType>'
+          '<Address>game.exe+8</Address></CheatEntry>'
     )
     (tmp_path / "lists.CT").write_text(
         f'<?xml version="1.0"?><CheatTable CheatEngineTableVersion="45"><CheatEntries>{entries}</CheatEntries></CheatTable>'
@@ -278,8 +285,10 @@ def test_dropdowns_counts_what_configure_cheats_draws_for_each_list(tmp_path: Pa
     (tmp_path / "copy.ct").write_bytes((tmp_path / "lists.CT").read_bytes())
     answer = survey.dropdowns_corpus([tmp_path])
     assert answer["tables"] == 1 and answer["duplicate_copies"] == 1
-    assert (answer["lists"], answer["read_only"], answer["switches"], answer["read_only_switches"]) == (4, 2, 2, 1)
+    assert (answer["lists"], answer["read_only"], answer["switches"], answer["read_only_switches"]) == (6, 3, 4, 1)
     assert answer["accept_a_typed_value"] == 1 and answer["tables_with_a_read_only_list"] == 1
+    assert answer["switches_by"] == {source: {"records": count, "tables": 1} for source, count in (("bit", 1), ("link", 1), ("list", 2))}
+    assert (answer["read_only_single_entry"], answer["bare_fields"], answer["linked_lists"], answer["unresolved_links"]) == (1, 1, 1, 0)
 
 
 def test_a_script_is_given_the_role_the_production_reader_proves():

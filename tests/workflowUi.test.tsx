@@ -5496,9 +5496,74 @@ describe("Cheat selection workflow", () => {
     renderCheatModal({ inspection: { ...inspect, total_entries: 1, controls: [single] } as any });
 
     fireEvent.click(await screen.findByRole("button", { name: "More" }));
-    const list = screen.getByLabelText("Value");
-    expect(list.tagName).toBe("SELECT");
+    expect(screen.queryByLabelText("Value")).toBeNull();
+    expect(screen.getByText(/^Hardcore\. The only one this record takes/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Type a value instead" })).toBeNull();
+  });
+
+  it("writes the only entry of a read-only list with the toggle, whatever the game held", async () => {
+    const single = {
+      id: 308, description: "Mode", path: ["Mode"], structure: ["Mode"], variable_type: "4 Bytes",
+      kind: "dropdown", group_header: false, has_assembler_script: false,
+      dropdown_values: [["3", "Hardcore"]], dropdown_read_only: true, declared_default: null, switch_on_value: null,
+    };
+    const live = liveRuntime();
+    const results = [{ generation: 1, record_id: 308, ok: true, active: false, value: "1", error: null }];
+    runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results, unavailable: [] });
+    runtimeClient.applyRuntimeSelection.mockResolvedValue({ envelope: live, results });
+    renderCheatModal({ inspection: { ...inspect, total_entries: 1, controls: [single] } as any });
+
+    fireEvent.click(within(await screen.findByTestId("cheat-row-308")).getByTestId("toggle"));
+    // Nothing to fill in, so the press opens no editor.
+    expect(screen.queryByRole("button", { name: "Less" })).toBeNull();
+    expect(screen.getByTestId("cheat-row-308").textContent).toContain("= 3");
+    // Taken back, it leaves no value staged to be written on its own.
+    fireEvent.click(within(screen.getByTestId("cheat-row-308")).getByTestId("toggle"));
+    expect(screen.getByTestId("cheat-row-308").textContent).toContain("= 1");
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalledTimes(1));
+    expect(runtimeClient.applyRuntimeSelection.mock.calls[0][1]).toEqual([
+      expect.objectContaining({ record_id: 308, active: false, value: null }),
+    ]);
+
+    cleanup();
+    renderCheatModal({ inspection: { ...inspect, total_entries: 1, controls: [single] } as any });
+    fireEvent.click(within(await screen.findByTestId("cheat-row-308")).getByTestId("toggle"));
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalledTimes(2));
+    expect(runtimeClient.applyRuntimeSelection.mock.calls.at(-1)![1]).toEqual([
+      expect.objectContaining({ record_id: 308, active: true, value: "3" }),
+    ]);
+  });
+
+  it("draws a flag the code proves as a switch, and says what the game holds", async () => {
+    // Four records of this shape each drew a number field, and a script that
+    // starts with them on left every row reading off over a running cheat.
+    const flag = {
+      id: 310, description: "Enable/Disable (1/0)", path: ["Enable/Disable (1/0)"], structure: ["Enable/Disable (1/0)"],
+      variable_type: "4 Bytes", kind: "value", group_header: false, has_assembler_script: false,
+      dropdown_values: [], dropdown_read_only: false, declared_default: "1", switch_off_is_safe: true,
+      switch_on_value: "1", switch_off_value: "0", switch_source: "code",
+    };
+    const live = liveRuntime();
+    const results = [{ generation: 1, record_id: 310, ok: true, active: false, value: "1", error: null }];
+    runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results, unavailable: [] });
+    runtimeClient.applyRuntimeSelection.mockResolvedValue({ envelope: live, results });
+    renderCheatModal({ inspection: { ...inspect, total_entries: 1, controls: [flag] } as any });
+
+    const row = await screen.findByTestId("cheat-row-310");
+    expect(row.textContent).toContain("on in the game");
+    fireEvent.click(within(row).getByRole("button", { name: "More" }));
+    expect(screen.queryByLabelText("Value")).toBeNull();
+    // An edit waiting for Apply is expected to differ from the game.
+    fireEvent.click(within(row).getAllByTestId("toggle")[0]);
+    expect(screen.getByTestId("cheat-row-310").textContent).not.toContain("in the game");
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalled());
+    expect(runtimeClient.applyRuntimeSelection.mock.calls.at(-1)![1]).toEqual([
+      expect.objectContaining({ record_id: 310, active: true, switch_values: { on: "1", off: "0" } }),
+    ]);
   });
 
   it("says a saved value a read-only list does not declare is never written", async () => {
@@ -7883,6 +7948,40 @@ describe("Pinned live controls", () => {
     expect(remembered.find((item: any) => item.record_id === 25)).toEqual({ record_id: 25, active: true, value: "9" });
   });
 
+  it("writes the only entry of a read-only list from a pinned press, and remembers it", async () => {
+    const single = {
+      id: 308, description: "Mode", path: ["Mode"], structure: ["Mode"], variable_type: "4 Bytes", kind: "dropdown",
+      group_header: false, has_assembler_script: false, dropdown_values: [["3", "Hardcore"]], dropdown_read_only: true,
+    };
+    const snapshot = status(true);
+    snapshot.profiles[0].pinned = [308];
+    api.getStatus.mockResolvedValue(snapshot);
+    api.inspectTableSha.mockResolvedValue({ ...inspect, total_entries: 1, controls: [single] });
+    // Nothing readable and nothing saved, which is a refusal for any other value.
+    const results = [{ generation: 1, record_id: 308, ok: true, active: false, value: "??", error: null }];
+    const live = liveRuntime();
+    live.status.results = results;
+    api.getRuntimeStatus.mockResolvedValue(live);
+    runtimeClient.queryRuntimeControls.mockResolvedValue({ envelope: live, results });
+    runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results, unavailable: [] });
+    runtimeClient.applyRuntimeSelection.mockImplementation(async () => {
+      runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({
+        envelope: live, results: [{ ...results[0], active: true, value: "3" }], unavailable: [],
+      });
+      return { envelope: live, results };
+    });
+    api.setRememberedCheats.mockResolvedValue({});
+    renderContent();
+
+    fireEvent.click(within(await screen.findByTestId("pinned-cheat-308")).getByTestId("toggle"));
+
+    await waitFor(() => expect(api.setRememberedCheats).toHaveBeenCalled());
+    expect(runtimeClient.applyRuntimeSelection.mock.calls.at(-1)![1]).toEqual([
+      expect.objectContaining({ record_id: 308, active: true, value: "3" }),
+    ]);
+    expect(api.setRememberedCheats.mock.calls[0][2]).toEqual([{ record_id: 308, active: true, value: "3" }]);
+  });
+
   it("remembers off what Disable all found already off, and writes only the backend's off keys", async () => {
     // Remembered on and reading off already, so the call sent it nothing and
     // it stayed remembered on for the next Auto-load. And every switch's own
@@ -7894,23 +7993,34 @@ describe("Pinned live controls", () => {
     });
     const nested = {
       ...inspect,
-      total_entries: 4,
-      switch_off_values: [[26, "0"]],
+      total_entries: 7,
+      // 28 is the game's own memory, which nobody here has answered for; 29 a
+      // flag the script allocates; 30 remembered; 31 typed on as a field.
+      switch_off_values: [[26, "0"], [28, "0"], [29, "0"], [30, "0"], [31, "0"]],
+      script_switch_ids: [29],
       controls: [
         { id: 20, description: "Parent", path: ["Parent"], structure: ["Parent"], variable_type: "Auto Assembler Script", kind: "script", group_header: false, has_assembler_script: true, dropdown_values: [], dropdown_read_only: false },
         { id: 23, description: "Gold", path: ["Gold"], structure: ["Gold"], variable_type: "4 Bytes", kind: "value", group_header: false, has_assembler_script: false, dropdown_values: [], dropdown_read_only: false },
         flag(26, "No clip", ["No clip"]),
         flag(27, "bEnableDrain", ["Parent", "bEnableDrain"]),
+        flag(28, "Chapter done", ["Chapter done"]),
+        flag(29, "bEnableFly", ["bEnableFly"]),
+        flag(30, "Map open", ["Map open"]),
+        { ...flag(31, "Stealth", ["Stealth"]), kind: "value", dropdown_values: [], switch_off_value: "0", switch_source: "bit" },
       ],
     };
     const snapshot = status(true);
-    snapshot.profiles[0].remembered = [{ record_id: 23, active: true, value: "500" }];
+    snapshot.profiles[0].remembered = [
+      { record_id: 23, active: true, value: "500" }, { record_id: 30, active: false, value: "0" },
+    ];
+    snapshot.profiles[0].configured_values = [{ record_id: 31, value: "1" }];
     api.getStatus.mockResolvedValue(snapshot);
     const results = [
       { generation: 1, record_id: 20, ok: true, active: true, value: null, error: null },
       { generation: 1, record_id: 23, ok: true, active: false, value: "500", error: null },
       { generation: 1, record_id: 26, ok: true, active: true, value: "1", error: null },
       { generation: 1, record_id: 27, ok: true, active: true, value: "1", error: null },
+      ...[28, 29, 30, 31].map((record_id) => ({ generation: 1, record_id, ok: true, active: false, value: "1", error: null })),
     ];
     api.inspectTableSha.mockResolvedValue(nested);
     const live = liveRuntime();
@@ -7922,7 +8032,7 @@ describe("Pinned live controls", () => {
       .mockResolvedValueOnce({ envelope: live, results, unavailable: [] })
       .mockResolvedValue({ envelope: live, results: after, unavailable: [] });
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 4, active: 3, deactivated: 3, deactivatedIds: [27, 26, 20], corrected: 0, correctedIds: [], envelope: live,
+      queried: 8, active: 3, deactivated: 3, deactivatedIds: [27, 26, 20], corrected: 3, correctedIds: [29, 30, 31], envelope: live,
     });
     api.setRememberedCheats.mockResolvedValue({});
     renderContent();
@@ -7931,9 +8041,16 @@ describe("Pinned live controls", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Disable all" }));
 
     await waitFor(() => expect(api.setRememberedCheats).toHaveBeenCalled());
-    expect(runtimeClient.deactivateAllActiveControls).toHaveBeenCalledWith(10, expect.any(Array), new Map([[26, "0"]]), new Map([[26, "1"]]));
+    expect(runtimeClient.deactivateAllActiveControls).toHaveBeenCalledWith(
+      10, expect.any(Array),
+      new Map([[26, "0"], [28, "0"], [29, "0"], [30, "0"], [31, "0"]]),
+      new Map([[29, "1"], [30, "1"], [31, "1"]]),
+    );
     const [, , remembered] = api.setRememberedCheats.mock.calls[0];
     expect(remembered.find((item: any) => item.record_id === 23)).toEqual({ record_id: 23, active: false, value: "500" });
+    // The typed on key is its only answer, so off has to be remembered over it.
+    expect(remembered.find((item: any) => item.record_id === 31)).toMatchObject({ active: false });
+    expect(remembered.find((item: any) => item.record_id === 29)).toBeUndefined();
   });
 
   it("says the game may still be changed when a failed Apply already mutated it", async () => {

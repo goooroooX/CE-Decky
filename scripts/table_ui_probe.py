@@ -49,20 +49,17 @@ def summarize_inspection(name: str, inspection: TableInspection) -> dict[str, ob
         "groups": sum(control.kind == "group" for control in inspection.controls),
         "scripts": kinds["script"],
         "dropdowns": kinds["dropdown"],
-        # A two-entry list whose labels are an on/off pair is drawn as a switch
-        # and shows no list and no field, so how many of a table's dropdowns are
+        # A record the table says is only on or off is drawn as a switch and
+        # shows no list and no field, so how many of a table's records are
         # switches is what says how many controls the reader actually meets.
         "switches": sum(control.switch_on_value is not None for control in safe),
         "two_entry_dropdowns": sum(control.kind == "dropdown" and len(control.dropdown_values) == 2 for control in safe),
         # The keys a switch record actually writes, off then on. What says
         # whether a switch may assume `0` and `1`, and it may not.
         "switch_keys": sorted({
-            (
-                next((value for value, _ in control.dropdown_values if value != control.switch_on_value), ""),
-                control.switch_on_value,
-            )
+            (control.switch_off_value, control.switch_on_value)
             for control in safe
-            if control.switch_on_value is not None and len(control.dropdown_values) == 2
+            if control.switch_on_value is not None
         }),
         "unrecognised_pairs": [list(pair) for pair in inspection.unrecognised_pairs],
         "values": kinds["value"],

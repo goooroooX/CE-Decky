@@ -686,9 +686,14 @@ export function rememberedSelection(
     // Cheat Engine reports `??` for a record it cannot read yet. Remembering
     // that would replay a meaningless write on the next session and would erase
     // the value the user actually chose, so keep the previous one instead.
-    const observed = valueTouched
+    const read = valueTouched
       ? (control.kind === "value" || control.kind === "dropdown" ? displayableControlValue(state.value) : null)
       : null;
+    // A switch's key as the table writes it, because a startup compares it with
+    // that key and a record shown as hexadecimal reads back `00000000`.
+    const keys = read === null ? undefined : switchValuesFor(control);
+    const observed = keys && read !== null
+      ? [keys.on, keys.off].find((key) => sameWrittenValue(read, key)) ?? read : read;
     const value = valueTouched ? observed ?? prior?.value ?? null : prior?.value ?? null;
     if (active !== null || value !== null) remembered.push({ record_id: recordId, active, value });
   }
@@ -1862,9 +1867,9 @@ export function controlRowContext(control: TableControl): string {
 /**
  * True when this record is drawn as a plain on/off switch.
  *
- * Its two list entries are an on/off pair, so the list and the field would both
- * be asking the reader to say again what the toggle beside them already says.
- * The backend decides this from the author's own labels; see `ct_inspector`.
+ * The table itself says it only ever holds two values and which one is on, so a
+ * list or a field would be asking the reader to say again what the toggle
+ * beside it already says. The backend decides this; see `ct_inspector`.
  */
 export function controlIsSwitch(control: TableControl): boolean {
   // A string, not merely "not null": a backend that predates this field sends
@@ -1872,18 +1877,98 @@ export function controlIsSwitch(control: TableControl): boolean {
   // every two-entry record in the table.
   return typeof control.switch_on_value === "string"
     && control.switch_on_value !== ""
-    && control.dropdown_values.length === 2;
+    && switchOffKey(control) !== null;
+}
+
+/**
+ * The key that switches this record off, whatever number the author gave it.
+ *
+ * Sent with the on key, except by a backend from before a record without a list
+ * could be a switch, where it is the other entry of the two.
+ */
+function switchOffKey(control: TableControl): string | null {
+  if (typeof control.switch_off_value === "string") return control.switch_off_value || null;
+  if (control.dropdown_values.length !== 2) return null;
+  return control.dropdown_values.find(([value]) => value !== control.switch_on_value)?.[0] ?? null;
 }
 
 /** The key a switch record's toggle writes, or `null` when it is not one. */
 export function switchValueFor(control: TableControl, active: boolean | null): string | null {
   if (active === null || !controlIsSwitch(control)) return null;
-  const on = control.switch_on_value as string;
-  if (active) return on;
-  // The off key is the other entry, whatever number the author gave it. It has
-  // to be written: a record left at its on value with the freeze released is a
-  // cheat still running under a switch that says it is off.
-  return control.dropdown_values.find(([value]) => value !== on)?.[0] ?? null;
+  // The off key has to be written: a record left at its on value with the
+  // freeze released is a cheat still running under a switch that says off.
+  return active ? control.switch_on_value : switchOffKey(control);
+}
+
+/**
+ * Whether a read-back is the value that was written, as the bridge judges it.
+ *
+ * Cheat Engine answers in the record's own notation, so a `1` written to a
+ * record shown as hexadecimal reads back `00000001` and one written to a float
+ * may read back `1.0`. Compared as text with the padding dropped rather than
+ * through a number, which would call two different 64-bit values the same.
+ */
+export function sameWrittenValue(left: string, right: string): boolean {
+  const plain = (text: string) => {
+    const digits = /^(-?)0*(\d+?)(?:\.(\d*?)0*)?$/.exec(text.trim());
+    if (!digits) return text.trim();
+    const number = digits[2] + (digits[3] ? `.${digits[3]}` : "");
+    return number === "0" ? "0" : digits[1] + number;
+  };
+  return plain(left) === plain(right);
+}
+
+/**
+ * What a switch's row says when the game holds the other answer, else `null`.
+ *
+ * The toggle is whether Cheat Engine holds the record, and the game can differ:
+ * a script starts with its own flags on, and a game writes its own bits. A row
+ * reading off over a cheat that is running would otherwise be the only account
+ * of it. Any third value is neither, and nothing is claimed about it.
+ */
+export function switchDisagreement(
+  control: TableControl,
+  active: boolean | null | undefined,
+  live: string | null | undefined,
+): string | null {
+  if (typeof active !== "boolean" || live == null || !controlIsSwitch(control)) return null;
+  if (!sameWrittenValue(live, switchValueFor(control, !active)!)) return null;
+  return active ? "off in the game" : "on in the game";
+}
+
+/**
+ * The one value a record may ever take, where its read-only list has one entry.
+ *
+ * There is nothing to choose and nothing else it accepts, so switching it on is
+ * the whole answer and the value is written with it.
+ */
+export function soleListedValue(control: TableControl): string | null {
+  return control.kind === "dropdown" && control.dropdown_read_only
+    && control.dropdown_values.length === 1 && !controlIsSwitch(control)
+    ? control.dropdown_values[0][0] : null;
+}
+
+/**
+ * Switches a value typed into a field still answers for.
+ *
+ * Until 0.9.40 a switch without a list of its own was drawn with a field, and
+ * the value typed there was written while its script ran, whatever the toggle
+ * said. It is still the answer until the toggle is touched, and after that only
+ * where the two agree, here as in Auto-load (`_typed_for_startup`).
+ */
+export function switchesStillTyped(
+  controls: readonly TableControl[],
+  configured: ReadonlyMap<number, string>,
+  remembered: readonly StartupPreference[],
+): Set<number> {
+  const toggled = new Map(remembered.map((item) => [item.record_id, item.active]));
+  return new Set(controls.flatMap((control) => {
+    const typed = control.id === null ? undefined : configured.get(control.id);
+    if (control.id === null || typed === undefined || !controlIsSwitch(control)
+      || control.switch_source == null || control.switch_source === "list") return [];
+    const active = toggled.get(control.id) ?? null;
+    return active === null || (!active && typed === switchValueFor(control, false)) ? [control.id] : [];
+  }));
 }
 
 /** Both keys of a switch record, for a desired state to carry, else undefined. */
@@ -2514,7 +2599,7 @@ export function pinnedMissingRequiredValue(
 ): readonly TableControl[] {
   const shown = new Set(pinned);
   return controls.filter((control) => {
-    if (control.id === null || !shown.has(control.id)) return false;
+    if (control.id === null || !shown.has(control.id) || soleListedValue(control) !== null) return false;
     return controlNeedsValueInput(control)
       && displayableControlValue(desired.get(control.id)?.value ?? null) === null;
   });
@@ -2702,6 +2787,7 @@ export function pinnedCheatRows(
         isWaiting ? "its script has not run yet" : null,
         value ? `= ${value}` : null,
         currentValue !== null && currentValue !== value && !controlIsSwitch(control) ? `Current: ${currentValue}` : null,
+        isWaiting ? null : switchDisagreement(control, latest.active, latest.value),
         unsafeToSwitchOff ? "not safe to switch off" : null,
       ].filter(Boolean).join(" · "),
       active: isWaiting ? false : latest.active,
@@ -2922,7 +3008,14 @@ export function readByRunningScripts(
   controls: readonly TableControl[],
   activeById: ReadonlyMap<number, boolean | null>,
 ): boolean {
-  if (controlIsSwitch(control)) return false;
+  return !controlIsSwitch(control) && everyScriptAroundRuns(control, controls, activeById);
+}
+
+function everyScriptAroundRuns(
+  control: TableControl,
+  controls: readonly TableControl[],
+  activeById: ReadonlyMap<number, boolean | null>,
+): boolean {
   const scripts = enclosingScripts(control, controls);
   return scripts.length > 0 && scripts.every((script) => activeById.get(script.id!) === true);
 }
@@ -2933,7 +3026,8 @@ export function readByRunningScripts(
  * Every record left off under one of `started`, with a value saved in
  * Configure cheats, whose scripts are all on once the press is done: what
  * Auto-load writes when it starts the same scripts, once and unfrozen. A
- * record in `skip` is already being written by the press for its own reasons.
+ * record in `skip` is already being written by the press for its own reasons,
+ * and `stillTyped` is `switchesStillTyped`, whose value is an answer of the same kind.
  */
 export function settingsForStartedScripts(
   started: readonly TableControl[],
@@ -2941,16 +3035,18 @@ export function settingsForStartedScripts(
   activeById: ReadonlyMap<number, boolean | null>,
   configured: ReadonlyMap<number, string>,
   skip: ReadonlySet<number>,
+  stillTyped: ReadonlySet<number> = new Set(),
 ): { control: TableControl & { id: number }; value: string; running: number[] }[] {
   const startedIds = new Set(started.flatMap((script) => script.id === null ? [] : [script.id]));
   if (startedIds.size === 0) return [];
   return controls.flatMap((control) => {
     if (control.id === null || skip.has(control.id) || activeById.get(control.id) === true) return [];
     const value = configured.get(control.id);
-    if (value == null || displayableControlValue(declaredValue(control, value)) === null || !controlNeedsValueInput(control)) return [];
+    if (value == null || displayableControlValue(declaredValue(control, value)) === null
+      || !(controlNeedsValueInput(control) || stillTyped.has(control.id))) return [];
     const scripts = enclosingScripts(control, controls);
     if (!scripts.some((script) => startedIds.has(script.id!))) return [];
-    if (!readByRunningScripts(control, controls, activeById)) return [];
+    if (!everyScriptAroundRuns(control, controls, activeById)) return [];
     return [{
       control: control as TableControl & { id: number },
       value,

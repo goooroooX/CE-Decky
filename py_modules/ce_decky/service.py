@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
@@ -106,7 +106,7 @@ from .providers import (
 from .provider_sources import ProviderSourceSelection
 from .session_protocol import (
     MAX_STARTUP_ACTIONS, RuntimeCommand, SessionStore, effective_startup_plan, outside_read_only_list,
-    startup_left_on, stored_values_outside_read_only_lists, switch_off_values, wine_z_path,
+    script_switch_ids, startup_left_on, stored_values_outside_read_only_lists, switch_off_values, wine_z_path,
 )
 from .table_blocklist import CAUSE_REFUSED, CAUSE_UNUSABLE, MAX_REASON_BYTES as MAX_BLOCKED_REASON_BYTES, BlockedTableError, TableBlocklist, is_compatibility_failure
 from . import frontend_journal, journal_records
@@ -2018,11 +2018,13 @@ class PluginService:
         # per table and again only if the same digest ever parses differently.
         actionable = sum(1 for control in inspection.controls if control.id is not None)
         switches = sum(1 for control in inspection.controls if control.switch_on_value is not None)
+        by_source = Counter(control.switch_source for control in inspection.controls if control.switch_source)
         dropdowns = sum(1 for control in inspection.controls if control.kind == "dropdown")
         recorded = self._table_journal.observe(
             digest,
             (
-                switches, dropdowns, inspection.has_signature,
+                switches, dropdowns, tuple(sorted(by_source.items())),
+                inspection.linked_lists, inspection.unresolved_links, inspection.has_signature,
                 inspection.total_entries, len(inspection.controls), actionable,
                 inspection.unsupported_record_id_count, len(inspection.ambiguous_record_ids),
                 inspection.table_version, inspection.has_lua, inspection.has_auto_assembler,
@@ -2054,7 +2056,13 @@ class PluginService:
             # reported as a cheat that does nothing, and the two counts are
             # what say whether this table's controls were read as intended.
             switches=switches,
+            # What said so for each: a list, one bit, the table's own code.
+            switches_by=",".join(f"{source}:{count}" for source, count in sorted(by_source.items())) or None,
             dropdowns=dropdowns,
+            # Records that borrow another record's list, and those left a field
+            # because the record they name has none or several disagree.
+            linked_lists=inspection.linked_lists,
+            unresolved_links=inspection.unresolved_links,
             # A signed table. Cheat Engine refuses one with no dialog and
             # nothing in its own log, so this line is the only record that the
             # table CE Decky was asked about carried a signature at all.
@@ -2076,6 +2084,7 @@ class PluginService:
         # which records a script allocates and so cannot tell a flag whose off
         # write was proven safe from one that was not.
         payload["switch_off_values"] = [[record_id, off] for record_id, off in switch_off_values(inspection)]
+        payload["script_switch_ids"] = list(script_switch_ids(inspection))
         return payload
 
     def startup_left_on(self, app_id: int) -> dict[str, object]:
