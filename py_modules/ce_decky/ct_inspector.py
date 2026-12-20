@@ -11,7 +11,7 @@ import unicodedata
 
 from .atomic import read_regular_bytes
 from .ct_flags import two_valued_flags, zero_or_one
-from .ct_hooks import flags_safe_to_switch_off
+from .ct_hooks import flags_safe_to_switch_off, flags_that_skip_to_the_games_code
 from .ct_machinery import inert_alone
 from .ct_scans import TableScan, read_scans
 from .table_markers import is_auto_assembler_marker, is_embedded_file, is_form_marker, is_lua_marker, local_tag
@@ -569,10 +569,9 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
         for control, owner in zip(controls, owners)
     ]
     controls, linked_lists, unresolved_links = _with_linked_lists(controls, records, unrecognised)
-    controls = _with_flags_the_code_proves(
-        controls, records, script_facts,
-        [element.text or "" for element in root.iter() if local_tag(element.tag) == "LuaScript"],
-    )
+    lua_texts = [element.text or "" for element in root.iter() if local_tag(element.tag) == "LuaScript"]
+    controls = _with_flags_the_code_proves(controls, records, script_facts, lua_texts)
+    controls = _with_hooks_that_skip_the_cheat(controls, records, script_facts, lua_texts)
 
     id_counts: dict[int, int] = {}
     unsupported_ids = 0
@@ -1235,6 +1234,55 @@ def _with_flags_the_code_proves(
         replace(control, switch_on_value="1", switch_off_value="0", switch_source="code",
                 declared_default=zero_or_one(control.declared_default))
         if asked.get(index) in proven else control
+        for index, control in enumerate(controls)
+    ]
+
+
+def _with_hooks_that_skip_the_cheat(
+    controls: list[TableControl], records: list[RecordFacts], scripts: list[ScriptFacts], lua: list[str],
+) -> list[TableControl]:
+    """Mark the switches whose key for off was read to leave the game's own code running.
+
+    After everything that settles what a record's off key is, because the
+    answer is about that key. Only a flag one script allocates and no other
+    code of the table names is asked about: a second reader of it is a hook
+    this answer would not cover.
+    """
+    allocated: dict[str, list[int]] = {}
+    for position, script in enumerate(scripts):
+        for name in script.allocates:
+            allocated.setdefault(name, []).append(position)
+    asked: dict[int, str] = {}
+    keys: dict[str, set[int | None]] = {}
+    widths: dict[str, int] = {}
+    for index, (control, facts) in enumerate(zip(controls, records)):
+        kind = (control.variable_type or "").casefold()
+        if (control.switch_on_value is None or control.switch_off_value is None or control.switch_off_is_safe
+                or facts.symbol is None or not control.script_owned
+                or kind not in _NUMBER_BYTES or kind in {"float", "double"} or len(allocated.get(facts.symbol, ())) != 1):
+            continue
+        # One digit is the same number whichever base the record is shown in.
+        key = control.switch_off_value.strip()
+        keys.setdefault(facts.symbol, set()).add(int(key) if key.isascii() and key.isdigit() and len(key) == 1 else None)
+        widths[facts.symbol] = max(_NUMBER_BYTES[kind], widths.get(facts.symbol, 0))
+        asked[index] = facts.symbol
+    wanted: dict[int, dict[str, tuple[int, int]]] = {}
+    for symbol, values in keys.items():
+        if len(values) == 1 and (off := next(iter(values))) is not None:
+            wanted.setdefault(allocated[symbol][0], {})[symbol] = (off, widths[symbol])
+    if not wanted:
+        return controls
+    named_by: dict[str, set[int]] = {symbol: set() for symbol in keys}
+    for position, text in enumerate([*(script.text for script in scripts), *lua]):
+        for word in re.findall(r"[A-Za-z_]\w*", text):
+            if (symbol := word.casefold()) in named_by:
+                named_by[symbol].add(position)
+    proven: set[str] = set()
+    for position, symbols in wanted.items():
+        alone = {symbol: key for symbol, key in symbols.items() if named_by[symbol] == {position}}
+        proven |= flags_that_skip_to_the_games_code(scripts[position].text, alone)
+    return [
+        replace(control, switch_off_is_safe=True) if asked.get(index) in proven else control
         for index, control in enumerate(controls)
     ]
 

@@ -470,6 +470,7 @@ def _tests_for_changes(changed: Iterable[str]) -> list[str]:
             "tests/test_ct_inspector.py", "tests/test_ct_inspector_prod.py", "tests/test_ct_switches.py", "tests/test_startup_plan.py",
         },
         "ct_flags": {"tests/test_ct_switches.py"},
+        "ct_hooks": {"tests/test_ct_hooks.py", "tests/test_ct_switches.py"},
         "ce_launch": {
             "tests/test_ce_launch.py",
             "tests/test_session_retirement_safety.py",

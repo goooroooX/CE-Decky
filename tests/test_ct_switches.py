@@ -332,3 +332,56 @@ def test_the_bound_on_off_keys_drops_the_games_own_bits_first(tmp_path: Path, mo
     assert len(kept) == 3 and 30 in kept
     # Only a flag a script allocates may be put back by Disable all unasked.
     assert script_switch_ids(inspection) == (2, 3)
+
+
+# Whether a switch may be written off, where the answer needs its key for off.
+
+SKIPPED = """[ENABLE]
+aobscan(aobHook,8b 01)
+alloc(code,1024)
+label(_Hook)
+label(_Exit)
+label(_Back)
+label(iEnable)
+code:
+_Hook:
+cmp dword ptr [iEnable],0
+je _Exit
+mov ecx,[edi+10]
+mov [edi+14],ecx
+_Exit:
+mov ecx,[edi+14]
+jmp _Back
+iEnable:
+dd 1
+aobHook:
+jmp _Hook
+_Back:
+[DISABLE]
+"""
+
+
+def test_a_switch_is_safe_to_write_off_where_its_off_key_skips_the_cheat(tmp_path: Path):
+    def safe(*entries: str, lua: str = "") -> bool:
+        return next(control for control in _inspect(tmp_path, *entries, lua=lua).controls if control.id == 2).switch_off_is_safe
+
+    flag = _entry(2, "Armor", address="iEnable")
+    assert safe(_script(1, SKIPPED, flag))
+    assert safe(_script(1, SKIPPED), flag)
+    assert safe(_script(1, SKIPPED, _entry(2, "Armor", address="iEnable", more=ON_OFF)))
+    # A list that writes the other number for off leaves the cheat running on
+    # the side this did not prove, and two records that disagree prove nothing.
+    swapped = _entry(2, "Armor", address="iEnable", more="<DropDownList>1:Disabled\n0:Enabled</DropDownList>")
+    assert not safe(_script(1, SKIPPED, swapped))
+    assert not safe(_script(1, SKIPPED, _entry(2, "Armor", address="iEnable", more=ON_OFF) + swapped.replace("<ID>2<", "<ID>3<")))
+    # Another reader of the same number is a hook this did not read.
+    assert not safe(_script(1, SKIPPED, _entry(2, "Armor", address="iEnable", more=ON_OFF)), _script(4, "[ENABLE]\ngame.exe+1:\nmov eax,[iEnable]\n[DISABLE]"))
+    assert not safe(_script(1, SKIPPED, _entry(2, "Armor", address="iEnable", more=ON_OFF)), lua="print(readInteger('iEnable'))")
+
+
+def test_a_flag_proven_safe_is_one_startup_holds_off(tmp_path: Path):
+    """What the proof is for: a cheat the user left off is written off, not started with the rest."""
+    inspection = _inspect(tmp_path, _script(1, SKIPPED, _entry(2, "Armor", address="iEnable")))
+    assert (2, "0") in switch_off_values(inspection)
+    refused = _inspect(tmp_path, _script(1, SKIPPED.replace("mov ecx,[edi+14]\njmp", "jmp"), _entry(2, "Armor", address="iEnable")))
+    assert 2 not in dict(switch_off_values(refused))
