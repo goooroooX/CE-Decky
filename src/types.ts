@@ -300,6 +300,11 @@ export interface TableControl {
    */
   owner_script_id?: number | null;
   /**
+   * The memory this record stands in, where another record of the table stands
+   * in some of the same: the symbol, and the first and last bit from it.
+   */
+  storage?: [string, number, number] | null;
+  /**
    * The record only attaches Cheat Engine to the game and changes nothing in
    * it. Table machinery rather than a cheat, so it is listed with the scripts.
    * Absent from an inspection made before this was recognised.

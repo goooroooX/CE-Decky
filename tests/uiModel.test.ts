@@ -39,6 +39,7 @@ import {
   switchOffValues,
   switchValueFor,
   switchesToHoldOff,
+  scriptToGoOffBefore,
   absentUnderStoppedScripts,
   disableAllSummary,
   inactiveAncestorControl,
@@ -1261,6 +1262,126 @@ describe("compact cheat rows", () => {
     const listed = { ...flag, switch_source: "link", kind: "dropdown", dropdown_read_only: true, dropdown_values: [["0", "Off"], ["1", "On"]] };
     expect(frozen(on("7"), [[2, "7"]], [], listed)).toEqual([]);
     expect(frozen(on("0"), [[2, "0"]], [], listed)).toEqual([2]);
+  });
+
+  it("compares what was typed with what Cheat Engine read back as numbers", () => {
+    const flag = {
+      ...base, id: 2, path: ["God mode"], structure: ["God mode"],
+      switch_on_value: "1", switch_off_value: "0", switch_source: "code" as const,
+    };
+    const frozen = (value: string, typed: string, control: any = flag) => [...switchesFrozenAsTyped(
+      [control], [], [{ record_id: 2, active: true, value }], new Map([[2, typed]]))];
+    // A record shown as hexadecimal answers with eight digits, a Float with a point.
+    expect(frozen("00000000", "0")).toEqual([2]);
+    expect(frozen("0.0", "0")).toEqual([2]);
+    expect(frozen("0", "00")).toEqual([2]);
+    // The on key in any padding is a toggle used since, and typed on is on.
+    expect(frozen("00000001", "0")).toEqual([]);
+    expect(frozen("00000001", "01")).toEqual([]);
+    const inverted = { ...flag, switch_on_value: "0", switch_off_value: "1" };
+    expect(frozen("00000001", "1", inverted)).toEqual([2]);
+    expect(frozen("00000000", "1", inverted)).toEqual([]);
+    expect(frozen("00000000", "0.0", inverted)).toEqual([]);
+    // Off typed and off toggled say the same thing however it was typed.
+    expect([...switchesStillTyped([flag], new Map([[2, "0.0"]]), [{ record_id: 2, active: false, value: null }])]).toEqual([2]);
+  });
+
+  describe("a flag the table lists at more than one record", () => {
+    const script = { ...base, id: 1, path: ["Enable"], structure: ["Enable"], kind: "script" as const, has_assembler_script: true };
+    const at = (id: number, storage: [string, number, number] | null, more: object = {}) => ({
+      ...base, id, path: ["Enable", `Flag ${id}`], structure: ["Enable", `${id}`], storage,
+      switch_on_value: "1", switch_off_value: "0", switch_source: "code" as const, declared_default: "1",
+      switch_off_is_safe: true, owner_script_id: 1, ...more,
+    });
+    const ids = (items: { control: { id: number | null } }[]) => items.map(({ control }) => control.id);
+    const names = (items: { id: number | null }[]) => items.map((control) => control.id);
+
+    it.each([["chosen first", [2, 3]], ["chosen last", [3, 2]]])("is not switched off at another of them, %s", (_name, order) => {
+      const controls = [script, ...order.map((id) => at(id, ["bflag", 0, 31]))];
+      expect(ids(switchesToHoldOff([script], controls, new Set([2])))).toEqual([]);
+      // Nor where it is on already and this press did not name it.
+      expect(ids(switchesToHoldOff([script], controls, new Set(), new Map([[2, true]])))).toEqual([]);
+      expect(names(switchesLeftOn([script], controls, new Set([2])))).toEqual([]);
+    });
+
+    it("is written off once where nobody asked for it", () => {
+      const controls = [script, at(2, ["bflag", 0, 31]), at(3, ["bflag", 0, 31])];
+      expect(ids(switchesToHoldOff([script], controls, new Set()))).toEqual([2]);
+      // And is not reported as left on at the record that cannot write it.
+      const unsafe = [script, at(2, ["bflag", 0, 31], { switch_off_is_safe: false }), at(3, ["bflag", 0, 31])];
+      expect(ids(switchesToHoldOff([script], unsafe, new Set()))).toEqual([3]);
+      expect(names(switchesLeftOn([script], unsafe, new Set()))).toEqual([]);
+      // A byte of it written off leaves the rest of it as it was.
+      const part = [script, at(2, ["bflag", 0, 31], { switch_off_is_safe: false }), at(3, ["bflag", 0, 7])];
+      expect(names(switchesLeftOn([script], part, new Set()))).toEqual([2]);
+    });
+
+    it("stays two flags where the two are different bits or another symbol", () => {
+      const bits = [script, at(2, ["bflag", 0, 0]), at(3, ["bflag", 1, 1]), at(4, ["bother", 0, 0]), at(5, null)];
+      expect(ids(switchesToHoldOff([script], bits, new Set([2])))).toEqual([3, 4, 5]);
+      // A number over both of them is the same memory as either.
+      expect(ids(switchesToHoldOff([script], [...bits, at(6, ["bflag", 0, 31])], new Set([2])))).toEqual([3, 4, 5]);
+    });
+
+    it("gives nothing saved to one of them while another is on", () => {
+      const controls = [script, at(2, ["bflag", 0, 31]), at(3, ["bflag", 0, 31])];
+      const after = new Map<number, boolean | null>([[1, true], [2, true], [3, false]]);
+      expect(settingsForStartedScripts([script], controls, after, new Map([[3, "0"]]), new Set([2]), new Set([3]))).toEqual([]);
+      const apart = [script, at(2, ["bflag", 0, 0]), at(3, ["bflag", 1, 1])];
+      expect(settingsForStartedScripts([script], apart, after, new Map([[3, "0"]]), new Set([2]), new Set([3]))
+        .map(({ control }) => control.id)).toEqual([3]);
+    });
+  });
+
+  describe("a cheat the table files outside the script that allocates it", () => {
+    const script = (id: number, ...structure: string[]) => ({
+      ...base, id, path: structure, structure, kind: "script" as const, has_assembler_script: true, owner_script_id: null,
+    });
+    const flag = (id: number, owner: number | null, ...structure: string[]) => ({
+      ...base, id, path: structure, structure, switch_on_value: "1", switch_off_value: "0", owner_script_id: owner,
+    });
+    const controls = [script(1, "Setup"), script(2, "Setup", "Allocate"), script(3, "Display"), flag(4, 2, "Display", "God mode")];
+    const state = (...on: number[]) => new Map<number, boolean | null>([1, 2, 3, 4].map((id) => [id, on.includes(id)]));
+    const needs = (listed: typeof controls, on: Map<number, boolean | null>) =>
+      inactiveAncestorControls(listed.at(-1)!, listed, on).map((control) => control.id);
+
+    it("needs that script, what that one needs, and the scripts around itself", () => {
+      expect(needs(controls, state())).toEqual([3, 1, 2]);
+      expect(needs(controls, state(1, 2))).toEqual([3]);
+      expect(needs(controls, state(3))).toEqual([1, 2]);
+      expect(needs(controls, state(1, 2, 3))).toEqual([]);
+      // Attributed to no script, it needs only the ones around it.
+      expect(needs([...controls.slice(0, 3), flag(4, null, "Display", "God mode")], state())).toEqual([3]);
+      // Its own enclosing script is not named twice.
+      expect(needs([...controls.slice(0, 3), flag(4, 3, "Display", "God mode")], state())).toEqual([3]);
+    });
+
+    it("goes off ahead of that script and keeps it in use while it is on", () => {
+      expect(scriptToGoOffBefore(controls[3], controls)).toEqual({ before: 2 });
+      expect(scriptToGoOffBefore(flag(4, 3, "Display", "God mode"), controls)).toEqual({});
+      expect(scriptToGoOffBefore(controls[1], controls)).toEqual({});
+      // Switched off with its script, or with the script around that one.
+      const on = state(1, 2, 3, 4);
+      expect(activeCheatsUnder(controls[1], controls, on).map(({ control }) => control.id)).toEqual([4]);
+      expect(activeCheatsUnder(controls[0], controls, on).map(({ control }) => control.id)).toEqual([2, 4]);
+      // Switched off by itself, it leaves nothing running that was started for it.
+      const released = (change: { chosen?: number[]; off: number[] }, after: Map<number, boolean | null>, listed = controls) =>
+        unusedActiveScripts(listed, after, { chosen: new Set(change.chosen ?? []), switchedOff: new Set(change.off) });
+      expect(released({ off: [4] }, state(1, 2, 3))).toEqual([2, 1, 3]);
+      expect(released({ off: [4], chosen: [2] }, state(1, 2, 3))).toEqual([3]);
+      // Another cheat of that script's, filed elsewhere and on, still needs it.
+      const two = [...controls, flag(5, 2, "Other")];
+      expect(released({ off: [4] }, new Map([...state(1, 2, 3), [5, true]]), two)).toEqual([3]);
+    });
+
+    it("is offered without that script where two records answer to the script's ID", () => {
+      // Remembered on before the script was read as its owner, it has to stay
+      // a row that can be switched off.
+      const safe = (ambiguous: number[]) => safeActionableControls(inspection(controls, ambiguous));
+      expect(safe([]).map((control) => control.id)).toEqual([1, 2, 3, 4]);
+      expect(safe([2]).map((control) => control.id)).toEqual([1, 3, 4]);
+      expect(inactiveAncestorControls(controls[3], safe([2]), state()).map((control) => control.id)).toEqual([3]);
+    });
   });
 
   it("gives a started script the one value of a list only until its toggle is used", () => {

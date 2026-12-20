@@ -289,14 +289,21 @@ def test_a_flag_nothing_tests_is_not_proven(tmp_path: Path):
 
 # What startup does with what a profile already holds.
 
-def _plan(inspection, remembered=(), configured=()) -> list[tuple[int, str, str]]:
-    profile = GameProfile(
+def _profile(inspection, remembered=(), configured=()) -> GameProfile:
+    return GameProfile(
         app_id=1, name="Game", is_shortcut=False, table_sha256=inspection.sha256, target_process="game.exe",
         execution_consent_sha256=inspection.sha256, autoload_enabled=True,
         remembered=list(remembered), configured_values=list(configured),
     )
-    return [(action.record_id, action.kind, action.value) for action in effective_startup_plan(profile, inspection)
-            if action.record_id == 2]
+
+
+def _steps(inspection, remembered=(), configured=()) -> list[tuple[int, str, str]]:
+    return [(action.record_id, action.kind, action.value)
+            for action in effective_startup_plan(_profile(inspection, remembered, configured), inspection)]
+
+
+def _plan(inspection, remembered=(), configured=()) -> list[tuple[int, str, str]]:
+    return [step for step in _steps(inspection, remembered, configured) if step[0] == 2]
 
 
 def test_a_value_typed_while_a_flag_had_a_field_still_means_what_it_did(tmp_path: Path):
@@ -312,6 +319,40 @@ def test_a_value_typed_while_a_flag_had_a_field_still_means_what_it_did(tmp_path
     assert not any(kind == "value" and value == "1" for _, kind, value in off)
     # Switched off and typed off agree.
     assert (2, "value", "0") in _plan(inspection, [running, StartupPreference(2, False, None)], [ConfiguredValue(2, "0")])
+
+
+@pytest.mark.parametrize("read_back", [None, "0", "00000000", "0.0", "-0"])
+def test_a_cheat_frozen_off_stays_off_however_cheat_engine_wrote_the_number_back(tmp_path: Path, read_back: str | None):
+    """What was remembered beside the freeze is a read-back in the record's own notation, not what was typed."""
+    inspection = _inspect(tmp_path, _script(1, GATED, GATED_RECORDS))
+    running, typed = StartupPreference(1, True, None), [ConfiguredValue(2, "0")]
+    assert _plan(inspection, [running, StartupPreference(2, True, read_back)], typed) == [(2, "value", "0"), (2, "active", "1")]
+    # Its toggle used since, in whichever spelling.
+    for on in ("1", "00000001", "1.0"):
+        assert _plan(inspection, [running, StartupPreference(2, True, on)], typed) == [(2, "value", "1"), (2, "active", "1")]
+    # Typed at its on value there is nothing frozen off, and the key is what is written.
+    assert (2, "value", "1") in _plan(inspection, [running, StartupPreference(2, True, "00000001")], [ConfiguredValue(2, "01")])
+    # Typed off in another spelling and toggled off since, the two still agree.
+    assert _plan(inspection, [running, StartupPreference(2, False, None)], [ConfiguredValue(2, "0.0")])[0] == (2, "value", "0.0")
+
+
+def test_a_number_frozen_at_a_borrowed_lists_other_key_stays_at_it(tmp_path: Path):
+    swapped = "<DropDownList{}>1:Disabled\n0:Enabled</DropDownList>"
+    for mark, kept in (("", "01"), (' ReadOnly="1"', None)):
+        inspection = _inspect(tmp_path, _group(9, "List", swapped.format(mark)), _link(2, "Cheat", "List"))
+        plan = lambda value, typed: _plan(inspection, [StartupPreference(2, True, value)], [ConfiguredValue(2, typed)])
+        assert plan("00000001", "1") == [(2, "value", "1"), (2, "active", "1")]
+        assert plan("00000000", "1") == [(2, "value", "0"), (2, "active", "1")]
+        # A read-only list takes the keys it declares and no other spelling of them.
+        assert plan("00000001", "01") == [(2, "value", kept or "0"), (2, "active", "1")]
+
+
+def test_two_numbers_are_the_same_only_where_nothing_but_padding_differs():
+    same = session_protocol.same_written_value
+    assert same("1", "00000001") and same(" 1 ", "1.000") and same("-0", "0") and same("1.50", "01.5") and same("??", "??")
+    assert not same("1", "10") and not same("-1", "1") and not same("0", "??") and not same("1.5", "15")
+    # Two 64-bit numbers one apart are one number as a double.
+    assert not same("9007199254740993", "9007199254740992")
 
 
 def test_the_one_value_of_a_list_is_no_setting_once_its_toggle_is_used(tmp_path: Path):
@@ -636,6 +677,127 @@ def test_two_records_of_one_flag_that_disagree_leave_it_alone(tmp_path: Path):
     swapped = _entry(3, "Other way", address="bFlag", more="<DropDownList>1:Disabled\n0:Enabled</DropDownList>")
     assert safe(flag + swapped) == {2: False, 3: False}
     assert safe(flag + _entry(3, "Wider", address="bFlag", kind="8 Bytes", more=ON_OFF)) == {2: False, 3: False}
+
+
+# One flag two records of a table stand at.
+
+def _bit(record_id: int, bit: int, count: int = 1, address: str = "bFlag") -> str:
+    return _entry(record_id, f"Bit {bit}", address=address, kind="Binary",
+                  more=f"{ON_OFF}<BitStart>{bit}</BitStart><BitLength>{count}</BitLength>")
+
+
+def _left_on(inspection, remembered) -> tuple[int, ...]:
+    return startup_left_on(_profile(inspection, remembered), inspection)
+
+
+@pytest.mark.parametrize("order", [(2, 3), (3, 2)])
+@pytest.mark.parametrize("detached", [False, True])
+def test_a_flag_chosen_at_one_record_is_not_switched_off_at_another(tmp_path: Path, order: tuple[int, int], detached: bool):
+    entries = [_entry(one, f"Cheat {one}", address="bFlag" if one == 2 else "BFLAG", more=ON_OFF) for one in order]
+    inspection = _inspect(
+        tmp_path, _script(1, _narrow("dd 1"), "" if detached else "".join(entries)), *(entries if detached else ()))
+    script = StartupPreference(1, True, None)
+    for chosen, other in ((2, 3), (3, 2)):
+        picked = [script, StartupPreference(chosen, True, "1")]
+        assert _steps(inspection, picked) == [(1, "active", "1"), (chosen, "value", "1"), (chosen, "active", "1")]
+        assert _left_on(inspection, picked) == ()
+        # Nor at one remembered off, or given a number, while it had a toggle of its own.
+        off = _steps(inspection, [*picked, StartupPreference(other, False, "0")])
+        assert (other, "value", "0") not in off and (chosen, "value", "1") in off
+        typed = _steps(inspection, [*picked, StartupPreference(other, None, "0")], [ConfiguredValue(other, "0")])
+        assert not any(record_id == other for record_id, _, _ in typed)
+    # Chosen at neither, it is one flag: written off once, through the first of them.
+    assert _steps(inspection, [script]) == [(1, "active", "1"), (order[0], "value", "0")]
+
+
+def test_two_bits_of_one_number_are_two_flags(tmp_path: Path):
+    script, running = _narrow("dd 3"), StartupPreference(1, True, None)
+    storage = lambda *entries: {one.id: one.storage for one in _inspect(tmp_path, _script(1, script, "".join(entries))).controls if one.id != 1}
+    assert storage(_bit(2, 0), _bit(3, 1)) == {2: None, 3: None}
+    assert storage(_bit(2, 0), _bit(3, 1), _bit(4, 1)) == {2: None, 3: ("bflag", 1, 1), 4: ("bflag", 1, 1)}
+    whole = _entry(5, "Both", address="bFlag", kind="Byte")
+    assert storage(_bit(2, 0), _bit(3, 9), whole) == {2: ("bflag", 0, 0), 3: None, 5: ("bflag", 0, 7)}
+    # Behind the symbol, in hexadecimal, and where the type does not say how much.
+    assert storage(_bit(2, 1, address="bFlag+10"), _entry(3, "Same", address="bFlag + 10", kind="Byte")) == {
+        2: ("bflag", 129, 129), 3: ("bflag", 128, 135)}
+    unknown = storage(_bit(2, 9), _entry(3, "Text", address="bFlag", kind="String"))
+    assert unknown[2] == ("bflag", 9, 9) and unknown[3][:2] == ("bflag", 0)
+    # A pointer's own place is not where the record stands.
+    pointed = _entry(3, "Pointed", address="bFlag", more="<Offsets><Offset>0</Offset></Offsets>")
+    assert storage(_bit(2, 0), pointed) == {2: None, 3: None}
+
+    inspection = _inspect(tmp_path, _script(1, script, _bit(2, 0) + _bit(3, 1) + _bit(4, 1)))
+    assert {one.id for one in inspection.controls if one.switch_off_is_safe} == {2, 3, 4}
+    assert _steps(inspection, [running, StartupPreference(4, True, "1")]) == [
+        (1, "active", "1"), (2, "value", "0"), (4, "value", "1"), (4, "active", "1")]
+    assert inspection.as_dict()["controls"][2]["storage"] == ["bflag", 1, 1]
+
+
+def test_a_flag_written_off_at_one_record_is_not_left_on_at_another(tmp_path: Path):
+    flag = _entry(2, "Cheat", address="bFlag", more=ON_OFF)
+    # Its other record is inside a script this startup leaves off, so it is never created.
+    inspection = _inspect(tmp_path, _script(1, _narrow("dd 1"), flag), _script(8, "[ENABLE]\nnop\n[DISABLE]", flag.replace("<ID>2<", "<ID>3<")))
+    running = [StartupPreference(1, True, None)]
+    assert _steps(inspection, running) == [(1, "active", "1"), (2, "value", "0")] and _left_on(inspection, running) == ()
+    # Where neither is written it is one cheat left on, and is named once.
+    risky = _narrow("dd 1").replace("jmp hookRet", "jmp [bFlag]")
+    inspection = _inspect(tmp_path, _script(1, risky, flag + flag.replace("<ID>2<", "<ID>3<")))
+    assert _steps(inspection, running) == [(1, "active", "1")] and _left_on(inspection, running) == (2,)
+
+
+# A flag the table files outside the script that allocates it.
+
+def test_choosing_a_flag_starts_the_script_that_allocates_it(tmp_path: Path):
+    flag = _entry(2, "Cheat", address="bFlag", more=ON_OFF)
+    beside = _entry(4, "Another", address="bOther", more=ON_OFF)
+    script = _narrow("dd 1").replace("[DISABLE]", "bOther:\ndd 0\n[DISABLE]")
+    chosen = [StartupPreference(2, True, "1")]
+    on = [(2, "value", "1"), (2, "active", "1")]
+
+    def plan(*entries: str, remembered=chosen):
+        return _steps(_inspect(tmp_path, *entries), remembered)
+
+    assert plan(flag, _script(1, script)) == [(1, "active", "1"), *on]
+    # Already chosen, or switched off while its flag was left on.
+    for active in (True, False):
+        assert plan(flag, _script(1, script), remembered=[StartupPreference(1, active, None), *chosen]) == [(1, "active", "1"), *on]
+    # With the scripts around it, and with whatever the flag itself is filed in.
+    empty = "[ENABLE]\nnop\n[DISABLE]"
+    assert plan(flag, _script(7, empty, _script(1, script))) == [(7, "active", "1"), (1, "active", "1"), *on]
+    both = plan(_script(8, empty, flag), _script(7, empty, _script(1, script)))
+    assert both[-2:] == on and sorted(both[:-2]) == [(1, "active", "1"), (7, "active", "1"), (8, "active", "1")]
+    assert both.index((7, "active", "1")) < both.index((1, "active", "1"))
+    # Not for one left off or only given a number, nor for a sibling of the flag.
+    assert plan(flag, _script(1, script), remembered=[StartupPreference(2, False, "0")]) == [(2, "active", "0")]
+    assert plan(flag, beside, _script(1, script)) == [(1, "active", "1"), *on]
+    # Two scripts of the one name are a question this does not answer.
+    assert plan(flag, _script(1, script), _script(3, script)) == on
+
+
+def test_the_script_started_for_a_flag_proves_nothing_by_itself(tmp_path: Path):
+    inspection = _inspect(tmp_path, _entry(2, "Cheat", address="bFlag", more=ON_OFF), _script(1, _narrow("dd 1")))
+    actions = effective_startup_plan(_profile(inspection, [StartupPreference(2, True, "1")]), inspection)
+    assert [(action.record_id, action.proof) for action in actions if action.kind == "active"] == [(1, False), (2, True)]
+
+
+def test_a_flag_whose_script_cannot_be_switched_on_still_starts_as_before(tmp_path: Path):
+    """Two records answer to its script's ID: refusing would hold every startup on a row nobody can reach."""
+    inspection = _inspect(
+        tmp_path, _entry(2, "Cheat", address="bFlag", more=ON_OFF), _script(1, _narrow("dd 1")), _entry(1, "Same ID"))
+    assert _steps(inspection, [StartupPreference(2, True, "1")]) == [(2, "value", "1"), (2, "active", "1")]
+    # A script around a record that cannot be addressed is still refused.
+    inside = _inspect(tmp_path, _script(1, _narrow("dd 1"), _entry(2, "Cheat", address="bFlag", more=ON_OFF)), _entry(1, "Same ID"))
+    with pytest.raises(ValueError, match="MemoryRecord 2 needs enclosing script 1, which is ambiguous"):
+        _steps(inside, [StartupPreference(2, True, "1")])
+
+
+def test_a_stop_writes_no_flag_whose_script_it_reaches_first(tmp_path: Path):
+    flag, empty = _entry(2, "Cheat", address="bFlag", more=ON_OFF), "[ENABLE]\nnop\n[DISABLE]"
+    keys = lambda *entries: dict(switch_off_values(_inspect(tmp_path, *entries)))
+    assert keys(flag, _script(1, _narrow("dd 1"))) == keys(_script(1, _narrow("dd 1"), flag)) == {2: "0"}
+    # Deeper than its flag, the script goes first and takes the address with it.
+    assert keys(flag, _script(7, empty, _script(1, _narrow("dd 1")))) == {}
+    assert keys(_script(8, empty, flag), _script(7, empty, _script(1, _narrow("dd 1")))) == {2: "0"}
 
 
 @pytest.mark.parametrize("declared", ["1", "#1", "01", "00000001", "0x1", "(int)1"])

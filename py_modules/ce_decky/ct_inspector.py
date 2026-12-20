@@ -241,6 +241,15 @@ class TableControl:
     # record encloses which - the scripts a cheat needs switched on, the flags a
     # script brings with it - is taken from this one.
     structure: tuple[str, ...] = ()
+    # The memory this record stands in, as the symbol its address is computed
+    # from and the first and last bit it reads and writes from there, where
+    # another record of the table stands in some of the same. A table lists one
+    # flag twice as readily as it packs eight into a byte, and whatever writes a
+    # record nobody asked about has to know which: through the one it would
+    # switch off the cheat just chosen at the other, and beside the other it
+    # would not. Unset is a record with its memory to itself, or one this could
+    # not place.
+    storage: tuple[str, int, int] | None = None
 
     def as_dict(self) -> dict[str, object]:
         # Not `asdict`, which copies every entry of a list thousands of records
@@ -250,6 +259,7 @@ class TableControl:
         value.pop("dropdown_linked", None)
         value["path"] = list(self.path)
         value["structure"] = list(self.structure)
+        value["storage"] = None if self.storage is None else list(self.storage)
         value["dropdown_values"] = [list(item) for item in self.dropdown_values]
         return value
 
@@ -577,6 +587,7 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
     controls = _with_defaults_as_their_keys(controls, records, script_facts)
     controls = _with_only_writes_that_fit(controls, records, script_facts)
     controls = _with_hooks_that_skip_the_cheat(controls, records, script_facts, lua_texts)
+    controls = _with_shared_storage(controls, records)
 
     id_counts: dict[int, int] = {}
     unsupported_ids = 0
@@ -769,7 +780,8 @@ def _walk_entry(
         name=_plain_name(_child_text(element, "Description")),
         linked_to=_plain_name(_child_text(element, "DropDownListLink")) or None,
         symbol=symbol_at(address) if offsets is None or not len(offsets) else None,
-        **_bits_of(element, variable_type),
+        place=_place_at(address) if offsets is None or not len(offsets) else None,
+        bits=_bits_of(element, variable_type),
     )
     if records is not None:
         records.append(facts)
@@ -1093,6 +1105,9 @@ def _other_key(dropdown: tuple[tuple[str, str], ...], on: str | None) -> str | N
     return None if on is None else next((value for value, _ in dropdown if value != on), None)
 
 
+# Behind every address a record may name, for one whose type does not say how
+# much it holds.
+MAX_STORAGE_BIT = 1 << 40
 # How many bytes a record of each plain number type reads and writes.
 _NUMBER_BYTES = {"byte": 1, "2 bytes": 2, "4 bytes": 4, "8 bytes": 8, "float": 4, "double": 8}
 _STATED_KEY_RE = re.compile(r"(?<![\w.])(\d+)\s*[=:]")
@@ -1122,24 +1137,34 @@ class RecordFacts:
     linked_to: str | None
     # The one symbol this record's address is, where it is nothing more.
     symbol: str | None
-    # How many bytes from that address a write to this record may change, or
-    # `None` where its type does not say.
-    reaches: int | None = None
-    # For a `Binary` record of one bit, which one it is.
-    bit: int | None = None
+    # The symbol its address starts at and how many bytes behind it, where the
+    # address is that and nothing more.
+    place: tuple[str, int] | None = None
+    # The first bit from its address this record is, and how many, or `None`
+    # where its type does not say.
+    bits: tuple[int, int] | None = None
+
+    @property
+    def reaches(self) -> int | None:
+        """How many bytes from that address a write to this record may change."""
+        return None if self.bits is None else max(1, (sum(self.bits) + 7) // 8)
+
+    @property
+    def bit(self) -> int | None:
+        """For a `Binary` record of one bit, which one it is."""
+        return self.bits[0] if self.bits is not None and self.bits[1] == 1 else None
 
 
-def _bits_of(element: ET.Element, variable_type: str | None) -> dict[str, int | None]:
-    """What `RecordFacts` holds about the memory this record stands for."""
+def _bits_of(element: ET.Element, variable_type: str | None) -> tuple[int, int] | None:
+    """The first bit this record is and how many, or `None` where its type does not say."""
     kind = (variable_type or "").casefold()
     if kind != "binary":
-        return {"reaches": _NUMBER_BYTES.get(kind)}
+        return (0, 8 * _NUMBER_BYTES[kind]) if kind in _NUMBER_BYTES else None
     first, length = ((_child_text(element, name) or "").strip() for name in ("BitStart", "BitLength"))
     if not re.fullmatch(r"[0-9]{0,3}", first) or not re.fullmatch(r"[0-9]{1,3}", length):
-        return {"reaches": None}
+        return None
     # Nothing written is bit 0, which is what Cheat Engine starts a record at.
-    start = int(first or 0)
-    return {"reaches": max(1, (start + int(length) + 7) // 8), "bit": start if int(length) == 1 else None}
+    return int(first or 0), int(length)
 
 
 def _plain_name(text: str | None) -> str:
@@ -1152,6 +1177,41 @@ def symbol_at(address: str) -> str | None:
     """The symbol this address is, casefolded, or `None` where it is more than one name."""
     name = address.strip().strip('"').strip()
     return name.casefold() if re.fullmatch(r"[A-Za-z_]\w*", name) else None
+
+
+def _place_at(address: str) -> tuple[str, int] | None:
+    """The symbol this address starts at, casefolded, and how many bytes behind it, or `None` for any other."""
+    found = re.fullmatch(r'"?\s*([A-Za-z_]\w*)\s*"?\s*(?:\+\s*([0-9A-Fa-f]{1,8})\s*"?)?', address.strip())
+    return (found.group(1).casefold(), int(found.group(2) or "0", 16)) if found else None
+
+
+def _with_shared_storage(controls: list[TableControl], records: list[RecordFacts]) -> list[TableControl]:
+    """Say where each record stands whose memory another record of the table stands in as well.
+
+    Compared by bits from one symbol, so two records of one flag share it and
+    two bits of one byte do not. A type that does not say how much it holds is
+    taken to hold everything behind its address, which is the side that leaves
+    something unwritten.
+    """
+    placed: dict[str, list[tuple[int, int, int]]] = {}
+    for index, (control, facts) in enumerate(zip(controls, records)):
+        if control.id is None or control.kind not in {"value", "dropdown"} or facts.place is None:
+            continue
+        name, offset = facts.place
+        first, count = facts.bits or (0, 0)
+        first += offset * 8
+        placed.setdefault(name, []).append((first, first + count - 1 if count else MAX_STORAGE_BIT, index))
+    shared: dict[int, tuple[str, int, int]] = {}
+    for name, spans in placed.items():
+        # In order of where they start, so whatever a record reaches back into
+        # reaches the one that has come furthest so far.
+        furthest = (-1, -1, -1)
+        for span in sorted(spans):
+            if span[0] <= furthest[1]:
+                for first, last, index in (furthest, span):
+                    shared[index] = (name, first, last)
+            furthest = max(furthest, span, key=lambda one: one[1])
+    return [replace(control, storage=shared[index]) if index in shared else control for index, control in enumerate(controls)]
 
 
 def _with_linked_lists(

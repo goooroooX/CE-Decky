@@ -90,7 +90,7 @@ import { canAutoImportLocalMember, forgetAllRejectedArtifacts } from "./tableImp
 import { isDeckyFilePickerCancellation } from "./deckyFilePicker";
 import { DIFFERENT_BUILD_EXPLANATION, type RefusedActivation, EVERY_PATTERN_FOUND, NO_PATTERNS_SCANNED, MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControlsPartial, sendRuntimeCommandAndWait } from "./runtimeClient";
 import { aggregateTableHolders, tableHolderIds, tableOwnerNames } from "./tableHolders";
-import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, scriptsToWaitFor, sameWrittenValue, soleListedValue, switchDisagreement, switchesStillTyped, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
+import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, scriptsToWaitFor, scriptToGoOffBefore, sameWrittenValue, soleListedValue, switchDisagreement, switchesStillTyped, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
 import { HomePanel } from "./components/HomePanel";
 import { PLUGIN_DIALOG_CLASS, focusFirstEnabled } from "./components/PanelDensity";
 import { showActionFailure, showCheatsNotSwitchedOn } from "./modals/ActionFailureModal";
@@ -3478,6 +3478,7 @@ function Content() {
             switch_values: switchValuesFor(control),
             structure: control.structure,
             label: controlRowLabel(control),
+            ...scriptToGoOffBefore(control, controls),
           },
           ...under.map(({ control: child, keepsOnKey }) => ({
             record_id: child.id,
@@ -3486,6 +3487,7 @@ function Content() {
             switch_values: keepsOnKey ? undefined : switchValuesFor(child),
             structure: child.structure,
             label: controlRowLabel(child),
+            ...scriptToGoOffBefore(child, controls),
           })),
           ...releasedRows,
         ];
@@ -3616,9 +3618,12 @@ function Content() {
     const controls = safeActionableControls(currentInspection);
     // A parent script can destroy the child MemoryRecords it created. Query and
     // disable leaves before their enclosing scripts so every command still has
-    // a live target when the bridge processes it.
+    // a live target when the bridge processes it. Every script goes after every
+    // other record, because a flag may stand outside the script that allocates
+    // it, however deep that script sits.
     const recordIds = [...controls]
-      .sort((left, right) => right.structure.length - left.structure.length)
+      .sort((left, right) => Number(left.kind === "script") - Number(right.kind === "script")
+        || right.structure.length - left.structure.length)
       .flatMap((control) => control.id === null ? [] : [control.id]);
     void runAction(async () => {
       dropLiveSnapshot();

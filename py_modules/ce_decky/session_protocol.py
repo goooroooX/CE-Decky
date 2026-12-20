@@ -1710,12 +1710,55 @@ def _enclosing_script_ids(control, controls: dict[int, object]) -> list[int]:
     return found
 
 
-def _with_enclosing_scripts(
+def _detached_owner_id(control: object, controls: dict[int, object]) -> int | None:
+    """The script that allocates this record's address, where the table files the record outside it."""
+    owner_id = getattr(control, "owner_script_id", None)
+    owner = controls.get(owner_id)
+    if owner is None or getattr(control, "kind", None) == "script" or getattr(owner, "kind", None) != "script":
+        return None
+    place = tuple(owner.structure)
+    return None if tuple(control.structure)[:len(place)] == place else owner_id
+
+
+def _needed_script_ids(control: object, controls: dict[int, object], ambiguous: set[int]) -> list[int]:
+    """Every script that has to run for this record to exist and for its address to resolve, each after what it needs.
+
+    Two dependencies and not one. The scripts around a record create it, and
+    the script that allocates its address makes that address one, and a table
+    files a flag beside its script or inside another as readily as under it.
+    A script stands at no address, so the owner itself needs only the scripts
+    around it, and nothing here can lead back to where it started. An owner
+    whose ID two records answer to is not one this can switch on, and is left
+    out rather than refused (`_with_needed_scripts`).
+    """
+    owner_id = _detached_owner_id(control, controls)
+    owner = [] if owner_id is None or owner_id in ambiguous else [*_enclosing_script_ids(controls[owner_id], controls), owner_id]
+    return list(dict.fromkeys([*owner, *_enclosing_script_ids(control, controls)]))
+
+
+def _with_needed_scripts(
     preferences: list[StartupPreference],
     controls: dict[int, object],
     ambiguous: set[int],
 ) -> list[StartupPreference]:
-    """Switch on the scripts that create every record this selection switches on."""
+    """Switch on the scripts every record this selection switches on needs.
+
+    Only for a record it switches on. A value or an off key on a flag of a
+    script nobody asked for is no reason to start that script.
+
+    Review note (static review 2026-12-20, F13): the review asked that a flag
+    whose owner cannot be resolved be refused before anything is written. Not
+    followed, decided by the agent in that round for the maintainer to confirm.
+    Where two scripts place the name, nothing says which of them, or whether
+    either, gives the address: a third script or the table's Lua may. Where the
+    owner is one script whose ID another record of the table shares, it cannot
+    be switched on by ID at all, and a cheat remembered on before 0.9.40 would
+    then refuse every startup of its game from a row Configure cheats does not
+    draw, which no user could answer. In both no script is started for the
+    owner, the flag goes as it did before 0.9.40, and Cheat Engine's own answer
+    stands. An enclosing script that cannot be addressed is still refused: a
+    record under one is never drawn, so it cannot have been chosen.
+    """
     by_id = {item.record_id: item for item in preferences}
     for preference in preferences:
         if preference.active is not True:
@@ -1723,7 +1766,7 @@ def _with_enclosing_scripts(
         control = controls.get(preference.record_id)
         if control is None:
             continue
-        for ancestor_id in _enclosing_script_ids(control, controls):
+        for ancestor_id in _needed_script_ids(control, controls, ambiguous):
             if ancestor_id in ambiguous:
                 # The record cannot be created without this script, and the
                 # script cannot be addressed: two MemoryRecords in this exact
@@ -1834,12 +1877,49 @@ def _held_off_switch_preferences(
     everything else, which is what bounds a script with thousands of flags under
     it; no table in the sampled corpus carries a tenth of that.
     """
-    held: dict[int, StartupPreference] = {}
+    return [
+        StartupPreference(record_id=record_id, active=None, value=_switch_off_value(control))
+        for record_id, control in _settled_defaults(preferences, controls, ambiguous)[0].items()
+    ]
+
+
+def _settled_defaults(
+    preferences: list[StartupPreference], controls: dict[int, object], ambiguous: set[int],
+) -> tuple[dict[int, object], dict[int, object]]:
+    """The switches a script brings on that startup writes off, and the ones it leaves on.
+
+    One flag a table lists twice is one flag: it is written through one of its
+    records, and it is not left on because another of them was not written.
+    """
+    held: dict[int, object] = {}
+    left: dict[int, object] = {}
     for record_id, control in _script_default_switches(preferences, controls, ambiguous).items():
-        off = _switch_off_value(control)
-        if off is not None and _materializes(control, controls, preferences):
-            held[record_id] = StartupPreference(record_id=record_id, active=None, value=off)
-    return list(held.values())
+        writes = _switch_off_value(control) is not None and _materializes(control, controls, preferences)
+        kept = held if writes else left
+        # Only a record placed beside another can be one already kept, which
+        # keeps a script with thousands of flags from comparing every pair.
+        if _storage(control) is None or not any(_storage(other) == _storage(control) for other in kept.values()):
+            kept[record_id] = control
+    return held, {
+        record_id: control for record_id, control in left.items()
+        if _storage(control) is None or not any(_holds_all_of(other, control) for other in held.values())
+    }
+
+
+def _storage(control: object) -> tuple[str, int, int] | None:
+    return getattr(control, "storage", None)
+
+
+def _shares_storage(one: object, other: object) -> bool:
+    """Whether these two records read and write some of the same memory."""
+    first, second = _storage(one), _storage(other)
+    return (first is not None and second is not None and first[0] == second[0]
+            and first[1] <= second[2] and second[1] <= first[2])
+
+
+def _holds_all_of(one: object, other: object) -> bool:
+    """Whether what is written at the first of these records is all the second one reads."""
+    return _shares_storage(one, other) and one.storage[1] <= other.storage[1] and other.storage[2] <= one.storage[2]
 
 
 def _materializes(control: object, controls: dict[int, object], preferences: list[StartupPreference]) -> bool:
@@ -1868,8 +1948,11 @@ def _script_default_switches(
     and the ones left on, so the two cannot disagree about which is which.
 
     Named means this plan does something to the switch: switches it on, or
-    writes it a value. A switch remembered off with no key, which is what one
-    that went off with its script is remembered as, is named and does nothing:
+    writes it a value, through its own record or through another that stands in
+    the same memory. A table lists one flag twice, and writing it off at the
+    second switches off what was chosen at the first. A switch remembered off
+    with no key, which is what one that went off with its script is remembered
+    as, is named and does nothing:
     making the record inactive releases a freeze and leaves the script's own
     on value in the game. Skipping it for being named switched the cheat the
     user had switched off back on whenever another cheat started its script.
@@ -1882,6 +1965,7 @@ def _script_default_switches(
         preference.record_id for preference in preferences
         if preference.active is True or preference.value is not None
     }
+    settled = [controls[record_id] for record_id in named if _storage(controls.get(record_id)) is not None]
     switched_on = [
         control
         for preference in preferences
@@ -1910,6 +1994,8 @@ def _script_default_switches(
                 continue
             if _switch_off_key(control) is None or getattr(control, "declared_default", None) != control.switch_on_value:
                 continue
+            if any(_shares_storage(control, other) for other in settled):
+                continue
             found[record_id] = control
     return found
 
@@ -1926,12 +2012,7 @@ def startup_left_on(profile: GameProfile, inspection: TableInspection) -> tuple[
     expanded, controls, ambiguous = _startup_expansion(
         _effective_startup_preferences(profile), inspection, _startup_configured(profile), _startup_chosen(profile),
     )
-    return tuple(sorted(
-        record_id
-        for record_id, control in _script_default_switches(expanded, controls, ambiguous).items()
-        if getattr(control, "switch_off_is_safe", False) is not True
-        or not _materializes(control, controls, expanded)
-    ))
+    return tuple(sorted(_settled_defaults(expanded, controls, ambiguous)[1]))
 
 
 def switch_off_values(inspection: TableInspection) -> tuple[tuple[int, str], ...]:
@@ -1963,6 +2044,11 @@ def switch_off_values(inspection: TableInspection) -> tuple[tuple[int, str], ...
     nesting left that switch at its on value after a stop that reported
     success.
 
+    Nor one whose script the stop reaches first. It goes deepest first, so a
+    flag filed shallower than the script that allocates it outlives its own
+    address, and a write there can only fail and leave a game that was put back
+    reported as one to restart. That script's `[DISABLE]` is what puts it down.
+
     Bounded, and the bound drops the rest rather than refusing the session: what
     a record past it loses is the write after the release, which is what every
     record got before this existed.
@@ -1972,9 +2058,11 @@ def switch_off_values(inspection: TableInspection) -> tuple[tuple[int, str], ...
     a flag whose off write was not proven safe is never written by either.
     """
     seen: dict[int, int] = {}
+    by_id: dict[int, object] = {}
     for control in inspection.controls:
         if control.id is not None:
             seen[control.id] = seen.get(control.id, 0) + 1
+            by_id.setdefault(control.id, control)
     found: dict[int, str] = {}
     order: list[tuple[bool, bool, int]] = []
     for control in inspection.controls:
@@ -1984,6 +2072,9 @@ def switch_off_values(inspection: TableInspection) -> tuple[tuple[int, str], ...
         if control.group_header or control.has_assembler_script:
             continue
         if control.script_owned and control.switch_off_is_safe is not True:
+            continue
+        owner = by_id.get(_detached_owner_id(control, by_id))
+        if owner is not None and len(owner.structure) > len(control.structure):
             continue
         off = _switch_off_key(control)
         if off is not None:
@@ -2075,7 +2166,7 @@ def _startup_expansion(
         if not getattr(controls.get(preference.record_id), "attach_only", False)
     ]
     expanded = _without_orphan_off_preferences(
-        _without_values_nothing_reads(_with_enclosing_scripts(kept, controls, ambiguous), controls, configured or {}),
+        _without_values_nothing_reads(_with_needed_scripts(kept, controls, ambiguous), controls, configured or {}),
         controls,
     )
     expanded = [
@@ -2085,7 +2176,51 @@ def _startup_expansion(
         ))
         for preference in expanded
     ]
-    return expanded, controls, ambiguous
+    return _without_writes_under_what_is_on(expanded, controls), controls, ambiguous
+
+
+def _without_writes_under_what_is_on(
+    preferences: list[StartupPreference], controls: dict[int, object],
+) -> list[StartupPreference]:
+    """Drop the value of each record left off whose memory a record switched on holds.
+
+    Cheat Engine freezes what is switched on, so a number written once through
+    another record of the same flag either comes straight back or, for the
+    moment between, switches off the cheat that was chosen. It is the off key
+    of a record remembered off beside the one chosen since, or a number typed
+    for it, and both stay in the profile.
+    """
+    on = [
+        controls[item.record_id] for item in preferences
+        if item.active is True and _storage(controls.get(item.record_id)) is not None
+    ]
+    kept: list[StartupPreference] = []
+    for preference in preferences:
+        control = controls.get(preference.record_id)
+        if preference.active is True or preference.value is None or not any(_shares_storage(control, other) for other in on):
+            kept.append(preference)
+        elif preference.active is not None:
+            kept.append(replace(preference, value=None))
+    return kept
+
+
+def same_written_value(left: str, right: str) -> bool:
+    """Whether two spellings are one number, as the panel compares them (`sameWrittenValue`).
+
+    Cheat Engine answers in the record's own notation, so the `0` typed for a
+    record reads back `00000000` or `0.0`. Compared as text with the padding
+    dropped rather than through a number, which would call two different 64-bit
+    values the same.
+    """
+    def plain(text: str) -> str:
+        text = text.strip()
+        digits = re.fullmatch(r"(-?)0*([0-9]+?)(?:\.([0-9]*?)0*)?", text)
+        if digits is None:
+            return text
+        number = digits.group(2) + (f".{digits.group(3)}" if digits.group(3) else "")
+        return number if number == "0" else digits.group(1) + number
+
+    return plain(left) == plain(right)
 
 
 def _startup_value(
@@ -2101,7 +2236,9 @@ def _startup_value(
     Except a switch that was a field until 0.9.40 and was frozen at a number
     typed there: freezing a flag at `0` is how such a cheat was kept off. That
     stands until its toggle is used, which leaves the on key in `chosen` and
-    decides from then on, over the number still typed in the profile.
+    decides from then on, over the number still typed in the profile. What was
+    remembered beside such a freeze is what Cheat Engine read back, in the
+    record's own notation, so the two are compared as the numbers they are.
 
     A value outside a read-only list was stored before this list was read as
     read-only, when any value could be typed into it, and is never written.
@@ -2114,7 +2251,8 @@ def _startup_value(
         if on := getattr(control, "switch_on_value", None):
             frozen_at_a_typed_number = (
                 getattr(control, "switch_source", None) not in (None, "list")
-                and typed is not None and chosen in (None, typed) and not outside_read_only_list(control, typed)
+                and typed is not None and (chosen is None or same_written_value(chosen, typed))
+                and not same_written_value(typed, on) and not outside_read_only_list(control, typed)
             )
             return typed if frozen_at_a_typed_number else on
     value = preference.value
@@ -2188,10 +2326,13 @@ def _without_values_nothing_reads(
             continue
         enclosing = _enclosing_script_ids(control, controls)
         running = bool(enclosing) and all(script_id in on for script_id in enclosing)
+        off = _switch_off_key(control)
         off_key = (
-            preference.value is not None and preference.value == _switch_off_key(control)
+            preference.value is not None and off is not None and same_written_value(preference.value, off)
             and not _kept_as_a_number(control, preference)
         )
+        if off_key:
+            preference = replace(preference, value=off)
         if preference.active is not True and not off_key:
             typed = _typed_for_startup(control, preference, configured.get(preference.record_id))
             if running and typed is not None:
@@ -2258,7 +2399,7 @@ def _typed_for_startup(control: object, preference: StartupPreference, typed: st
         return typed if preference.active is None or _sole_listed_value(control) is None else None
     if getattr(control, "switch_source", None) == "list":
         return None
-    return typed if preference.active is None or typed == off else None
+    return typed if preference.active is None or typed is not None and same_written_value(typed, off) else None
 
 
 def _startup_actions(
@@ -2294,16 +2435,16 @@ def _startup_actions(
     kind_rank = {"value": 0, "active": 1}
     actions.sort(key=lambda item: (len(item.path), tuple(part.casefold() for part in item.path), item.structure, kind_rank[item.kind], item.record_id))
     actions = _after_detached_owners(actions, controls)
-    # An activation with another activation of this plan nested inside it is the
-    # enclosing script that cheat needs, not the cheat: switching it on proves
-    # nothing on its own. What is left is what a successful startup may prove.
+    # An activation with another activation of this plan nested inside it, or on
+    # a flag it allocates, is the script that cheat needs, not the cheat:
+    # switching it on proves nothing on its own. What is left is what a successful startup may prove.
     activations = [action for action in actions if action.kind == "active" and action.value == "1"]
-    enclosing = {
+    needed = {
         action.record_id for action in activations
         if any(len(other.structure) > len(action.structure) and other.structure[:len(action.structure)] == action.structure
                for other in activations)
-    }
-    eligible = {action.record_id for action in activations} - enclosing
+    } | {_detached_owner_id(controls[action.record_id], controls) for action in activations}
+    eligible = {action.record_id for action in activations} - needed
     return [
         replace(action, proof=True) if action.kind == "active" and action.value == "1" and action.record_id in eligible else action
         for action in actions

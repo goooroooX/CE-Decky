@@ -95,6 +95,16 @@ def test_the_log_counts_the_switches_and_names_a_pair_it_could_not_place(tmp_pat
       <VariableType>4 Bytes</VariableType><Address>game.exe+18</Address></CheatEntry>
     <CheatEntry><ID>4</ID><Description>Lost</Description><DropDownListLink>Nobody</DropDownListLink>
       <VariableType>4 Bytes</VariableType><Address>game.exe+1c</Address></CheatEntry>
+    <CheatEntry><ID>5</ID><Description>Allocate</Description><VariableType>Auto Assembler Script</VariableType>
+      <AssemblerScript>[ENABLE]
+alloc(bFlag,4)
+registersymbol(bFlag)
+bFlag:
+  dd 1
+[DISABLE]
+dealloc(bFlag)</AssemblerScript></CheatEntry>
+    <CheatEntry><ID>6</ID><Description>Flag</Description><VariableType>4 Bytes</VariableType><Address>bFlag</Address></CheatEntry>
+    <CheatEntry><ID>7</ID><Description>Flag again</Description><VariableType>Byte</VariableType><Address>"bFlag"</Address></CheatEntry>
   </CheatEntries>
 </CheatTable>
 """,
@@ -114,6 +124,8 @@ def test_the_log_counts_the_switches_and_names_a_pair_it_could_not_place(tmp_pat
     # And what said a record is a switch, and which borrowed lists were found.
     assert "switches_by=link:1,list:1" in inspected[0]
     assert "linked_lists=1" in inspected[0] and "unresolved_links=1" in inspected[0]
+    # Two records of one flag, both filed beside the script that allocates it.
+    assert "shared_storage=2" in inspected[0] and "outside_their_script=2" in inspected[0]
     assert "off=Male" in pairs[0] and "on=Female" in pairs[0]
 
 

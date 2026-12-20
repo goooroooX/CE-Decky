@@ -2020,6 +2020,13 @@ class PluginService:
         switches = sum(1 for control in inspection.controls if control.switch_on_value is not None)
         by_source = Counter(control.switch_source for control in inspection.controls if control.switch_source)
         dropdowns = sum(1 for control in inspection.controls if control.kind == "dropdown")
+        shared = sum(1 for control in inspection.controls if control.storage is not None)
+        places = {control.id: control.structure for control in inspection.controls if control.kind == "script"}
+        detached = sum(
+            1 for control in inspection.controls
+            if control.owner_script_id in places
+            and control.structure[:len(places[control.owner_script_id])] != places[control.owner_script_id]
+        )
         recorded = self._table_journal.observe(
             digest,
             (
@@ -2030,7 +2037,7 @@ class PluginService:
                 inspection.table_version, inspection.has_lua, inspection.has_auto_assembler,
                 inspection.embedded_files, inspection.has_forms,
                 inspection.sanitized_labels, inspection.dropped_values,
-                inspection.dropped_value_lists,
+                inspection.dropped_value_lists, shared, detached,
             ),
             table_sha=digest[:12],
             entries=inspection.total_entries,
@@ -2067,6 +2074,13 @@ class PluginService:
             # nothing in its own log, so this line is the only record that the
             # table CE Decky was asked about carried a signature at all.
             signed=inspection.has_signature,
+            # Records another record of the table stands in the same memory
+            # as, which a press never writes through while one of them is on,
+            # and records filed outside the script that allocates them, which
+            # switch that script on with them. Either is why a press did not
+            # write what a reader expected it to.
+            shared_storage=shared,
+            outside_their_script=detached,
         )
         if recorded:
             self._log_unrecognised_pairs(digest, inspection)

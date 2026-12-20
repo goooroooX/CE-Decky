@@ -1652,6 +1652,55 @@ describe("a flag that waits for the script that allocates it", () => {
     expect(sent()).toEqual([["set_active", 1, "1"], ["set_value", 2, "0"]]);
   });
 
+  it("switches a flag off ahead of the deeper script that allocates it, and takes no address gone with it for a failure", async () => {
+    // Deepest first is how records inside a script go off ahead of it, and
+    // this one is filed outside: after the script its address is gone, so its
+    // off key was refused and the whole press with it.
+    const scriptActive = { value: true };
+    const sent = allocatingBridge(scriptActive);
+
+    const { results } = await applyRuntimeSelection(10, [
+      { record_id: 1, active: false, value: null, structure: ["0", "0"], label: "Script" },
+      { record_id: 2, active: false, value: null, structure: ["1"], label: "Flag", switch_values: { on: "1", off: "0" }, before: 1 },
+    ]);
+
+    expect(sent()).toEqual([["set_value", 2, "0"], ["set_active", 1, "0"]]);
+    expect(results.find((result) => result.record_id === 2)?.value).toBe("??");
+  });
+
+  it("still fails a flag that cannot be read while the script that allocates it runs", async () => {
+    const scriptActive = { value: false };
+    allocatingBridge(scriptActive);
+
+    await expect(applyRuntimeSelection(10, [
+      { record_id: 2, active: false, value: null, structure: ["1"], label: "Flag", switch_values: { on: "1", off: "0" }, before: 1 },
+    ])).rejects.toThrow();
+  });
+
+  it("asks whether the table works about the cheat, not the script started for it", async () => {
+    let generation = 1;
+    const results: any[] = [];
+    const on = new Set<number>();
+    api.getRuntimeStatus.mockImplementation(async () => envelope(generation, [...results]));
+    api.writeRuntimeCommands.mockImplementation(async (_appId: number, commands: any[]) => {
+      for (const command of commands) {
+        if (command.kind === "set_active" && command.value === "1") on.add(command.record_id);
+        results.push({ generation, record_id: command.record_id, ok: true, active: on.has(command.record_id), value: "1", error: null });
+        generation += 1;
+      }
+      return { ok: true, count: commands.length, next_generation: generation };
+    });
+
+    // The script sits elsewhere, so nothing about their places says which of
+    // the two was asked for.
+    await applyRuntimeSelection(10, [
+      { record_id: 1, active: true, value: null, structure: ["0"], label: "Script" },
+      { record_id: 2, active: true, value: null, structure: ["1"], label: "Flag", after: [1] },
+    ]);
+
+    expect(api.confirmTableWorking.mock.calls.map((call: any[]) => call.find((item) => item === 1 || item === 2))).toEqual([2]);
+  });
+
   it("waits for nothing a call does not switch on", async () => {
     // The script already running is no reason to hold the write back.
     const scriptActive = { value: true };

@@ -1,7 +1,7 @@
 import { logUi, logUiWarning } from "./supportLog";
 import { confirmTableWorking, getRuntimeStatus, writeRuntimeCommands } from "./api";
 import type { RuntimeEnvelope, RuntimeResult, TableControl } from "./types";
-import { inertScriptsToStart, sameWrittenValue } from "./uiModel";
+import { displayableControlValue, inertScriptsToStart, sameWrittenValue } from "./uiModel";
 import { describeError, leadWithCause } from "./errors";
 import { isPreCommitRefusal } from "./durableWrite";
 import { monotonicNow } from "./elapsed";
@@ -70,6 +70,12 @@ export interface RuntimeDesiredState {
    * waited for, and a place does not say what kind of record sits there.
    */
   after?: readonly number[];
+  /**
+   * The script that allocates this record's address, where the table files the
+   * record outside it. Switched off in one call, the record goes first: its
+   * off key can only be written while its script runs.
+   */
+  before?: number;
   /**
    * Records that must already be on when this value is written, read in the
    * same query that precedes every write: the record itself for a value edit
@@ -954,7 +960,7 @@ export async function applyRuntimeSelection(
     .map(({ state }) => state);
   const disabling = indexed
     .filter(({ state }) => state.active === false)
-    .sort((left, right) => byDepth(left, right, true))
+    .sort((left, right) => Number(right.state.before !== undefined) - Number(left.state.before !== undefined) || byDepth(left, right, true))
     .map(({ state }) => state);
   // Retire descendants before the ancestors that own them, then build upward.
   const ordered = [...disabling, ...enabling];
@@ -1208,7 +1214,11 @@ export async function applyRuntimeSelection(
     // Against what was actually asked for, which for a switch record is the key
     // its toggle writes rather than whatever value was staged beside it.
     const wanted = wantedValue(desired);
-    if (wanted !== null && !holdsWritten(result.value, wanted)) {
+    // Off with the script that allocated its address: there may be nothing
+    // left to read, and the write was answered while there was.
+    const addressGone = desired.active === false && desired.before !== undefined && deliberatelyOff.has(desired.before)
+      && displayableControlValue(result.value) === null;
+    if (wanted !== null && !addressGone && !holdsWritten(result.value, wanted)) {
       const name = desired.label ?? `MemoryRecord ${result.record_id}`;
       throw new RuntimeOperationError(
         desired.held_off
@@ -1226,11 +1236,11 @@ export async function applyRuntimeSelection(
     other !== candidate && other.active === true && candidate.structure && other.structure
     && candidate.structure.length < other.structure.length
     && candidate.structure.every((segment, index) => other.structure![index] === segment),
-  ));
+  ) && !ordered.some((other) => other !== candidate && other.active === true && (other.after ?? []).includes(candidate.record_id)));
   // A refusal with nothing else switched on beside it is the table's answer,
   // thrown as it always was. The scripts switched on only for a refused cheat
   // do not count as something that worked: `proofTarget` already passes over
-  // an enclosing script whenever a cheat inside it was asked for.
+  // a script whenever a cheat inside it, or one that waited for it, was asked for.
   const firstRefusal = [...refusals.values()][0];
   if (firstRefusal && !proofTarget) {
     throw new RuntimeOperationError(describeMutationFailure(firstRefusal, byId), verified.envelope, true);

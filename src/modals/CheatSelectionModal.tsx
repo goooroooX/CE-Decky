@@ -54,6 +54,7 @@ import {
   switchValuesFor,
   switchesLeftOn,
   scriptsToWaitFor,
+  scriptToGoOffBefore,
   switchesToHoldOff,
   unusedActiveScripts,
   rememberedScriptChoices,
@@ -1045,7 +1046,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
           structure: control.structure,
           label: controlRowLabel(control),
           ...(requiresActive.length > 0 ? { requires_active: requiresActive } : {}),
-          ...waitsFor(control),
+          ...(active === false ? scriptToGoOffBefore(control, safeControls) : waitsFor(control)),
         }];
       });
       // A script carries the table author's own defaults with it, so every

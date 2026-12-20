@@ -4069,7 +4069,33 @@ function hasUnaddressableEnclosingScript(control, controls, ambiguous) {
         if (ancestor && ancestor.id !== null && ancestor.kind === "script" && ambiguous.has(ancestor.id))
             return true;
     }
+    // The script that allocates its address is another matter where two records
+    // answer to that script's ID: it cannot be switched on, and the record is
+    // drawn and switched as it was before that script was read as its owner,
+    // because a cheat remembered on then must stay one that can be switched off
+    // (`_with_needed_scripts`). `safeActionableControls` leaves out both records
+    // of that ID, so nothing here names it.
     return false;
+}
+/** The script with this ID that allocates this record's address, where the table files the record outside it. */
+function detachedOwner(control, scripts) {
+    if (control.kind === "script")
+        return null;
+    const owner = scripts.get(control.owner_script_id ?? -1);
+    return owner && !encloses(owner.structure, control.structure) ? owner : null;
+}
+function scriptsById(controls) {
+    return new Map(controls.flatMap((control) => control.id !== null && control.kind === "script" ? [[control.id, control]] : []));
+}
+/** Whether two records read and write some of the same memory, as the inspector placed them. */
+function sharesStorage(one, other) {
+    const first = one.storage;
+    const second = other.storage;
+    return first != null && second != null && first[0] === second[0] && first[1] <= second[2] && second[1] <= first[2];
+}
+/** Whether what is written at the first of these records is all the second one reads. */
+function holdsAllOf(one, other) {
+    return sharesStorage(one, other) && one.storage[1] <= other.storage[1] && other.storage[2] <= one.storage[2];
 }
 function safeActionableControls(inspection) {
     if (!inspection)
@@ -5008,7 +5034,7 @@ function switchesStillTyped(controls, configured, remembered) {
             return active === null ? [control.id] : [];
         if (!controlIsSwitch(control) || control.switch_source == null || control.switch_source === "list")
             return [];
-        return active === null || (!active && typed === switchValueFor(control, false)) ? [control.id] : [];
+        return active === null || (!active && sameWrittenValue(typed, switchValueFor(control, false))) ? [control.id] : [];
     }));
 }
 /**
@@ -5018,7 +5044,9 @@ function switchesStillTyped(controls, configured, remembered) {
  * a field, so being remembered on says nothing about the cheat being on.
  * Auto-load goes on writing that number until the toggle is used
  * (`_startup_value`), and a screen that offered the cheat as one left on would
- * switch on what was being kept off.
+ * switch on what was being kept off. What is remembered beside such a freeze is
+ * Cheat Engine's read-back, `00000000` for a `0` typed at a record shown as
+ * hexadecimal, so the two are compared as the numbers they are.
  */
 function switchesFrozenAsTyped(controls, startup, remembered, configured) {
     const typedAtStartup = new Map(startup.flatMap((item) => item.active === null && item.value !== null ? [[item.record_id, item.value]] : []));
@@ -5029,8 +5057,8 @@ function switchesFrozenAsTyped(controls, startup, remembered, configured) {
             || control.switch_source == null || control.switch_source === "list")
             return [];
         const typed = configured.get(control.id) ?? typedAtStartup.get(control.id) ?? null;
-        return declaredValue(control, typed) !== null && typed !== control.switch_on_value
-            && (preference.value === null || preference.value === typed) ? [control.id] : [];
+        return typed !== null && declaredValue(control, typed) !== null && !sameWrittenValue(typed, control.switch_on_value)
+            && (preference.value === null || sameWrittenValue(preference.value, typed)) ? [control.id] : [];
     }));
 }
 /** Both keys of a switch record, for a desired state to carry, else undefined. */
@@ -5066,8 +5094,35 @@ function switchesToHoldOff(scripts, controls, requested, running) {
     // And only a flag whose record will exist: one inside an inner script this
     // press leaves off is never created, so its write waited for a record that
     // could not appear and failed the whole press. No script is started for it.
-    return switchCandidates(scripts, controls, requested)
-        .filter(({ control }) => control.switch_off_is_safe === true && materializes(control, controls, running));
+    return settledDefaults(scripts, controls, requested, running).held;
+}
+/**
+ * The defaults a press writes off, and the ones it leaves on.
+ *
+ * One flag a table lists twice is one flag: it is written through one of its
+ * records, and it is not left on because another of them was not written.
+ */
+function settledDefaults(scripts, controls, requested, running) {
+    const held = [];
+    const left = [];
+    // Only a record placed beside another can be one already kept, which keeps a
+    // script with thousands of flags from comparing every pair.
+    const listed = (kept, control) => control.storage != null && kept.some((other) => holdsAllOf(other, control) && holdsAllOf(control, other));
+    const heldControls = [];
+    for (const item of switchCandidates(scripts, controls, requested, running)) {
+        if (item.control.switch_off_is_safe === true && materializes(item.control, controls, running)) {
+            if (!listed(heldControls, item.control)) {
+                held.push(item);
+                heldControls.push(item.control);
+            }
+        }
+        else if (!listed(left, item.control))
+            left.push(item.control);
+    }
+    return {
+        held,
+        left: left.filter((control) => control.storage == null || !heldControls.some((other) => holdsAllOf(other, control))),
+    };
 }
 /**
  * Whether every script this record sits inside will be running, so that the
@@ -5091,9 +5146,16 @@ function materializes(control, controls, running) {
 function switchesLeftOn(scripts, controls, requested, running) {
     // Unsafe to write off, or not written because its record will not exist:
     // either way it is on in the game, at the value its script gave it.
-    return switchCandidates(scripts, controls, requested)
-        .filter(({ control }) => control.switch_off_is_safe !== true || !materializes(control, controls, running))
-        .map(({ control }) => control);
+    return settledDefaults(scripts, controls, requested, running).left;
+}
+/**
+ * The script this record has to go off ahead of, where that script allocates
+ * its address and the table files the record outside it: neither its depth nor
+ * its place says so, and after the script its address is gone.
+ */
+function scriptToGoOffBefore(control, controls) {
+    const owner = detachedOwner(control, scriptsById(controls));
+    return owner ? { before: owner.id } : {};
 }
 /**
  * The scripts of `started` this record has to wait for: the ones around it, and
@@ -5104,15 +5166,23 @@ function scriptsToWaitFor(control, controls, started) {
     return started.flatMap((script) => script.id !== null && script.kind === "script" && script.id !== control.id
         && (around.has(script.id) || control.owner_script_id === script.id) ? [script.id] : []);
 }
-/** Every switch a script this press starts declares on and nobody asked for. */
-function switchCandidates(scripts, controls, requested) {
+/**
+ * Every switch a script this press starts declares on and nobody asked for.
+ *
+ * Asked for is a record of the press, or one already on, or any other that
+ * stands in the same memory: a table lists one flag twice, and writing it off
+ * at the second switched off the cheat just chosen at the first.
+ */
+function switchCandidates(scripts, controls, requested, running) {
     const held = new Map();
+    const isAsked = (control) => control.id !== null && (requested.has(control.id) || running?.get(control.id) === true);
+    const asked = controls.filter((control) => control.storage != null && isAsked(control));
     for (const script of scripts) {
         // Only a script declares defaults; a value holding flags runs nothing.
         if (script.id === null || script.kind !== "script")
             continue;
         for (const control of controls) {
-            if (control.id === null || control.id === script.id || requested.has(control.id))
+            if (control.id === null || control.id === script.id || isAsked(control))
                 continue;
             // The script whose start brings this flag's default, as the inspector
             // attributes it and as Auto-load reads it: the nearest script declaring
@@ -5131,6 +5201,8 @@ function switchCandidates(scripts, controls, requested) {
             // A declaration that could not be read holds nothing off, which is the
             // table behaving as it did before any of this.
             if (control.declared_default === null || control.declared_default !== control.switch_on_value)
+                continue;
+            if (asked.some((other) => sharesStorage(control, other)))
                 continue;
             const off = switchValueFor(control, false);
             // The script that brought it, so a later report can say which one did.
@@ -5923,16 +5995,23 @@ function activeCountLabel(cheats, scripts, word = "active") {
  * (`switch_off_is_safe`): writing a table's own flag off is what killed a game
  * minutes later on the device, so such a switch is only released, never
  * written, and the script going down is what ends it.
+ *
+ * A flag the table files outside the script that allocates it goes off with
+ * that script as well: its address goes with the script, and remembered on it
+ * would start the script again.
  */
 function activeCheatsUnder(script, controls, activeById) {
     // A value with records under it creates none of them, so switching it off
     // leaves them where they are: they are cheats of their own.
     if (script.kind !== "script")
         return [];
+    const scripts = scriptsById(controls);
     return controls.flatMap((control) => {
         if (control.id === null || activeById.get(control.id) !== true)
             return [];
-        if (!encloses(script.structure, control.structure))
+        const owner = detachedOwner(control, scripts);
+        if (!encloses(script.structure, control.structure)
+            && !(owner && (owner.id === script.id || encloses(script.structure, owner.structure))))
             return [];
         const keepsOnKey = controlIsSwitch(control) && control.switch_off_is_safe !== true;
         return [{ control: control, keepsOnKey }];
@@ -5984,14 +6063,17 @@ function everyScriptAroundRuns(control, controls, activeById) {
  * Configure cheats, whose scripts are all on once the press is done: what
  * Auto-load writes when it starts the same scripts, once and unfrozen. A
  * record in `skip` is already being written by the press for its own reasons,
- * and `stillTyped` is `switchesStillTyped`, whose value is an answer of the same kind.
+ * one whose memory a record switched on holds is frozen there already, and `stillTyped` is `switchesStillTyped`, whose value is an answer of the same kind.
  */
 function settingsForStartedScripts(started, controls, activeById, configured, skip, stillTyped = new Set()) {
     const startedIds = new Set(started.flatMap((script) => script.id === null ? [] : [script.id]));
     if (startedIds.size === 0)
         return [];
+    const on = controls.filter((control) => control.storage != null && control.id !== null && activeById.get(control.id) === true);
     return controls.flatMap((control) => {
         if (control.id === null || skip.has(control.id) || activeById.get(control.id) === true)
+            return [];
+        if (on.some((other) => sharesStorage(control, other)))
             return [];
         const value = configured.get(control.id);
         if (value == null || displayableControlValue(declaredValue(control, value)) === null
@@ -6094,26 +6176,46 @@ function offWithoutSwitchKeys(remembered, wentOff, controls) {
  * under it, and while it is on it keeps the scripts around it in use. Both are
  * required rather than defaulted, so a caller cannot forget either.
  *
+ * A script is around a flag it allocates as much as around a record inside it,
+ * wherever the table files that flag: switching the flag on started it, and
+ * while the flag is on it is in use.
+ *
  * Only a script is judged. A value with records under it creates none of
  * them, so it is never switched on to reach them and is never residue when
  * they go off: releasing it unfroze a cheat the user had switched on.
  */
 function unusedActiveScripts(controls, activeById, change) {
-    const enclosing = enclosingControlIds(controls);
-    const offPlaces = controls.flatMap((control) => control.id !== null && change.switchedOff.has(control.id) ? [control.structure] : []);
+    const byId = scriptsById(controls);
+    const offPlaces = [];
+    const offOwners = new Set();
+    const owning = new Set();
+    for (const control of controls) {
+        if (control.id === null)
+            continue;
+        const owner = detachedOwner(control, byId);
+        if (change.switchedOff.has(control.id)) {
+            offPlaces.push(control.structure);
+            if (owner) {
+                offPlaces.push(owner.structure);
+                offOwners.add(owner.id);
+            }
+        }
+        if (owner && activeById.get(control.id) === true)
+            owning.add(owner.id);
+    }
     // A script proved inert by itself is never residue: it changes nothing in
     // the game, and releasing it is what took **Current** away from every value
     // inside it the moment the last cheat there went off.
     const scripts = controls
-        .filter((control) => control.id !== null && control.kind === "script" && enclosing.has(control.id) && control.inert_alone !== true)
-        .filter((script) => offPlaces.some((place) => encloses(script.structure, place)))
+        .filter((control) => control.id !== null && control.kind === "script" && control.inert_alone !== true)
+        .filter((script) => offOwners.has(script.id) || offPlaces.some((place) => encloses(script.structure, place)))
         .sort((left, right) => right.structure.length - left.structure.length);
     const active = new Map(activeById);
     const released = [];
     for (const script of scripts) {
         if (active.get(script.id) !== true)
             continue;
-        if (change.chosen.has(script.id))
+        if (change.chosen.has(script.id) || owning.has(script.id))
             continue;
         const used = controls.some((candidate) => candidate.id !== null
             && candidate.id !== script.id
@@ -6140,14 +6242,29 @@ function rememberedScriptChoices(controls, remembered) {
     return new Set(remembered.flatMap((item) => item.active === true && scripts.has(item.record_id) ? [item.record_id] : []));
 }
 /**
- * Every enclosing control that is switched off, outermost first.
+ * Every script this record needs that is switched off, each after what it needs.
  *
  * Switching a cheat on has to switch on the scripts that create it, and a
  * script two levels up is as necessary as the one directly above. Outermost
  * first is the order Cheat Engine has to receive them in, because an inner
  * script does not exist until the one enclosing it has run.
+ *
+ * And the script that allocates its address, with the scripts around that one,
+ * where the table files the record beside it or inside another: the record is
+ * there to be pressed, and until that script has run it stands at no address.
+ * The startup plan reads the same two dependencies (`_needed_script_ids`).
  */
 function inactiveAncestorControls(control, controls, activeById) {
+    const owner = detachedOwner(control, scriptsById(controls));
+    return [...new Set([
+            ...inactiveScriptsAround(control, controls, activeById),
+            // Last, where it is the one named beside the row: a script around a record
+            // is the table's grouping, and this one may be a cheat in its own right.
+            ...(owner ? inactiveScriptsAround(owner, controls, activeById) : []),
+            ...(owner && activeById.get(owner.id) === false ? [owner] : []),
+        ])];
+}
+function inactiveScriptsAround(control, controls, activeById) {
     const chain = [];
     for (let depth = 1; depth < control.structure.length; depth += 1) {
         const prefix = control.structure.slice(0, depth);
@@ -9536,7 +9653,7 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
         .map(({ state }) => state);
     const disabling = indexed
         .filter(({ state }) => state.active === false)
-        .sort((left, right) => byDepth(left, right, true))
+        .sort((left, right) => Number(right.state.before !== undefined) - Number(left.state.before !== undefined) || byDepth(left, right, true))
         .map(({ state }) => state);
     // Retire descendants before the ancestors that own them, then build upward.
     const ordered = [...disabling, ...enabling];
@@ -9770,7 +9887,11 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
         // Against what was actually asked for, which for a switch record is the key
         // its toggle writes rather than whatever value was staged beside it.
         const wanted = wantedValue(desired);
-        if (wanted !== null && !holdsWritten(result.value, wanted)) {
+        // Off with the script that allocated its address: there may be nothing
+        // left to read, and the write was answered while there was.
+        const addressGone = desired.active === false && desired.before !== undefined && deliberatelyOff.has(desired.before)
+            && displayableControlValue(result.value) === null;
+        if (wanted !== null && !addressGone && !holdsWritten(result.value, wanted)) {
             const name = desired.label ?? `MemoryRecord ${result.record_id}`;
             throw new RuntimeOperationError(desired.held_off
                 // Whose ask it was, first. This record is not one the reader chose:
@@ -9783,11 +9904,11 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
     const proofTarget = ordered.find((candidate) => activatedHere.has(candidate.record_id) && candidate.active === true
         && !notComing(candidate.record_id) && !ordered.some((other) => other !== candidate && other.active === true && candidate.structure && other.structure
         && candidate.structure.length < other.structure.length
-        && candidate.structure.every((segment, index) => other.structure[index] === segment)));
+        && candidate.structure.every((segment, index) => other.structure[index] === segment)) && !ordered.some((other) => other !== candidate && other.active === true && (other.after ?? []).includes(candidate.record_id)));
     // A refusal with nothing else switched on beside it is the table's answer,
     // thrown as it always was. The scripts switched on only for a refused cheat
     // do not count as something that worked: `proofTarget` already passes over
-    // an enclosing script whenever a cheat inside it was asked for.
+    // a script whenever a cheat inside it, or one that waited for it, was asked for.
     const firstRefusal = [...refusals.values()][0];
     if (firstRefusal && !proofTarget) {
         throw new RuntimeOperationError(describeMutationFailure(firstRefusal, byId), verified.envelope, true);
@@ -13357,7 +13478,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                         structure: control.structure,
                         label: controlRowLabel(control),
                         ...(requiresActive.length > 0 ? { requires_active: requiresActive } : {}),
-                        ...waitsFor(control),
+                        ...(active === false ? scriptToGoOffBefore(control, safeControls) : waitsFor(control)),
                     }];
             });
             // A script carries the table author's own defaults with it, so every
@@ -19259,6 +19380,7 @@ function Content() {
                     switch_values: switchValuesFor(control),
                     structure: control.structure,
                     label: controlRowLabel(control),
+                    ...scriptToGoOffBefore(control, controls),
                 },
                 ...under.map(({ control: child, keepsOnKey }) => ({
                     record_id: child.id,
@@ -19267,6 +19389,7 @@ function Content() {
                     switch_values: keepsOnKey ? undefined : switchValuesFor(child),
                     structure: child.structure,
                     label: controlRowLabel(child),
+                    ...scriptToGoOffBefore(child, controls),
                 })),
                 ...releasedRows,
             ];
@@ -19390,9 +19513,12 @@ function Content() {
         const controls = safeActionableControls(currentInspection);
         // A parent script can destroy the child MemoryRecords it created. Query and
         // disable leaves before their enclosing scripts so every command still has
-        // a live target when the bridge processes it.
+        // a live target when the bridge processes it. Every script goes after every
+        // other record, because a flag may stand outside the script that allocates
+        // it, however deep that script sits.
         const recordIds = [...controls]
-            .sort((left, right) => right.structure.length - left.structure.length)
+            .sort((left, right) => Number(left.kind === "script") - Number(right.kind === "script")
+            || right.structure.length - left.structure.length)
             .flatMap((control) => control.id === null ? [] : [control.id]);
         void runAction(async () => {
             dropLiveSnapshot();
