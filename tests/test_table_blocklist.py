@@ -202,33 +202,49 @@ def test_a_new_record_keeps_the_rows_the_bytes_were_most_recently_found_through(
     assert merged.origins == (*rows[-(MAX_BLOCKED_ORIGINS - 1):], "vgtimes:game-1:file-2")
 
 
-def test_download_churn_cannot_lift_a_mark_the_user_made(tmp_path: Path):
+def _small_bound(monkeypatch) -> int:
+    """A bound a case can fill in a few writes rather than five hundred.
+
+    Every record is a durable write of the whole list, so filling the real bound
+    twice over was most of what this file cost. The cases that use this are
+    about which record makes room, which does not depend on how many fit; the
+    one that fills the real bound is the one that proves it holds.
+    """
+    import ce_decky.table_blocklist as module
+
+    monkeypatch.setattr(module, "MAX_BLOCKED_TABLES", 16)
+    return 16
+
+
+def test_download_churn_cannot_lift_a_mark_the_user_made(tmp_path: Path, monkeypatch):
     # The shape the bound is actually met in: one table the user marked, and a
     # long run of ordinary download failures afterwards. Every one of them makes
     # room from its own kind, and the mark is still there at the end of it.
+    bound = _small_bound(monkeypatch)
     store = _blocklist(tmp_path)
     store.block(sha256=SHA_A, reason="a cheat went straight back off", cause=CAUSE_REFUSED, now=1)
-    for index in range(MAX_BLOCKED_TABLES * 2):
+    for index in range(bound * 2):
         store.block(sha256=f"{index:064x}", reason="not a table", cause=CAUSE_UNUSABLE, now=1000 + index)
     held = store.find(SHA_A)
     assert held is not None and held.cause == CAUSE_REFUSED
-    assert len(store.list_blocked()) == MAX_BLOCKED_TABLES
+    assert len(store.list_blocked()) == bound
     assert store.unblock(SHA_A) is True
     assert store.find(SHA_A) is None
 
 
-def test_a_full_list_of_the_user_s_own_decisions_refuses_rather_than_drops_one(tmp_path: Path):
+def test_a_full_list_of_the_user_s_own_decisions_refuses_rather_than_drops_one(tmp_path: Path, monkeypatch):
     # The boundary: nothing here came from a download, so there is nothing to
     # make room with that was not somebody's explicit answer. The refusal names
     # the press that makes room, and every existing record stands.
+    bound = _small_bound(monkeypatch)
     store = _blocklist(tmp_path)
-    for index in range(MAX_BLOCKED_TABLES):
+    for index in range(bound):
         store.block(sha256=f"{index:064x}", reason="did not switch on", cause=CAUSE_REFUSED, now=1000 + index)
     with pytest.raises(ValueError, match="clear one under"):
         store.block(sha256="f" * 64, reason="not a table", cause=CAUSE_UNUSABLE, now=9999)
     with pytest.raises(ValueError, match="clear one under"):
         store.block(sha256="f" * 64, reason="did not switch on", cause=CAUSE_REFUSED, now=9999)
-    assert len(store.list_blocked()) == MAX_BLOCKED_TABLES
+    assert len(store.list_blocked()) == bound
     assert store.find(f"{0:064x}") is not None
     # Clearing one is what makes room, which is the only thing that ever did.
     store.unblock(f"{0:064x}")

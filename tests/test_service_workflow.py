@@ -195,7 +195,11 @@ def test_a_failed_cheat_takes_the_green_even_when_the_list_has_no_room(tmp_path:
     # write it down. A bounded list that refuses rather than dropping somebody
     # else's decision is a reason to tell the user how to make room, never a
     # reason to leave a table they just watched fail reading as proven.
-    from ce_decky.table_blocklist import MAX_BLOCKED_TABLES
+    # A bound filled in a few writes rather than five hundred: which record
+    # makes room does not depend on how many fit.
+    import ce_decky.table_blocklist as blocklist_module
+    bound = 16
+    monkeypatch.setattr(blocklist_module, "MAX_BLOCKED_TABLES", bound)
     service = _service(tmp_path)
     _import_fake_ce(service)
     source = service.paths.user_home / "Game.CT"
@@ -207,7 +211,7 @@ def test_a_failed_cheat_takes_the_green_even_when_the_list_has_no_room(tmp_path:
     floor, epochs = service.table_blocklist.failure_epochs()
     service.table_compatibility.record(10, sha, "game.exe", {"pe_version": "1"}, failure_epoch=epochs.get(sha, floor))
     assert service.get_status(10)["table_compatibility"]["entries"][0]["state"] == "matching"
-    for index in range(MAX_BLOCKED_TABLES):
+    for index in range(bound):
         service.table_blocklist.block(sha256=f"{index:064x}", reason="did not switch on", now=1000 + index)
 
     with pytest.raises(ValueError, match="clear one under"):
@@ -215,7 +219,7 @@ def test_a_failed_cheat_takes_the_green_even_when_the_list_has_no_room(tmp_path:
 
     # Every decision already recorded stands, and the one the user just made is
     # reflected where it can be: the table is no longer claiming a proven build.
-    assert len(service.table_blocklist.list_blocked()) == MAX_BLOCKED_TABLES
+    assert len(service.table_blocklist.list_blocked()) == bound
     assert service.table_blocklist.find(sha) is None
     assert service.get_status(10)["table_compatibility"]["entries"][0]["state"] == "retest"
 

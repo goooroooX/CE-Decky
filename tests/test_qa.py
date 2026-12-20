@@ -284,6 +284,26 @@ def test_a_frontend_suite_file_that_is_not_a_case_routes_to_its_suite(monkeypatc
         assert "frontend-component" not in [stage.key for stage in qa._auto_stages([name])]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the full backend suite runs through WSL there")
+def test_the_whole_backend_suite_runs_on_workers_and_a_selection_does_not(monkeypatch):
+    """A minute of serial cases is what the workers are for, and only there.
+
+    A selection of a few cases would spend more starting the workers than they
+    save, and a development Python without pytest-xdist is a missing dependency
+    to restore, never a run that fails on an option it does not know.
+    """
+    monkeypatch.setattr(qa, "_development_python", lambda: Path(sys.executable))
+    monkeypatch.setattr(qa, "_python_has", lambda python, modules: True)
+    full = qa._backend_full_stage()
+    assert full.command[-2:] == ("-n", "auto") and full.incomplete_reason is None
+    focused = qa._backend_focused_stage(["tests/test_qa.py"])
+    assert focused is not None and "-n" not in focused.command
+
+    monkeypatch.setattr(qa, "_python_has", lambda python, modules: "xdist" not in modules)
+    missing = qa._backend_full_stage()
+    assert missing.command == () and "--bootstrap" in (missing.incomplete_reason or "")
+
+
 def test_there_is_one_full_gate_and_it_packages(monkeypatch):
     # Two profiles ran the same stages, the second adding half a second of
     # packaging, and the names invited running both: one read as the ordinary

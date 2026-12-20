@@ -659,7 +659,7 @@ def _bootstrap_wsl_dependencies() -> None:
         marker = ROOT / relative / ".ce-decky-requirements.sha256"
         marker_matches = marker.is_file() and marker.read_text(encoding="ascii").strip() == fingerprint
         probe = subprocess.run(
-            [wsl, "-d", distro, "--cd", wsl_root, "--", venv_python, "-c", "import sys,pytest,httpx,bs4,defusedxml; assert sys.version_info >= (3,11)"],
+            [wsl, "-d", distro, "--cd", wsl_root, "--", venv_python, "-c", "import sys,pytest,xdist,httpx,bs4,defusedxml; assert sys.version_info >= (3,11)"],
             capture_output=True,
             timeout=20,
         ) if marker_matches else None
@@ -703,7 +703,7 @@ def _wsl_backend_command(python_args: tuple[str, ...]) -> tuple[tuple[str, ...] 
             continue
         for python in (f"{_wsl_venv_relative(distro)}/bin/python", "python3"):
             probe = subprocess.run(
-                [wsl, "-d", distro, "--cd", wsl_root, "--", python, "-c", "import sys,pytest,httpx,bs4,defusedxml; assert sys.version_info >= (3,11)"],
+                [wsl, "-d", distro, "--cd", wsl_root, "--", python, "-c", "import sys,pytest,xdist,httpx,bs4,defusedxml; assert sys.version_info >= (3,11)"],
                 capture_output=True,
                 timeout=20,
             )
@@ -762,8 +762,8 @@ def _explicit_vitest_stages(
 ) -> list[Stage]:
     """One focused component run, the frontend counterpart of `--pytest`.
 
-    The whole component stage is half a minute and covers eighteen files, so
-    iterating on one of them paid for the other seventeen every time. This runs
+    The whole component stage covers every component file, so iterating on
+    one of them paid for all the others every time. This runs
     exactly what is named and nothing else, which also means it type-checks
     nothing: vitest compiles through esbuild, so `--profile frontend` stays the
     gate for a frontend change, exactly as the backend profile does after a
@@ -771,8 +771,8 @@ def _explicit_vitest_stages(
     """
     if not selections:
         return []
-    # `-t` is vitest's own, for the same reason: the component suite is 45
-    # seconds and one case of it is under two.
+    # `-t` is vitest's own, for the same reason: one case costs a fraction of
+    # the file it is in.
     names, excludes = _names(name), _names(exclude)
     narrowed = (*selections, "-t", _vitest_filter(names, excludes)) if names or excludes else tuple(selections)
     stage = _frontend_stage("frontend-explicit", "vitest/vitest.mjs", "run", "--reporter=dot", *narrowed)
@@ -836,7 +836,18 @@ def _repo_stages() -> list[Stage]:
 
 
 def _backend_full_stage() -> Stage:
-    command, reason = _wsl_backend_command(("-m", "pytest", "--tb=short", "--disable-warnings"))
+    """The whole backend suite, one worker per CPU.
+
+    Serially it was a minute of the gate on a 12-thread host, nearly all of it
+    in cases that each cost well under a second: nothing to tune in any one of
+    them, and nothing that needs them to run in one process. pytest-xdist hands
+    them out as workers come free, so the stage costs what its slowest cases
+    cost rather than the sum. Only here: a focused or explicit selection is a
+    handful of cases, and starting the workers costs more than they would save.
+    """
+    if os.name != "nt" and not _python_has(_development_python(), ("pytest", "xdist", "httpx", "bs4", "defusedxml")):
+        return Stage("backend-full", incomplete_reason="Python dev dependencies are absent; rerun with --bootstrap")
+    command, reason = _wsl_backend_command(("-m", "pytest", "--tb=short", "--disable-warnings", "-n", "auto"))
     return Stage("backend-full", command or (), timeout=1800.0, incomplete_reason=reason)
 
 
@@ -988,8 +999,9 @@ def _auto_stages(changed: list[str]) -> list[Stage]:
         # `tableImport`, `providerSelection`, `supportLog` and the rest, every
         # one of which a component test imports directly.
         #
-        # It costs half a minute, and only on a frontend change: the reuse
-        # record means an unchanged tree does not pay it a second time.
+        # It is the costliest frontend stage, and runs only on a frontend
+        # change: the reuse record means an unchanged tree does not pay it a
+        # second time.
         component = any(
             name.startswith("src/")
             or _is_frontend_test_module(name)

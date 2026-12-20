@@ -940,7 +940,8 @@ def test_opening_the_panel_writes_its_moment_at_most_once_an_hour(tmp_path: Path
     assert network.calls == []
 
 
-@pytest.mark.parametrize("recorded", ["not a time", time.time() + 7 * 24 * 60 * 60])
+# Named, because an id made from the clock differs in every process that collects it.
+@pytest.mark.parametrize("recorded", ["not a time", time.time() + 7 * 24 * 60 * 60], ids=["unreadable", "in_the_future"])
 def test_opening_the_panel_rewrites_a_moment_it_cannot_age(tmp_path: Path, recorded):
     # One a damaged file holds, and one in this clock's future, which a device
     # booting with its clock behind writes: neither may stop it being recorded.

@@ -781,6 +781,17 @@ def _panel_append(state_root: Path, entries: list[dict]) -> None:
             handle.write(json.dumps(entry) + "\n")
 
 
+def _instant_clock(monkeypatch) -> None:
+    """A clock that moves only when the wait sleeps, by exactly what it slept.
+
+    A no-op sleep alone left the wait spinning on the real clock until its
+    deadline, a second of every case that expects nothing to arrive.
+    """
+    clock = [1000.0]
+    monkeypatch.setattr(target_plugin_install.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(target_plugin_install.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+
+
 def _boundary(state_root: Path) -> dict:
     """What the install takes when it asks for its reload."""
     return target_plugin_install._panel_boundary(state_root, RELOAD_AT)
@@ -864,7 +875,7 @@ def test_a_record_stamped_in_the_clocks_future_is_not_this_reloads_evidence(tmp_
     ahead = datetime.fromtimestamp(time.time() + 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
     _panel_journal(state, [_mount(ahead, "stale-1", session="stale", renderer="r-stale")])
     boundary = _boundary(state)
-    monkeypatch.setattr(target_plugin_install.time, "sleep", lambda _seconds: None)
+    _instant_clock(monkeypatch)
 
     # Nothing has been appended since, so this reload has no evidence at all.
     panel = target_plugin_install._wait_for_panel_import(state, boundary, timeout=1.0)
@@ -885,7 +896,7 @@ def test_a_record_replaced_under_the_boundary_is_unverified_rather_than_read(tmp
     state = tmp_path / "state"
     _panel_journal(state, [_mount("2026-09-13T15:00:00.000Z", "old-1", session="old")])
     boundary = _boundary(state)
-    monkeypatch.setattr(target_plugin_install.time, "sleep", lambda _seconds: None)
+    _instant_clock(monkeypatch)
     # The trim keeps the tail and replaces the file, so what is there now is
     # neither the same file nor longer than the boundary.
     _panel_journal(state, [_mount("2026-09-13T15:02:55.024Z", "new-1", session="new")])
@@ -913,7 +924,7 @@ def test_a_late_flush_from_the_frontend_being_replaced_is_not_this_reloads_panel
     state = tmp_path / "state"
     state.mkdir(parents=True)
     boundary = _boundary(state)
-    monkeypatch.setattr(target_plugin_install.time, "sleep", lambda _seconds: None)
+    _instant_clock(monkeypatch)
 
     # Ten minutes old at the moment it imported, against a reload twenty
     # seconds ago: it was there before this install.
@@ -995,7 +1006,7 @@ def test_a_reinstall_after_a_removal_does_not_read_the_record_it_left(tmp_path: 
         _mount("2026-09-13T14:00:00.000Z", "gone-1", session="gone", renderer="r-gone", started_ms=OLD_RENDERER_STARTED_MS),
     ])
     boundary = _boundary(state)
-    monkeypatch.setattr(target_plugin_install.time, "sleep", lambda _seconds: None)
+    _instant_clock(monkeypatch)
 
     # The frontend actually being replaced, which this record has never seen,
     # flushing after the boundary.
@@ -1016,7 +1027,7 @@ def test_a_record_that_places_itself_nowhere_cannot_be_counted(tmp_path: Path, m
     state = tmp_path / "state"
     state.mkdir(parents=True)
     boundary = _boundary(state)
-    monkeypatch.setattr(target_plugin_install.time, "sleep", lambda _seconds: None)
+    _instant_clock(monkeypatch)
     entry = {
         "at": "2026-09-13T15:02:55.024Z", "level": "info", "event": "panel.mounted",
         "fields": {"panel_instance": "old-build-1"}, "session": "abc",
@@ -1046,7 +1057,7 @@ def test_an_import_that_replaced_the_row_before_it_is_not_a_duplicate(tmp_path: 
         _dismount("2026-09-13T15:03:10.000Z", "first-1", session="first"),
         _mount("2026-09-13T15:03:10.100Z", "second-1", session="second"),
     ])
-    monkeypatch.setattr(target_plugin_install.time, "sleep", lambda _seconds: None)
+    _instant_clock(monkeypatch)
 
     panel = target_plugin_install._wait_for_panel_import(state, boundary, timeout=5.0)
 

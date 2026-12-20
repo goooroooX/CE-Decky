@@ -49,6 +49,8 @@ _VITEST_FILE = re.compile(r"^\s*[^\s]*\s*(tests/\S+\.test\.tsx?)\s.*?(\d+)ms\s*$
 def backend_durations(top: int, timeout: float) -> dict[str, object]:
     """The slowest backend tests, from the suite the gate's `backend-full` runs."""
     python = qa._development_python()
+    # One process, unlike the gate's workers: a case's cost is measured alone
+    # rather than beside the others contending for the same CPUs.
     command = [
         str(python), "-m", "pytest", "-q", "--tb=short", "--disable-warnings",
         f"--durations={top}",
