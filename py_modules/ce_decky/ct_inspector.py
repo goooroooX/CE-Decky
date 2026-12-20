@@ -11,7 +11,10 @@ import unicodedata
 
 from .atomic import read_regular_bytes
 from .ct_flags import two_valued_flags, zero_or_one
-from .ct_hooks import bytes_held, flags_safe_to_switch_off, flags_that_skip_to_the_games_code
+from .ct_encode import written_number
+from .ct_hooks import (
+    bytes_held, declared_values, flags_safe_to_switch_off, flags_that_skip_to_the_games_code, without_comments,
+)
 from .ct_machinery import inert_alone
 from .ct_scans import TableScan, read_scans
 from .table_markers import is_auto_assembler_marker, is_embedded_file, is_form_marker, is_lua_marker, local_tag
@@ -571,7 +574,7 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
     controls, linked_lists, unresolved_links = _with_linked_lists(controls, records, unrecognised)
     lua_texts = [element.text or "" for element in root.iter() if local_tag(element.tag) == "LuaScript"]
     controls = _with_flags_the_code_proves(controls, records, script_facts, lua_texts)
-    controls = _with_defaults_as_their_keys(controls, records)
+    controls = _with_defaults_as_their_keys(controls, records, script_facts)
     controls = _with_only_writes_that_fit(controls, records, script_facts)
     controls = _with_hooks_that_skip_the_cheat(controls, records, script_facts, lua_texts)
 
@@ -920,7 +923,7 @@ MAX_UNRECOGNISED_PAIRS = 64
 # script allocates and initialises a flag. The value is taken exactly as written,
 # so a `(float)0.1` stays that and never compares equal to a switch's key.
 _DECLARATION_RE = re.compile(
-    r"(?mi)^[\t ]*([A-Za-z_]\w*)[\t ]*:[\t ]*(?:\r?\n[\t ]*)?(?:dd|dw|db|dq)[\t ]+([^\s/;]+)"
+    r"(?mi)^[\t ]*([A-Za-z_]\w*)[\t ]*:[\t ]*(?:\r?\n[\t ]*)*(?:dd|dw|db|dq)[\t ]+([^\s/;]+)"
 )
 _ALLOCATION_RE = re.compile(r"(?mi)^[\t ]*(?:alloc|globalalloc|label)[\t ]*\([\t ]*([A-Za-z_]\w*)")
 _PLACEMENT_RE = re.compile(r"(?m)^[\t ]*([A-Za-z_]\w*)[\t ]*:")
@@ -1039,7 +1042,7 @@ def _declared_defaults(script: str | None) -> dict[str, str]:
     if not script:
         return {}
     declared: dict[str, str] = {}
-    for symbol, value in _DECLARATION_RE.findall(script):
+    for symbol, value in _DECLARATION_RE.findall(without_comments(script)):
         if len(declared) >= MAX_DECLARATIONS:
             break
         # First declaration wins, which is the one that runs, whatever the
@@ -1122,8 +1125,8 @@ class RecordFacts:
     # How many bytes from that address a write to this record may change, or
     # `None` where its type does not say.
     reaches: int | None = None
-    # For a `Binary` record, which bit it starts at.
-    first_bit: int | None = None
+    # For a `Binary` record of one bit, which one it is.
+    bit: int | None = None
 
 
 def _bits_of(element: ET.Element, variable_type: str | None) -> dict[str, int | None]:
@@ -1135,7 +1138,8 @@ def _bits_of(element: ET.Element, variable_type: str | None) -> dict[str, int | 
     if not re.fullmatch(r"[0-9]{0,3}", first) or not re.fullmatch(r"[0-9]{1,3}", length):
         return {"reaches": None}
     # Nothing written is bit 0, which is what Cheat Engine starts a record at.
-    return {"reaches": max(1, (int(first or 0) + int(length) + 7) // 8), "first_bit": int(first or 0)}
+    start = int(first or 0)
+    return {"reaches": max(1, (start + int(length) + 7) // 8), "bit": start if int(length) == 1 else None}
 
 
 def _plain_name(text: str | None) -> str:
@@ -1264,7 +1268,19 @@ def _one_digit(text: str | None) -> str | None:
     return found.group(1) if found else None
 
 
-def _with_defaults_as_their_keys(controls: list[TableControl], records: list[RecordFacts]) -> list[TableControl]:
+def _declared_bit(values: list[tuple[int, str]], bit: int) -> str | None:
+    """This bit of what a script declares at one symbol, or `None` where that is not to be read."""
+    for size, text in values:
+        if bit < size * 8:
+            whole = written_number(text)
+            return None if whole is None else str(whole >> bit & 1)
+        bit -= size * 8
+    return None
+
+
+def _with_defaults_as_their_keys(
+    controls: list[TableControl], records: list[RecordFacts], scripts: list[ScriptFacts],
+) -> list[TableControl]:
     """Write what a script declares for a switch as the key it equals.
 
     Everything that asks whether a script brings a cheat on with it compares
@@ -1272,16 +1288,26 @@ def _with_defaults_as_their_keys(controls: list[TableControl], records: list[Rec
     script writes `#1`, `01` or `00000001` as readily as the list beside it
     writes `1`. Read literally such a cheat came on with its script, neither
     held off nor named. Only one digit is compared, which is one number
-    whatever base either side is in; a bit of a wider number is read out of the
-    digit declared for the whole, and a floating-point record is left alone,
-    because `dd 1` is not the number 1 there.
+    whatever base either side is in, and a floating-point record is left alone,
+    because `dd 1` is not the number 1 there. A record of one bit is read out of
+    everything the script declares there, whichever way it came to be a switch:
+    `dd 3` is on for bit 0, and for bit 1 of `dd 1` it is off.
     """
     answer = []
+    # Which script a record's default came from, by its ID and that name: the
+    # ID alone may stand on more than one script of a table.
+    owners = {(script.record_id, name): index for index, script in reversed(list(enumerate(scripts))) for name in script.declares}
+    values: dict[int, dict[str, list[tuple[int, str]]]] = {}
     for control, facts in zip(controls, records):
+        if facts.bit is not None and control.declared_default is not None:
+            owner, bit = owners.get((control.owner_script_id, facts.symbol)), None
+            if owner is not None:
+                if owner not in values:
+                    values[owner] = declared_values(scripts[owner].text)
+                bit = _declared_bit(values[owner].get(facts.symbol, []), facts.bit)
+            control = replace(control, declared_default=bit)
         declared, kind = _one_digit(control.declared_default), (control.variable_type or "").casefold()
         if control.switch_on_value is not None and declared is not None and kind not in {"float", "double"}:
-            if facts.first_bit and control.switch_source == "bit":
-                declared = str(int(declared) >> facts.first_bit & 1)
             for key in (control.switch_on_value, control.switch_off_value):
                 if _one_digit(key) == declared:
                     control = replace(control, declared_default=key)
@@ -1305,10 +1331,7 @@ def _with_only_writes_that_fit(
     """
     if not any(control.switch_off_is_safe and control.switch_off_value is not None for control in controls):
         return controls
-    held: dict[str, int] = {}
-    for script in scripts:
-        for name, size in bytes_held(script.text).items():
-            held[name] = min(size, held.get(name, size))
+    held = bytes_held(script.text for script in scripts)
     keys: dict[str, set[str]] = {}
     fits: dict[str, bool] = {}
     for control, facts in zip(controls, records):

@@ -10,7 +10,7 @@ import pytest
 
 from ce_decky import session_protocol
 from ce_decky.ct_flags import two_valued_flags
-from ce_decky.ct_hooks import flags_safe_to_switch_off
+from ce_decky.ct_hooks import bytes_held, flags_safe_to_switch_off
 from ce_decky.ct_inspector import inspect_table
 from ce_decky.profiles import ConfiguredValue, GameProfile, StartupPreference
 from ce_decky.session_protocol import effective_startup_plan, script_switch_ids, startup_left_on, switch_off_values
@@ -190,7 +190,12 @@ newmem:
   mov [rcx+14],#100
 _Exit:
   mov eax,[rcx+18]
+  mov [rcx+1C],eax
   jmp _Back
+game.exe+100:
+  jmp newmem
+  nop
+_Back:
 iEnableOne:
   dd 1
 iEnableTwo:
@@ -200,6 +205,8 @@ pBase:
 iAmount:
   dd 1
 [DISABLE]
+game.exe+100:
+  db 8B 41 18 89 41 1C
 dealloc(newmem)
 dealloc(iEnableOne)
 unregistersymbol(iEnableOne)
@@ -225,7 +232,6 @@ def test_a_number_the_code_only_asks_about_off_and_on_is_a_switch(tmp_path: Path
     ("  cmp dword ptr [iEnableOne],0\n  je _Exit", "  cmp dword ptr [iEnableOne],2\n  je _Exit"),
     ("  cmp dword ptr [iEnableOne],0\n  je _Exit", "  cmp dword ptr [iEnableOne],0\n  jle _Exit"),
     ("  cmp dword ptr [iEnableOne],0\n  je _Exit", "  mov eax,[iEnableOne]\n  test eax,eax\n  je _Exit"),
-    ("  cmp dword ptr [iEnableOne],0\n  je _Exit", "  cmp dword ptr [iEnableOne],0\n  nop\n  je _Exit"),
     ("_Exit:\n", "_Exit:\n  mov [iEnableOne],0\n"),
     ("_Exit:\n", "_Exit:\n  inc [iEnableOne]\n"),
     ("_Exit:\n", "_Exit:\n  mov eax,[iEnableOne+4]\n"),
@@ -234,12 +240,17 @@ def test_a_number_the_code_only_asks_about_off_and_on_is_a_switch(tmp_path: Path
     ("iEnableOne:\n  dd 1", "iEnableOne:\n  dd 5"),
     ("iEnableOne:\n  dd 1", "iEnableOne:\n  db 1"),
     ("iEnableOne:\n  dd 1", "iEnableOne:\n  dd (float)1"),
-], ids=["third number", "threshold", "loaded", "not decided on it", "one-shot", "counter", "neighbour", "address taken",
+], ids=["third number", "threshold", "loaded", "one-shot", "counter", "neighbour", "address taken",
         "pointed at", "declared otherwise", "narrower than the record", "a float"])
 def test_any_other_use_of_the_number_leaves_it_a_number(tmp_path: Path, change: tuple[str, str]):
     assert GATED.count(change[0]) == 1
     found = _switches(_inspect(tmp_path, _script(1, GATED.replace(*change), GATED_RECORDS)))
     assert found == {3: ("1", "0", "code")}
+
+
+def test_a_question_nobody_can_read_leaves_every_number_of_its_hook_alone(tmp_path: Path):
+    unread = GATED.replace("[iEnableOne],0\n  je _Exit", "[iEnableOne],0\n  test rcx,rcx\n  je _Exit")
+    assert _switches(_inspect(tmp_path, _script(1, unread, GATED_RECORDS))) == {}
 
 
 def test_code_elsewhere_in_the_table_counts_too(tmp_path: Path):
@@ -271,7 +282,7 @@ def test_a_record_past_the_symbol_or_of_another_type_stays_a_number(tmp_path: Pa
 def test_a_flag_nothing_tests_is_not_proven(tmp_path: Path):
     assert two_valued_flags(["x:\ndd 1"], [], {"x": 4}) == frozenset()
     assert two_valued_flags(["cmp [x],0\nje out"], [], {"x": 4}) == frozenset()
-    gate = "x:\ndd 1\nhook:\ncmp [x],0\nje out\nmov [rcx],5\nout:\nmov eax,[rcx]\njmp back"
+    gate = _gate("cmp [bFlag],0", "je out", CHEAT, "out:", *GAME, "jmp back").replace("bFlag", "x")
     assert two_valued_flags([gate], [], {"x": 4}) == frozenset({"x"})
     assert two_valued_flags([gate], [], {}) == frozenset()
 
@@ -303,6 +314,23 @@ def test_a_value_typed_while_a_flag_had_a_field_still_means_what_it_did(tmp_path
     assert (2, "value", "0") in _plan(inspection, [running, StartupPreference(2, False, None)], [ConfiguredValue(2, "0")])
 
 
+def test_the_one_value_of_a_list_is_no_setting_once_its_toggle_is_used(tmp_path: Path):
+    """It is what the toggle writes for on, so a cheat switched off has no value left to be given."""
+    only = "<DropDownList ReadOnly=\"1\">3:Hardcore</DropDownList>"
+    script = "[ENABLE]\nalloc(iMode,4)\niMode:\n  dd 0\n[DISABLE]\n"
+    inspection = _inspect(tmp_path, _script(1, script, _entry(2, "Mode", more=only)))
+    running, saved = StartupPreference(1, True, None), [ConfiguredValue(2, "3")]
+    assert next(one for one in inspection.controls if one.id == 2).dropdown_read_only
+    for value in (None, "3"):
+        assert not any(kind == "value" for _, kind, _ in _plan(inspection, [running, StartupPreference(2, False, value)], saved))
+        assert (2, "value", "3") in _plan(inspection, [running, StartupPreference(2, True, value)], saved)
+    # Saved while it had a field, and its toggle never used.
+    assert (2, "value", "3") in _plan(inspection, [running], saved)
+    # A list still typed into is a setting whatever its toggle says.
+    typed = _inspect(tmp_path, _script(1, script, _entry(2, "Mode", more=only.replace(' ReadOnly="1"', ""))))
+    assert (2, "value", "3") in _plan(typed, [running, StartupPreference(2, False, "3")], saved)
+
+
 def test_a_bit_of_the_games_own_memory_is_written_only_for_a_cheat_that_is_on(tmp_path: Path):
     """A `0` there is an item still locked as readily as a cheat switched off.
 
@@ -326,8 +354,7 @@ def test_a_bit_of_the_games_own_memory_is_written_only_for_a_cheat_that_is_on(tm
 
 def test_the_bound_on_off_keys_drops_the_games_own_bits_first(tmp_path: Path, monkeypatch):
     bits = "".join(_entry(index, f'"Bit {index}"', kind="Binary", more="<BitLength>1</BitLength>") for index in range(10, 20))
-    safe = GATED.replace("  jmp _Back\n", "  jmp hookRet\n")
-    inspection = _inspect(tmp_path, bits, _entry(30, '"Own"', more=ON_OFF), _script(1, safe, GATED_RECORDS))
+    inspection = _inspect(tmp_path, bits, _entry(30, '"Own"', more=ON_OFF), _script(1, GATED, GATED_RECORDS))
     offered = dict(switch_off_values(inspection))
     assert {30, *range(10, 20)} <= offered.keys()
     monkeypatch.setattr(session_protocol, "MAX_SWITCH_OFF_VALUES", 3)
@@ -354,6 +381,7 @@ mov ecx,[edi+10]
 mov [edi+14],ecx
 _Exit:
 mov ecx,[edi+14]
+mov [esi],ecx
 jmp _Back
 iEnable:
 dd 1
@@ -361,6 +389,8 @@ aobHook:
 jmp _Hook
 _Back:
 [DISABLE]
+aobHook:
+db 8B 4F 14 89 0E
 """
 
 
@@ -386,67 +416,146 @@ def test_a_flag_proven_safe_is_one_startup_holds_off(tmp_path: Path):
     """What the proof is for: a cheat the user left off is written off, not started with the rest."""
     inspection = _inspect(tmp_path, _script(1, SKIPPED, _entry(2, "Armor", address="iEnable")))
     assert (2, "0") in switch_off_values(inspection)
-    refused = _inspect(tmp_path, _script(1, SKIPPED.replace("mov ecx,[edi+14]\njmp", "jmp"), _entry(2, "Armor", address="iEnable")))
-    assert 2 not in dict(switch_off_values(refused))
+    unset = SKIPPED.replace("mov ecx,[edi+14]\nmov [esi],ecx", "mov [esi],ecx")
+    refused = _inspect(tmp_path, _script(1, unset, _entry(2, "Armor", address="iEnable", more=ON_OFF)))
+    assert 2 in _switches(refused) and 2 not in dict(switch_off_values(refused))
 
 
 # Which of the two numbers is on.
 
-def _gate(*lines: str) -> str:
-    return "\n".join(["[ENABLE]", "bFlag:", "dd 1", "hook:", *lines, "other:", "jmp hook", "[DISABLE]", "other:", "db 89 51 08 90 90"])
+def _gate(*lines: str, code: str = "89 51 08 8B 01") -> str:
+    return "\n".join([
+        "[ENABLE]", "bFlag:", "dd 1", "pNote:", "dq 0", "hook:", *lines, "code:", "jmp hook", "back:", "[DISABLE]", "code:", f"db {code}"])
 
 
 CHEAT = "mov [rcx],5"
-GAME = "mov eax,[rcx]"
+GAME = ("mov [rcx+8],edx", "mov eax,[rcx]")
+# What the game does to the player, then to everybody.
+HURTS = ("sub [rcx],eax", "mov edx,[rcx+8]")
+HURTS_CODE = "29 01 8B 51 08"
 
 
 @pytest.mark.parametrize("gate", [
-    ("cmp [bFlag],0", "je out", CHEAT, "out:", GAME, "jmp back"),
-    ("cmp [bFlag],1", "jne @f", CHEAT, "@@:", GAME, "jmp back"),
-    ("mov [rcx+8],edx", "cmp [bFlag],1", "jne out", CHEAT, "out:", "jmp back"),
-    ("db 89 51 08", "cmp [bFlag],1", "jne out", CHEAT, "out:", "jmp back"),
-    ("cmp [bFlag],1", "jne out", CHEAT, "out:", "cmp dword ptr [rcx],0", "jmp back"),
+    ("cmp [bFlag],0", "je out", CHEAT, "out:", *GAME, "jmp back"),
+    ("cmp [bFlag],1", "jne @f", CHEAT, "@@:", *GAME, "jmp back"),
+    (*GAME, "cmp [bFlag],1", "jne out", CHEAT, "out:", "jmp back"),
+    (GAME[0], "cmp [bFlag],1", "jne out", CHEAT, "out:", GAME[1], "jmp back"),
+    ("cmp [bFlag],1", "jne out", CHEAT, "out:", "db 89 51 08", GAME[1], "jmp code+5"),
     ("cmp [bFlag],1", "jne out", CHEAT, "jmp back", "out:", "readmem(code,5)", "jmp back"),
     ("cmp [bFlag],1", "je cheat", "readmem(code,5)", "jmp back", "cheat:", CHEAT, "jmp back"),
-    ("cmp [bFlag],1", "je out", "db 89 51 08", "out:", "jmp back"),
-], ids=["zero skips", "not one skips", "the game's write first", "the game's bytes first", "the game's comparison last",
-        "two ways out", "one goes to the cheat", "one leaves the game's code out"])
+    ("cmp [bFlag],1", "je out", "db 89 51 08 8B 01", "out:", "jmp back"),
+    ("cmp [bFlag],1", "je out", *GAME, "out:", "jmp back"),
+    ("push rdx", "mov rdx,[pNote]", "mov [pNote],rcx", "cmp [bFlag],1", "jne out", "mov [rcx],rdx", "out:", "pop rdx", *GAME, "jmp back"),
+    ("mov eax,[pNote]", "cmp [bFlag],1", "jne out", "mov [rcx],eax", "out:", *GAME, "jmp back"),
+    ("cmp rcx,[pNote]", "jne out", "cmp [bFlag],1", "jne out", CHEAT, "out:", *GAME, "jmp back"),
+    ("cmp [pNote],0", "je past", "mov [rcx+4],6", "past:", "cmp [bFlag],1", "jne out", CHEAT, "out:", *GAME, "jmp back"),
+], ids=["zero skips", "not one skips", "the game's code first", "half of it first", "in bytes and in words",
+        "two ways out", "one goes to the cheat", "one leaves the game's bytes out", "one leaves the game's words out",
+        "a register saved", "a register the game sets anyway", "inside another question", "after another cheat"])
 def test_one_is_on_where_every_test_says_so(gate: tuple[str, ...]):
     assert two_valued_flags([_gate(*gate)], [], {"bflag": 4}) == frozenset({"bflag"})
 
 
 @pytest.mark.parametrize("gate", [
-    ("cmp [bFlag],1", "je out", CHEAT, "out:", GAME, "jmp back"),
-    ("cmp [bFlag],0", "jne @f", CHEAT, "@@:", GAME, "jmp back"),
+    ("cmp [bFlag],1", "je out", CHEAT, "out:", *GAME, "jmp back"),
+    ("cmp [bFlag],0", "jne @f", CHEAT, "@@:", *GAME, "jmp back"),
     ("cmp [bFlag],1", "je out", CHEAT, "jmp back", "out:", "readmem(code,5)", "jmp back"),
-    ("cmp [bFlag],0", "je out", "db 89 51 08", "out:", "jmp back"),
+    ("cmp [bFlag],0", "je out", "db 89 51 08 8B 01", "out:", "jmp back"),
+    ("cmp [bFlag],0", "je out", GAME[0], "out:", GAME[1], "jmp back"),
     ("cmp [bFlag],0", "je out", CHEAT, "out:", "jmp back"),
-    ("cmp [bFlag],1", "je out", "db C7 01 05 00 00 00", "jmp back", "out:", GAME, "jmp back"),
-    ("cmp [bFlag],1", "je out", "db C7 01 05 00 00 00", "out:", GAME, "jmp back"),
-    ("cmp [bFlag],0", "je out", CHEAT, "out:"),
-    ("cmp [bFlag],0", "je out", CHEAT, "jmp back", "out:", GAME, "jmp back"),
-    ("cmp [bFlag],0", "je out", CHEAT, "jmp done", "out:", "readmem(code,5)", "done:", "jmp back"),
-    ("cmp [bOther],0", "je past", "mov [rcx+4],6", "past:", "cmp [bFlag],0", "je out", CHEAT, "out:", "jmp back"),
-    ("cmp [bFlag],0", "je back", CHEAT, GAME, "jmp back"),
-    ("again:", GAME, "cmp [bFlag],0", "je again", CHEAT, "jmp back"),
-], ids=["one skips", "not zero skips", "one goes to the game's code", "zero leaves the game's code out", "no game's code read",
-        "the cheat in bytes, two ways out", "the cheat in bytes", "no way back",
-        "neither side known", "the sides meet", "another cheat's line", "out of the script", "backwards"])
+    ("cmp [bFlag],0", "je out", CHEAT, "out:", GAME[0], "mov eax,[rdi]", "jmp back"),
+    ("cmp [bFlag],0", "je out", CHEAT, "out:", GAME[1], GAME[0], "jmp back"),
+    ("cmp [bFlag],0", "je out", CHEAT, "out:", *GAME),
+    ("cmp [bFlag],0", "je out", CHEAT, "out:", *GAME, "jmp code+9"),
+    ("cmp [bFlag],0", "je out", CHEAT, "jmp done", "out:", "cmp [pNote],0", "je done", *GAME, "done:", "jmp back"),
+    ("mov [rcx+4],6", "cmp [bFlag],0", "je out", CHEAT, "out:", *GAME, "jmp back"),
+    ("mov [code+20],0", "cmp [bFlag],0", "je out", CHEAT, "out:", *GAME, "jmp back"),
+    ("push rdx", "xor edx,edx", "cmp [bFlag],0", "je out", "mov edx,[rsp]", "out:", *GAME, "pop rdx", "jmp back"),
+    ("cmp [pNote],0", "je past", "xor edx,edx", "past:", "cmp [bFlag],0", "je out", "mov edx,[rsi]", "out:", *GAME, "jmp back"),
+    ("push rdx", "xor edx,edx", "cmp [bFlag],0", "je out", CHEAT, "out:", *GAME, "pop rdx", "jmp back"),
+    ("xor edx,edx", "push rdx", "cmp [bFlag],0", "je out", CHEAT, "out:", "pop rdx", *GAME, "jmp back"),
+    ("cmp [bFlag],0", "je out", CHEAT, "out:", *GAME, "xor edx,edx", "jmp back"),
+    ("push rdx", "cmp [bFlag],0", "je out", CHEAT, "out:", *GAME, "jmp back"),
+    ("push rsi", "xor esi,esi", "cmp [bFlag],0", "je out", "mov esi,1", "mov [rcx+4],6", "out:", "cmp esi,0", "jne past", CHEAT, "past:",
+     "pop rsi", *GAME, "jmp back"),
+    ("push rsi", "xor esi,esi", "cmp [bFlag],0", "je out", "mov esi,1", "mov [rcx+4],6", "out:", "cmp rcx,[pNote]", "je mid",
+     "mov esi,[rbx]", "mid:", "cmp esi,0", "jne past", CHEAT, "past:", "pop rsi", *GAME, "jmp back"),
+    ("cmp [bFlag],0", "je out", "mov [pNote],1", "mov [rcx+4],6", "out:", "cmp [pNote],0", "jne past", CHEAT, "past:", *GAME, "jmp back"),
+    ("cmp [bFlag],0", "je back", CHEAT, *GAME, "jmp back"),
+    ("again:", *GAME, "cmp [bFlag],0", "je again", CHEAT, "jmp back"),
+], ids=["one skips", "not zero skips", "one goes to the game's code", "zero leaves the game's code out", "zero leaves half of it out",
+        "the game's code not run", "other code than the game's", "in another order", "no way back", "back to somewhere else",
+        "the game's code only sometimes", "a change either way", "the game's code changed either way", "a register put back", "another cheat's register put back",
+        "the game's code on a register of the hook's", "a register saved too late", "a register left changed", "the stack left changed",
+        "a question about what was skipped", "one asked about it on one way only", "a note about what was skipped", "out of the script", "backwards"])
 def test_a_number_whose_on_side_is_not_proven_stays_a_number(gate: tuple[str, ...]):
     assert two_valued_flags([_gate(*gate)], [], {"bflag": 4}) == frozenset()
 
 
+@pytest.mark.parametrize("original", [HURTS, ("db 29 01", HURTS[1])], ids=["in words", "in bytes"])
+def test_skipping_the_games_own_instruction_is_the_cheat(original: tuple[str, ...]):
+    """What a jump passes over is as readily the game's damage as the cheat, and then passing over it is the cheat."""
+    def flag(jump: str, code: str = HURTS_CODE):
+        return two_valued_flags([_gate("cmp [bFlag],0", jump, original[0], "out:", original[1], "jmp back", code=code)], [], {"bflag": 4})
+
+    assert flag("je out") == frozenset()
+    assert flag("jne out") == frozenset({"bflag"})
+    # The same lines where the game's code was something else say nothing.
+    assert flag("jne out", "29 02 8B 51 08") == flag("je out", "29 02 8B 51 08") == frozenset()
+
+
+def test_a_question_worded_like_the_games_own_comparison_is_still_the_hooks():
+    gate = ("cmp dword ptr [rcx],0", "je out", "cmp [bFlag],1", "jne out", CHEAT, "out:", "cmp dword ptr [rcx],0", "mov eax,[rcx]", "jmp back")
+    assert two_valued_flags([_gate(*gate, code="83 39 00 8B 01")], [], {"bflag": 4}) == frozenset({"bflag"})
+
+
+def test_what_the_hook_was_written_over_has_to_be_known():
+    gate = ("cmp [bFlag],0", "je out", CHEAT, "out:", *GAME, "jmp back")
+    proven = lambda script: two_valued_flags([script], [], {"bflag": 4}) == frozenset({"bflag"})
+    script = _gate(*gate)
+    assert proven(script)
+    assert proven(script.replace("db 89 51 08 8B 01", "db was").replace("[ENABLE]", "define(was,89 51 08 8B 01)\n[ENABLE]"))
+    assert not proven(script.replace("db 89 51 08 8B 01", "dealloc(hook)"))
+    assert not proven(script.replace("[DISABLE]\ncode:", "[DISABLE]\nelsewhere:"))
+    assert not proven(script + "\ncode:\ndb 89 51 08 8B 02")
+    assert not proven(script.replace("jmp hook", "jmp hook\nnop"))
+    assert not proven(script.replace("db 89 51 08 8B 01", "db 89 51 08 8B 01 29 01"))
+    assert not proven(script.replace("back:\n", "back:\nother:\njmp hook\n"))
+    assert not proven(script.replace("code:\njmp hook\n", "alloc(code,64)\ncode:\njmp hook\n"))
+    # A label standing above the place is where the hook before it goes back to.
+    above = script.replace("code:\njmp hook", "label(after)\nafter:\ncode:\njmp hook")
+    assert proven(above)
+    assert not proven(above.replace("jmp back", "jmp after+5"))
+    # One declared for the place and written under it is another name of it.
+    named = script.replace("code:\njmp hook", "label(site)\ncode:\nsite:\njmp hook").replace("[DISABLE]\ncode:", "[DISABLE]\nsite:")
+    assert proven(named) and proven(named.replace("jmp back", "jmp site+5"))
+
+
+def test_a_script_that_breaks_off_inside_its_hook_is_still_read():
+    """A table is somebody's download, and one line missing at its end is no reason to refuse the rest of it."""
+    script = "\n".join([
+        "[ENABLE]", "bFlag:", "dd 1", "code:", "jmp hook", "back:", "hook:", "cmp [bFlag],1", "jne out", CHEAT, "out:", "readmem(code,5)", "jmp back"])
+    assert two_valued_flags([script], [], {"bflag": 4}) == frozenset({"bflag"})
+    for end in ("cmp eax,1", "cmp eax,1\nje", "push rax", "je back", "@@:"):
+        for cut in range(script.count("\n") + 1):
+            broken = "\n".join([*script.split("\n")[:cut], end])
+            assert two_valued_flags([broken], [], {"bflag": 4}) == frozenset()
+
+
 def test_two_hooks_that_disagree_prove_neither_side(tmp_path: Path):
-    forward = ("cmp [bFlag],1", "jne out", CHEAT, "out:", GAME, "jmp back")
-    inverse = ("second:", "cmp [bFlag],1", "je out2", CHEAT, "out2:", GAME, "jmp back")
-    assert two_valued_flags([_gate(*forward, *inverse)], [], {"bflag": 4}) == frozenset()
+    forward = ("cmp [bFlag],1", "jne out", CHEAT, "out:", *GAME, "jmp back")
+    second = ("second:", "cmp [bFlag],1", "jne out2", CHEAT, "out2:", "mov [rcx+10],edx", "mov eax,[rcx]", "jmp after")
+    site, restored = "back:\nelsewhere:\njmp second\nafter:\n", "\nelsewhere:\ndb 89 51 10 8B 01"
+    both = lambda other: two_valued_flags([_gate(*forward, *other).replace("back:\n", site) + restored], [], {"bflag": 4})
+    assert both(second) == frozenset({"bflag"})
+    assert both(tuple(line.replace("jne", "je") for line in second)) == frozenset()
     # And a table's record of it is the field it was, with nothing written by itself.
     def switches(*gate: str):
         script = _gate(*gate).replace("[ENABLE]", "[ENABLE]\nalloc(bFlag,4)")
         return _inspect(tmp_path, _script(1, script, _entry(2, "bFlag", address="bFlag")))
 
     assert _switches(switches(*forward)) == {2: ("1", "0", "code")}
-    inspection = switches("cmp [bFlag],1", "je out", CHEAT, "out:", GAME, "jmp back")
+    inspection = switches("cmp [bFlag],1", "je out", CHEAT, "out:", *GAME, "jmp back")
     assert _switches(inspection) == {} and switch_off_values(inspection) == ()
     assert _plan(inspection, [StartupPreference(1, True, None)]) == []
 
@@ -487,6 +596,39 @@ def test_an_off_key_wider_than_its_flag_is_not_safe_to_write(tmp_path: Path, rec
         assert read(narrow, record.replace("4 Bytes", "Byte"), detached) == (True, [(2, "value", "0")], ())
 
 
+@pytest.mark.parametrize("compared, data, held", [
+    ("byte ptr ", "db 01 07 08 09", 1), ("byte ptr ", "db 1 0 0 0", 1), ("byte ptr ", "db 1 { flag default on }", 1),
+    ("byte ptr ", "db 1 // flag default on", 1), ("byte ptr ", "dd 00000101", 1), ("byte ptr ", "dd 1", 4), ("byte ptr ", "dd 1 7", 4),
+    ("dword ptr ", "db 01 07 08 09", 0), ("dword ptr ", "db 1 0 0 0", 4), ("dword ptr ", "db 1 0 0", 0), ("", "db 1", 0), ("", "dd 1", 4),
+    ("dword ptr ", "dd #1 /* on */", 4), ("word ptr ", "db 1 0 9 9", 2),
+])
+def test_only_the_flags_own_bytes_count_as_its_place(tmp_path: Path, compared: str, data: str, held: int):
+    """What stands beside a flag is not its place, however the script wrote it down.
+
+    Asked of each reading that lets a switch be written by itself: the one that
+    walks every path, the one that skips the cheat and the one that has no list.
+    """
+    walked = (
+        f"[ENABLE]\nalloc(bFlag,16)\nhook:\ncmp {compared}[bFlag],1\njne out\nmov [rcx],5\nout:\nmov [rcx+8],edx\njmp hookRet\n"
+        f"bFlag:\n{data}\npNext:\ndd 0\n[DISABLE]")
+    skipped = SKIPPED.replace("dword ptr ", compared).replace("iEnable:\ndd 1", f"iEnable:\n{data}\npNext:\ndd 0").replace("iEnable", "bFlag")
+    # Nothing here compares eight bytes, and no shorter record is refused.
+    for kind, size in (("Byte", 1), ("2 Bytes", 2), ("4 Bytes", 4), ("8 Bytes", 8)):
+        listed, bare = _entry(2, "Cheat", address="bFlag", kind=kind, more=ON_OFF), _entry(2, "Cheat", address="bFlag", kind=kind)
+        safe = lambda script: next(one for one in _inspect(tmp_path, _script(1, script, listed)).controls if one.id == 2).switch_off_is_safe
+        assert safe(skipped) is (size <= held), (kind, "skips")
+        if compared:
+            assert safe(walked) is (size <= held), (kind, "walks")
+        # With no list to go by, what it starts at has to be one of the two as well.
+        assert bool(_switches(_inspect(tmp_path, _script(1, skipped, bare)))) is (size <= held and "101" not in data), (kind, "no list")
+
+
+def test_a_flag_compared_in_another_script_is_as_wide_as_it_is_there(tmp_path: Path):
+    declares = "[ENABLE]\nalloc(bFlag,16)\nregistersymbol(bFlag)\nbFlag:\ndd 00000101\n[DISABLE]"
+    hook = _narrow("db 1").replace("alloc(bFlag,16)\n", "").replace("bFlag:\ndb 1\ndb 7\n", "")
+    assert bytes_held([declares]) == {"bflag": 4} and bytes_held([declares, hook]) == {"bflag": 1}
+
+
 def test_two_records_of_one_flag_that_disagree_leave_it_alone(tmp_path: Path):
     flag = _entry(2, "Cheat", address="bFlag", more=ON_OFF)
     safe = lambda entries: {one.id: one.switch_off_is_safe for one in _inspect(tmp_path, _script(1, _narrow("dd 1"), entries)).controls if one.id != 1}
@@ -524,6 +666,44 @@ def test_a_default_that_is_another_number_is_not_taken_for_a_key(tmp_path: Path)
     bit = "<BitStart>1</BitStart><BitLength>1</BitLength>"
     assert declared("dd #1", more=bit, kind="Binary") == "0"
     assert declared("dd #2", more=bit, kind="Binary") == "1"
+
+
+@pytest.mark.parametrize("data, bit, on", [
+    ("dd 1", 0, True), ("dd 1", 1, False), ("dd 2", 0, False), ("dd 2", 1, True), ("dd 3", 0, True), ("dd 3", 1, True),
+    ("dd 10", 4, True), ("dd #10", 3, True), ("dd #10", 0, False), ("db 1 2", 9, True), ("db 1 2", 0, True), ("db 1\ndb 1", 8, True),
+    ("dd 3 // two flags", 0, True), ("dd { both } 3", 0, True),
+])
+def test_a_bit_starts_as_what_the_script_declares_there(tmp_path: Path, data: str, bit: int, on: bool):
+    """One of the bits packed into a number, whichever way its record came to be a switch."""
+    bits = f"<BitStart>{bit}</BitStart><BitLength>1</BitLength>"
+    records = {
+        "bare": _entry(2, "Cheat", address="bFlag", kind="Binary", more=bits),
+        "list": _entry(2, "Cheat", address="bFlag", kind="Binary", more=ON_OFF + bits),
+        "link": _entry(2, "Cheat", address="bFlag", kind="Binary", more=f"<DropDownListLink>List</DropDownListLink>{bits}"),
+        "inverted": _entry(2, "Cheat", address="bFlag", kind="Binary", more=f"<DropDownList>1:Disabled\n0:Enabled</DropDownList>{bits}"),
+    }
+    for source, record in records.items():
+        for detached in (False, True):
+            script = _narrow(data).replace("db 7\n", "")
+            inspection = _inspect(
+                tmp_path, _group(9, "List", ON_OFF), _script(1, script, "" if detached else record), record if detached else "")
+            control = next(one for one in inspection.controls if one.id == 2)
+            is_on = on is not (source == "inverted")
+            assert control.declared_default == (control.switch_on_value if is_on else control.switch_off_value), (source, detached)
+            plan = _plan(inspection, [StartupPreference(1, True, None)])
+            held_off = [(2, "value", control.switch_off_value)] if is_on and control.switch_off_is_safe else []
+            assert plan == held_off, (source, detached)
+            profile = GameProfile(
+                app_id=1, name="Game", is_shortcut=False, table_sha256=inspection.sha256, target_process="game.exe",
+                execution_consent_sha256=inspection.sha256, autoload_enabled=True, remembered=[StartupPreference(1, True, None)])
+            assert startup_left_on(profile, inspection) == ((2,) if is_on and not control.switch_off_is_safe else ()), (source, detached)
+
+
+@pytest.mark.parametrize("data, bit", [("dd (float)1", 0), ("db 1", 8), ("dd bOther", 0)])
+def test_a_bit_nothing_declares_is_not_said_to_be_on_or_off(tmp_path: Path, data: str, bit: int):
+    record = _entry(2, "Cheat", address="bFlag", kind="Binary", more=f"<BitStart>{bit}</BitStart><BitLength>1</BitLength>")
+    inspection = _inspect(tmp_path, _script(1, _narrow(data).replace("db 7\n", ""), record))
+    assert next(one for one in inspection.controls if one.id == 2).declared_default is None
 
 
 # What startup writes for a cheat the profile holds on.

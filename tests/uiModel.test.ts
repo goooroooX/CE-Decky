@@ -8,6 +8,7 @@ import {
   sameWrittenValue,
   soleListedValue,
   switchDisagreement,
+  switchesFrozenAsTyped,
   switchesStillTyped,
   selfTestCheckLabel,
   selfTestSummary,
@@ -1233,6 +1234,48 @@ describe("compact cheat rows", () => {
     expect([...switchesStillTyped(controls, new Map([[2, "0"]]), [{ record_id: 2, active: false, value: null }])]).toEqual([2]);
     expect([...switchesStillTyped(controls, new Map([[2, "0"]]), [{ record_id: 2, active: true, value: "1" }])]).toEqual([]);
     expect(settingsForStartedScripts([script], controls, after, typed, new Set())).toEqual([]);
+  });
+
+  it("knows a cheat kept off at a typed number from one left on", () => {
+    const flag = {
+      ...base, id: 2, path: ["God mode"], structure: ["God mode"],
+      switch_on_value: "1", switch_off_value: "0", switch_source: "code" as const,
+    };
+    const frozen = (remembered: any[], typed: [number, string][] = [], startup: any[] = [], control: any = flag) =>
+      [...switchesFrozenAsTyped([control], startup, remembered, new Map(typed))];
+    const on = (value: string | null) => [{ record_id: 2, active: true, value }];
+    expect(frozen(on("0"), [[2, "0"]])).toEqual([2]);
+    expect(frozen(on(null), [[2, "0"]])).toEqual([2]);
+    expect(frozen(on("7"), [[2, "7"]])).toEqual([2]);
+    expect(frozen(on("0"), [], [{ record_id: 2, active: null, value: "0" }])).toEqual([2]);
+    expect(frozen([], [[2, "0"]], on(null))).toEqual([2]);
+    // The toggle was used since, or nothing was typed, or it was typed on.
+    expect(frozen(on("1"), [[2, "0"]])).toEqual([]);
+    expect(frozen(on("0"))).toEqual([]);
+    expect(frozen(on(null), [[2, "1"]])).toEqual([]);
+    expect(frozen([{ record_id: 2, active: false, value: "0" }], [[2, "0"]])).toEqual([]);
+    // An author's own on/off list never had a field, and a number has no toggle key.
+    expect(frozen(on("0"), [[2, "0"]], [], { ...flag, switch_source: "list" })).toEqual([]);
+    expect(frozen(on("0"), [[2, "0"]], [], { ...flag, switch_on_value: null, switch_source: null })).toEqual([]);
+    // What its read-only list does not declare is never written.
+    const listed = { ...flag, switch_source: "link", kind: "dropdown", dropdown_read_only: true, dropdown_values: [["0", "Off"], ["1", "On"]] };
+    expect(frozen(on("7"), [[2, "7"]], [], listed)).toEqual([]);
+    expect(frozen(on("0"), [[2, "0"]], [], listed)).toEqual([2]);
+  });
+
+  it("gives a started script the one value of a list only until its toggle is used", () => {
+    const script = { ...base, id: 1, path: ["Enable"], structure: ["Enable"], kind: "script" as const, has_assembler_script: true };
+    const only = {
+      ...base, id: 2, path: ["Enable", "Mode"], structure: ["Enable", "Mode"], kind: "dropdown" as const,
+      dropdown_values: [["3", "Hardcore"]] as [string, string][], dropdown_read_only: true,
+    };
+    const saved = new Map([[2, "3"]]);
+    const after = new Map<number, boolean | null>([[1, true], [2, false]]);
+    const given = (remembered: any[]) => settingsForStartedScripts(
+      [script], [script, only], after, saved, new Set(), switchesStillTyped([script, only], saved, remembered));
+    expect(given([])).toEqual([{ control: only, value: "3", running: [] }]);
+    expect(given([{ record_id: 2, active: false, value: "3" }])).toEqual([]);
+    expect(given([{ record_id: 2, active: true, value: "3" }])).toEqual([]);
   });
 
   it("writes the key the author gave each side, whatever its number", () => {

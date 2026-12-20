@@ -1952,12 +1952,14 @@ export function soleListedValue(control: TableControl): string | null {
 }
 
 /**
- * Switches a value typed into a field still answers for.
+ * Toggles a value typed into a field still answers for.
  *
  * Until 0.9.40 a switch without a list of its own was drawn with a field, and
  * the value typed there was written while its script ran, whatever the toggle
  * said. It is still the answer until the toggle is touched, and after that only
- * where the two agree, here as in Auto-load (`_typed_for_startup`).
+ * where the two agree, here as in Auto-load (`_typed_for_startup`). A read-only
+ * list with one entry lost its field the same way, and its one value is never
+ * an answer for off.
  */
 export function switchesStillTyped(
   controls: readonly TableControl[],
@@ -1967,10 +1969,38 @@ export function switchesStillTyped(
   const toggled = new Map(remembered.map((item) => [item.record_id, item.active]));
   return new Set(controls.flatMap((control) => {
     const typed = control.id === null ? undefined : configured.get(control.id);
-    if (control.id === null || typed === undefined || !controlIsSwitch(control)
-      || control.switch_source == null || control.switch_source === "list") return [];
+    if (control.id === null || typed === undefined) return [];
     const active = toggled.get(control.id) ?? null;
+    if (soleListedValue(control) !== null) return active === null ? [control.id] : [];
+    if (!controlIsSwitch(control) || control.switch_source == null || control.switch_source === "list") return [];
     return active === null || (!active && typed === switchValueFor(control, false)) ? [control.id] : [];
+  }));
+}
+
+/**
+ * Switches remembered on that are frozen at a number typed there, not at their on key.
+ *
+ * Freezing a flag at `0` is how such a cheat was kept off while its record had
+ * a field, so being remembered on says nothing about the cheat being on.
+ * Auto-load goes on writing that number until the toggle is used
+ * (`_startup_value`), and a screen that offered the cheat as one left on would
+ * switch on what was being kept off.
+ */
+export function switchesFrozenAsTyped(
+  controls: readonly TableControl[],
+  startup: readonly StartupPreference[],
+  remembered: readonly StartupPreference[],
+  configured: ReadonlyMap<number, string>,
+): Set<number> {
+  const typedAtStartup = new Map(startup.flatMap((item) => item.active === null && item.value !== null ? [[item.record_id, item.value] as const] : []));
+  const merged = new Map(effectiveStartupPreferences(startup, remembered).map((item) => [item.record_id, item]));
+  return new Set(controls.flatMap((control) => {
+    const preference = control.id === null ? undefined : merged.get(control.id);
+    if (control.id === null || preference?.active !== true || !controlIsSwitch(control)
+      || control.switch_source == null || control.switch_source === "list") return [];
+    const typed = configured.get(control.id) ?? typedAtStartup.get(control.id) ?? null;
+    return declaredValue(control, typed) !== null && typed !== control.switch_on_value
+      && (preference.value === null || preference.value === typed) ? [control.id] : [];
   }));
 }
 
@@ -3058,7 +3088,7 @@ export function settingsForStartedScripts(
     if (control.id === null || skip.has(control.id) || activeById.get(control.id) === true) return [];
     const value = configured.get(control.id);
     if (value == null || displayableControlValue(declaredValue(control, value)) === null
-      || !(controlNeedsValueInput(control) || stillTyped.has(control.id))) return [];
+      || !(controlNeedsValueInput(control) && soleListedValue(control) === null || stillTyped.has(control.id))) return [];
     const scripts = enclosingScripts(control, controls);
     if (!scripts.some((script) => startedIds.has(script.id!))) return [];
     if (!everyScriptAroundRuns(control, controls, activeById)) return [];

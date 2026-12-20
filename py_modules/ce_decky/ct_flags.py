@@ -29,7 +29,8 @@ from __future__ import annotations
 import re
 from typing import Iterable
 
-from .ct_hooks import MAX_FLAG_TESTS, Gates
+from .ct_gates import Gates
+from .ct_hooks import MAX_FLAG_TESTS, compared_bytes, declared_at, flag_bytes, without_comments
 
 # A script longer than this is not read, and then nothing about the table is:
 # a mention this did not look at is one it cannot call a comparison.
@@ -38,14 +39,11 @@ MAX_SCRIPT_CHARS = 2_000_000
 _WORD = re.compile(r"[A-Za-z_]\w*")
 _DECLARES = re.compile(
     r"^(?:alloc|globalalloc|label|registersymbol|unregistersymbol|dealloc)\s*\([^()]*\)$", re.IGNORECASE)
-_PLACEMENT = re.compile(r"^([A-Za-z_]\w*)\s*:\s*(.*)$")
-_DATA = re.compile(r"^d([bwdq])\s+(.+)$", re.IGNORECASE)
-_DATA_BYTES = {"b": 1, "w": 2, "d": 4, "q": 8}
+_PLACEMENT = re.compile(r"^([A-Za-z_]\w*)\s*:")
 _TEST = re.compile(
     r"^cmp\s+(?:(?:byte|word|dword|qword)\s+(?:ptr\s*)?)?\[\s*([A-Za-z_]\w*)\s*\]\s*,\s*"
     r"(?:(?:byte|word|dword|qword)\s+)?(\S+)$", re.IGNORECASE)
 _EQUALITY_BRANCH = re.compile(r"^j(?:e|ne|z|nz)\s+\S", re.IGNORECASE)
-_BLOCK_COMMENT = re.compile(r"\{(?!\$)[^{}]*\}")
 _ZERO_OR_ONE = re.compile(r"^(?:\(int\))?[#$]?(?:0x)?0*([01])$|^(?:\(int\))?[#$]?(?:0x)?(0)+$", re.IGNORECASE)
 
 
@@ -60,12 +58,7 @@ def zero_or_one(text: str | None) -> str | None:
 
 
 def _lines(script: str) -> list[str]:
-    # A brace in Lua is a table rather than a comment, and cutting one out would
-    # hide the mention inside it. A script that switches to Lua anywhere keeps
-    # its braces, and a commented mention in it refuses the symbol instead.
-    if "{$lua" not in script.casefold():
-        script = _BLOCK_COMMENT.sub("", script)
-    return [line for raw in script.splitlines() if (line := raw.split("//", 1)[0].strip())]
+    return [line for raw in without_comments(script).splitlines() if (line := raw.strip())]
 
 
 def two_valued_flags(
@@ -74,13 +67,14 @@ def two_valued_flags(
     """The candidates, casefolded, that no code of this table can tell apart beyond 0 for off and 1 for on.
 
     `candidates` is each symbol a record stands at, casefolded, with how many
-    bytes that record reads and writes: a record wider than the number the
-    script declares reads its neighbour as well, so it is not that flag.
+    bytes that record reads and writes: a record wider than the flag
+    (`flag_bytes`) reads its neighbour as well, so it is not that flag.
     """
     if not candidates:
         return frozenset()
     tested: set[str] = set()
-    placed: set[str] = set()
+    placed: dict[str, list[list[tuple[int, str]]]] = {}
+    compared: dict[str, int] = {}
     refused: set[str] = set()
     tests = 0
     for text in lua:
@@ -100,21 +94,23 @@ def two_valued_flags(
                 symbol = placement.group(1).casefold()
                 # What else the line names is a use of it, such as a pointer.
                 refused |= named - {symbol}
-                data = _DATA.match(placement.group(2) or following)
-                values = data.group(2).split() if data else []
-                if (data is None or zero_or_one(values[0]) is None
-                        or len(values) * _DATA_BYTES[data.group(1).lower()] < candidates.get(symbol, 0)):
+                values = declared_at(lines, index)
+                if not values or zero_or_one(values[0][1]) is None:
                     refused.add(symbol)
-                placed.add(symbol)
+                placed.setdefault(symbol, []).append(values)
                 continue
             test = _TEST.match(line)
             number = zero_or_one(test.group(2)) if test else None
             if test and number is not None and _EQUALITY_BRANCH.match(following):
                 tests += 1
+                if found := compared_bytes(line):
+                    compared[found[0]] = min(found[1], compared.get(found[0], found[1]))
                 gates = gates or Gates(lines)
                 if tests > MAX_FLAG_TESTS or gates.cheat_side(index, number) != "1":
                     refused.add(test.group(1).casefold())
                 tested.add(test.group(1).casefold())
                 continue
             refused |= named
-    return frozenset((tested & placed & candidates.keys()) - refused)
+    return frozenset(
+        symbol for symbol in (tested & placed.keys() & candidates.keys()) - refused
+        if all(flag_bytes(values, compared[symbol]) >= candidates[symbol] for values in placed[symbol]))

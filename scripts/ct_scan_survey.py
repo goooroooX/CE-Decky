@@ -524,7 +524,8 @@ def _corpus(roots: list[Path], one, *, progress: bool = False) -> dict[str, obje
             "host": platform.platform(), "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "corpus_sha256": sha256("\n".join(sorted(seen)).encode()).hexdigest(),
             "source_sha256": {name: sha256((ROOT / "py_modules" / "ce_decky" / name).read_bytes()).hexdigest()
-                              for name in ("ct_inspector.py", "ct_flags.py", "ct_hooks.py", "profiles.py", "session_protocol.py")
+                              for name in ("ct_inspector.py", "ct_flags.py", "ct_gates.py", "ct_encode.py", "ct_hooks.py",
+                                           "profiles.py", "session_protocol.py")
                               # A baseline from before a file existed has none to name.
                               if (ROOT / "py_modules" / "ce_decky" / name).is_file()}, "results": tables}
 

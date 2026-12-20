@@ -2249,11 +2249,13 @@ def _typed_for_startup(control: object, preference: StartupPreference, typed: st
 
     A switch with a list of its own never had a field, so nothing typed for it
     means anything. For any other switch the typed value is the answer until
-    its toggle is touched, and from then on only where the two agree.
+    its toggle is touched, and from then on only where the two agree. The one
+    value of a read-only list is what its toggle writes for on, so touched and
+    off it has none.
     """
     off = _switch_off_key(control)
     if off is None:
-        return typed
+        return typed if preference.active is None or _sole_listed_value(control) is None else None
     if getattr(control, "switch_source", None) == "list":
         return None
     return typed if preference.active is None or typed == off else None

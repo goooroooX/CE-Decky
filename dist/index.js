@@ -4988,22 +4988,49 @@ function soleListedValue(control) {
         ? control.dropdown_values[0][0] : null;
 }
 /**
- * Switches a value typed into a field still answers for.
+ * Toggles a value typed into a field still answers for.
  *
  * Until 0.9.40 a switch without a list of its own was drawn with a field, and
  * the value typed there was written while its script ran, whatever the toggle
  * said. It is still the answer until the toggle is touched, and after that only
- * where the two agree, here as in Auto-load (`_typed_for_startup`).
+ * where the two agree, here as in Auto-load (`_typed_for_startup`). A read-only
+ * list with one entry lost its field the same way, and its one value is never
+ * an answer for off.
  */
 function switchesStillTyped(controls, configured, remembered) {
     const toggled = new Map(remembered.map((item) => [item.record_id, item.active]));
     return new Set(controls.flatMap((control) => {
         const typed = control.id === null ? undefined : configured.get(control.id);
-        if (control.id === null || typed === undefined || !controlIsSwitch(control)
-            || control.switch_source == null || control.switch_source === "list")
+        if (control.id === null || typed === undefined)
             return [];
         const active = toggled.get(control.id) ?? null;
+        if (soleListedValue(control) !== null)
+            return active === null ? [control.id] : [];
+        if (!controlIsSwitch(control) || control.switch_source == null || control.switch_source === "list")
+            return [];
         return active === null || (!active && typed === switchValueFor(control, false)) ? [control.id] : [];
+    }));
+}
+/**
+ * Switches remembered on that are frozen at a number typed there, not at their on key.
+ *
+ * Freezing a flag at `0` is how such a cheat was kept off while its record had
+ * a field, so being remembered on says nothing about the cheat being on.
+ * Auto-load goes on writing that number until the toggle is used
+ * (`_startup_value`), and a screen that offered the cheat as one left on would
+ * switch on what was being kept off.
+ */
+function switchesFrozenAsTyped(controls, startup, remembered, configured) {
+    const typedAtStartup = new Map(startup.flatMap((item) => item.active === null && item.value !== null ? [[item.record_id, item.value]] : []));
+    const merged = new Map(effectiveStartupPreferences(startup, remembered).map((item) => [item.record_id, item]));
+    return new Set(controls.flatMap((control) => {
+        const preference = control.id === null ? undefined : merged.get(control.id);
+        if (control.id === null || preference?.active !== true || !controlIsSwitch(control)
+            || control.switch_source == null || control.switch_source === "list")
+            return [];
+        const typed = configured.get(control.id) ?? typedAtStartup.get(control.id) ?? null;
+        return declaredValue(control, typed) !== null && typed !== control.switch_on_value
+            && (preference.value === null || preference.value === typed) ? [control.id] : [];
     }));
 }
 /** Both keys of a switch record, for a desired state to carry, else undefined. */
@@ -5968,7 +5995,7 @@ function settingsForStartedScripts(started, controls, activeById, configured, sk
             return [];
         const value = configured.get(control.id);
         if (value == null || displayableControlValue(declaredValue(control, value)) === null
-            || !(controlNeedsValueInput(control) || stillTyped.has(control.id)))
+            || !(controlNeedsValueInput(control) && soleListedValue(control) === null || stillTyped.has(control.id)))
             return [];
         const scripts = enclosingScripts(control, controls);
         if (!scripts.some((script) => startedIds.has(script.id)))
@@ -12623,6 +12650,17 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         const saved = (value) => control ? declaredValue(control, value ?? null) : value;
         return pinnedControlValue(live, saved(remembered.find((item) => item.record_id === recordId)?.value), saved(configuredByIdRef.current.get(recordId)));
     };
+    /**
+     * The value a toggle brings with it, where its read-only list has one entry.
+     *
+     * Never counted as typed: it is written with the press that switches the
+     * cheat on and is nothing by itself. Saved as a setting it outlived that
+     * press, and a script started later wrote it for a cheat that was off.
+     */
+    const onlyValueOf = (recordId) => {
+        const control = controlById.get(recordId);
+        return control ? soleListedValue(control) : null;
+    };
     // A record missing because a script around it is off is a cheat waiting for
     // that script, not a broken control. It is staged off, so it has a switch,
     // and so an inner script in that state is one Apply switches on on the way
@@ -12708,19 +12746,18 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             // Whatever reads off now and was remembered on, including a cheat its
             // script has not created yet: Apply switches that script on first.
             // One that reads nothing proves nothing and is left alone.
-            const offer = new Set(effectiveStartupPreferences(startupPreferences, rememberedPreferences).flatMap((preference) => preference.active === true && next[preference.record_id]?.active === false ? [preference.record_id] : []));
+            // Nor is one frozen at a number typed while it had a field: that is
+            // how such a cheat was kept off, and Auto-load keeps it there too.
+            const frozen = switchesFrozenAsTyped(safeControls, startupPreferences, rememberedPreferences, configuredByIdRef.current);
+            const offer = new Set(effectiveStartupPreferences(startupPreferences, rememberedPreferences).flatMap((preference) => preference.active === true && next[preference.record_id]?.active === false && !frozen.has(preference.record_id)
+                ? [preference.record_id] : []));
             // Offered is switched on here as a press would: a list with one entry
             // brings that entry with it, or the cheat holds whatever the game does.
-            const onlyValue = (recordId) => {
-                const control = controlById.get(recordId);
-                return control ? soleListedValue(control) : null;
-            };
             setStaged(offer.size === 0 ? next : Object.fromEntries(Object.entries(next).map(([recordId, state]) => [recordId, offer.has(Number(recordId))
-                    ? { active: true, value: onlyValue(Number(recordId)) ?? state.value } : state])));
+                    ? { active: true, value: onlyValueOf(Number(recordId)) ?? state.value } : state])));
             setLastConfirmed(next);
             if (offer.size > 0) {
                 setTouchedActive(new Set(offer));
-                setTouchedValues(new Set([...offer].filter((recordId) => onlyValue(recordId) !== null)));
                 setOffered(offer);
                 setOfferedIds([...offer]);
                 logUi("cheats.remembered_offered", { app_id: appId, table: inspection.sha256.slice(0, 12), count: offer.size });
@@ -12919,21 +12956,9 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         clearError();
         const control = controlById.get(recordId);
         // A list with one entry leaves nothing to choose: the press is the answer,
-        // and taken back it leaves no value behind to be written without it.
-        const only = control ? soleListedValue(control) : null;
-        if (only === null)
-            update(recordId, { active });
-        else {
-            update(recordId, { active, value: active ? only : lastConfirmed[recordId]?.value ?? null });
-            setTouchedValues((current) => {
-                const next = new Set(current);
-                if (active)
-                    next.add(recordId);
-                else
-                    next.delete(recordId);
-                return next;
-            });
-        }
+        // and taken back it leaves the row at what the game holds.
+        const only = onlyValueOf(recordId);
+        update(recordId, only === null ? { active } : { active, value: active ? only : lastConfirmed[recordId]?.value ?? null });
         setTouchedActive((current) => new Set(current).add(recordId));
         setOffered((current) => {
             if (!current.has(recordId))
@@ -13183,7 +13208,12 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                     return [preference];
                 return preference.active === null ? [] : [{ ...preference, value: null }];
             });
-            const prospectiveRemembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(safeControls, stagedStates, rememberedPreferences, effectiveTouchedActive, touchedValues, pluginManaged), wentOffWithScript, safeControls));
+            // What a toggle wrote is remembered beside it, as the pinned row does.
+            const writtenValues = new Set([
+                ...touchedValues,
+                ...[...effectiveTouchedActive].filter((recordId) => effective[recordId]?.active === true && onlyValueOf(recordId) !== null),
+            ]);
+            const prospectiveRemembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(safeControls, stagedStates, rememberedPreferences, effectiveTouchedActive, writtenValues, pluginManaged), wentOffWithScript, safeControls));
             const budgetError = rememberedSelectionBudgetError(startupPreferences, prospectiveRemembered);
             if (budgetError)
                 throw new Error(budgetError);
@@ -13304,10 +13334,11 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                         || presentableControlValue(currentValuesRef.current.get(control.id)) === null);
                 const setting = state.active !== true && touchedValues.has(control.id)
                     && readByRunningScripts(control, safeControls, activeById);
-                const value = !deferredValues.has(control.id)
+                const brought = active === true ? onlyValueOf(control.id) : null;
+                const value = brought ?? (!deferredValues.has(control.id)
                     && (state.active === true && (touchedValues.has(control.id) || valueOnEnable) || setting)
                     ? declaredValue(control, displayableControlValue(state.value))
-                    : null;
+                    : null);
                 if (active === null && value === null)
                     return [];
                 // What has to be on still when the value lands: the record itself for
@@ -13427,12 +13458,12 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             // Configured choices are stored separately. Remember actual readback,
             // falling back to the typed choice only where CE could not read a value.
             const rememberedStates = finalState.results.map((result) => {
-                if (result.record_id === null || !touchedValues.has(result.record_id))
+                if (result.record_id === null || !writtenValues.has(result.record_id))
                     return result;
                 const typed = staged[result.record_id]?.value ?? null;
                 return displayableControlValue(result.value) === null && typed !== null ? { ...result, value: typed } : result;
             });
-            const remembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(safeControls, rememberedStates, rememberedPreferences, effectiveTouchedActive, touchedValues, pluginManaged), wentOffWithScript, safeControls));
+            const remembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(safeControls, rememberedStates, rememberedPreferences, effectiveTouchedActive, writtenValues, pluginManaged), wentOffWithScript, safeControls));
             const finalBudgetError = rememberedSelectionBudgetError(startupPreferences, remembered);
             if (finalBudgetError) {
                 throw new Error(leadWithCause(finalBudgetError, "The runtime changes were confirmed, but the remembered-state safety budget changed before they could be saved."));
@@ -13561,9 +13592,8 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         // already committed. Anything left behind is acknowledged first.
         // An offer left as it was is not an edit: closing over it changes nothing
         // anywhere, and asking whether to discard it would ask the reader to
-        // decline what they never chose. A value staged with the offer, which is
-        // the one entry of its list, is part of it.
-        const pendingOffer = [...offered].filter((recordId) => (!touchedValues.has(recordId) || soleListedValue(controlById.get(recordId)) !== null)
+        // decline what they never chose.
+        const pendingOffer = [...offered].filter((recordId) => !touchedValues.has(recordId)
             && staged[recordId]?.active === true && lastConfirmed[recordId]?.active !== true).length;
         if (unsavedCount - pendingOffer > 0 || partialCommit) {
             setConfirmingClose(true);
