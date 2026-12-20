@@ -618,6 +618,34 @@ def test_a_reused_stage_is_reported_as_reused_rather_than_as_a_pass(monkeypatch,
     assert "1 reused" in printed
 
 
+def test_the_result_says_what_the_run_cost_on_the_clock_and_in_its_stages(monkeypatch, tmp_path: Path, capsys):
+    """A figure about the gate comes from the gate, not from a sum done by hand.
+
+    The result named every stage's time and no total, so recording what a run
+    cost meant adding the stages up and timing the command from outside it.
+    """
+    monkeypatch.setattr(qa, "ROOT", tmp_path)
+    run_root = tmp_path / "build" / "qa" / "run"
+    run_root.mkdir(parents=True)
+    results = [
+        {"key": "backend-full", "status": "passed", "duration_seconds": 9.84, "output_tail": ""},
+        {"key": "repository", "status": "passed", "duration_seconds": 4.12, "output_tail": ""},
+        {"key": "frontend-core", "status": "reused", "reason": "unchanged since it passed",
+         "duration_seconds": 0.0, "output_tail": ""},
+    ]
+
+    assert qa._write_results("release", "HEAD", [], results, run_root, wall_seconds=14.73) == qa.EXIT_OK
+
+    printed = capsys.readouterr().out
+    assert "1 reused in 14.7s, 14.0s of it in stages; exit 0" in printed
+    summary = json.loads((run_root / "qa-summary.json").read_text(encoding="utf-8"))
+    assert summary["wall_seconds"] == 14.7 and summary["stage_seconds"] == 14.0
+
+    # A caller that has no clock of its own still gets the stages' total.
+    qa._write_results("release", "HEAD", [], results, run_root)
+    assert "in 14.0s of stages; exit 0" in capsys.readouterr().out
+
+
 def test_release_profile_probes_the_exact_plugin_package(monkeypatch):
     monkeypatch.setattr(qa, "_development_python", lambda: Path(sys.executable))
     monkeypatch.setattr(qa, "_backend_full_stage", lambda: qa.Stage("backend-full"))

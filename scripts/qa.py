@@ -1400,7 +1400,10 @@ def _packaged_artifact(results: list[dict[str, object]]) -> dict[str, str]:
     return artifact
 
 
-def _write_results(profile: str, source: str, changed: list[str], results: list[dict[str, object]], run_root: Path) -> int:
+def _write_results(
+    profile: str, source: str, changed: list[str], results: list[dict[str, object]], run_root: Path,
+    *, wall_seconds: float | None = None,
+) -> int:
     failed = [item for item in results if item["status"] == "failed"]
     incomplete = [item for item in results if item["status"] == "incomplete"]
     reused = [item for item in results if item["status"] == "reused"]
@@ -1413,6 +1416,14 @@ def _write_results(profile: str, source: str, changed: list[str], results: list[
         "exit_code": exit_code,
         "stages": results,
     }
+    # What the run cost, both ways, because a figure about the gate is recorded
+    # from this rather than from a stopwatch or a sum done by hand: the stages'
+    # own time, and the wall clock from the moment `main` started, which adds
+    # change detection, routing and the probes between stages.
+    stage_seconds = round(sum(float(item.get("duration_seconds") or 0.0) for item in results), 1)
+    summary["stage_seconds"] = stage_seconds
+    if wall_seconds is not None:
+        summary["wall_seconds"] = round(wall_seconds, 1)
     if artifact:
         summary["artifact"] = artifact
     summary_path = run_root / "qa-summary.json"
@@ -1437,9 +1448,13 @@ def _write_results(profile: str, source: str, changed: list[str], results: list[
     counts = {status: sum(item["status"] == status for item in results) for status in ("passed", "failed", "incomplete", "skipped")}
     reused_note = f", {len(reused)} reused" if reused else ""
     skipped_note = f", {counts['skipped']} not run" if counts["skipped"] else ""
+    cost = (
+        f" in {wall_seconds:.1f}s, {stage_seconds:.1f}s of it in stages" if wall_seconds is not None
+        else f" in {stage_seconds:.1f}s of stages"
+    )
     print(
         f"  result: {counts['passed']} passed, {counts['failed']} failed, "
-        f"{counts['incomplete']} incomplete{reused_note}{skipped_note}; exit {exit_code}"
+        f"{counts['incomplete']} incomplete{reused_note}{skipped_note}{cost}; exit {exit_code}"
     )
     # Both kinds, not whichever came first. A run can fail one stage and leave
     # another unable to start, and only the failure was ever described: a red
@@ -1545,6 +1560,7 @@ def _check_environment() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=PROFILES, default="auto")
     parser.add_argument("--bootstrap", action="store_true", help="restore only dependencies needed by the selected profile/stage")
@@ -1685,7 +1701,7 @@ def main(argv: list[str] | None = None) -> int:
         if fingerprint:
             record[stage.key] = fingerprint
     _save_reuse_record(record)
-    return _write_results(args.profile, source, changed, results, run_root)
+    return _write_results(args.profile, source, changed, results, run_root, wall_seconds=time.monotonic() - started)
 
 
 if __name__ == "__main__":

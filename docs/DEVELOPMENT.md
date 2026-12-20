@@ -930,6 +930,8 @@ A measurement is recorded only once the tool that produced it is a tracked helpe
 
 One report is a reading; a measurement is two of them with one thing changed. One sample bounds a quantity from one side only, so say which side. A single transfer or download measures a floor and never a ceiling, because the far end, the route and the one connection each cap it on their own: a figure from one of them names what the path is at least capable of and settles nothing about what limits it. A number is recorded with the hardware, the software identity, the method, the window and the spread.
 
+What the gate costs is read off its own result line, which ends with the wall clock from the moment `qa.py` started and the part of it spent in stages, `in <wall>s, <stages>s of it in stages`, and from `wall_seconds` and `stage_seconds` in `qa-summary.json`. Name both and whether anything was reused: a run that reused a stage is not a measurement of that stage. `scripts/qa_durations.py` is what says where inside a suite the time went.
+
 ### Measuring what a session costs
 
 The shape that produced the figures in `docs/FIELD_NOTES.md`, and the shape to repeat:
