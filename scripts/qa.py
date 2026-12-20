@@ -842,12 +842,14 @@ def _backend_full_stage() -> Stage:
     in cases that each cost well under a second: nothing to tune in any one of
     them, and nothing that needs them to run in one process. pytest-xdist hands
     them out as workers come free, so the stage costs what its slowest cases
-    cost rather than the sum. Only here: a focused or explicit selection is a
+    cost rather than the sum. `worksteal` rather than the default `load`, which
+    took 9 seconds on some runs and 14 on others here, where `worksteal` took
+    9.3 to 9.8 every time. Only here: a focused or explicit selection is a
     handful of cases, and starting the workers costs more than they would save.
     """
     if os.name != "nt" and not _python_has(_development_python(), ("pytest", "xdist", "httpx", "bs4", "defusedxml")):
         return Stage("backend-full", incomplete_reason="Python dev dependencies are absent; rerun with --bootstrap")
-    command, reason = _wsl_backend_command(("-m", "pytest", "--tb=short", "--disable-warnings", "-n", "auto"))
+    command, reason = _wsl_backend_command(("-m", "pytest", "--tb=short", "--disable-warnings", "-n", "auto", "--dist", "worksteal"))
     return Stage("backend-full", command or (), timeout=1800.0, incomplete_reason=reason)
 
 

@@ -295,7 +295,7 @@ def test_the_whole_backend_suite_runs_on_workers_and_a_selection_does_not(monkey
     monkeypatch.setattr(qa, "_development_python", lambda: Path(sys.executable))
     monkeypatch.setattr(qa, "_python_has", lambda python, modules: True)
     full = qa._backend_full_stage()
-    assert full.command[-2:] == ("-n", "auto") and full.incomplete_reason is None
+    assert full.command[-4:] == ("-n", "auto", "--dist", "worksteal") and full.incomplete_reason is None
     focused = qa._backend_focused_stage(["tests/test_qa.py"])
     assert focused is not None and "-n" not in focused.command
 

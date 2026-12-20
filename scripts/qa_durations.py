@@ -137,6 +137,9 @@ def main() -> int:
     if args.timeout < 30 or args.timeout > 3600:
         parser.error("--timeout must be between 30 and 3600 seconds")
 
+    # The gate's own reach for `~/.local/bin`, where SteamOS keeps Node: without
+    # it a non-login shell found no Node here while `qa.py` found it.
+    qa._include_user_bin()
     reports: list[dict[str, object]] = []
     if args.backend or not args.frontend:
         reports.append(backend_durations(args.top, args.timeout))
