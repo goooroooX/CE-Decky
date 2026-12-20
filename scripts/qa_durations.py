@@ -42,7 +42,7 @@ import qa  # noqa: E402  the gate's own interpreter and node resolution, not a c
 
 # One pytest duration line: `18.42s call     tests/test_x.py::test_y`.
 _PYTEST_DURATION = re.compile(r"^\s*([0-9.]+)s\s+(call|setup|teardown)\s+(\S+)\s*$")
-# One vitest file line: `✓ tests/workflowUi.test.tsx (123 tests) 4567ms`.
+# One vitest file line: `✓ tests/workflowUi.home.test.tsx (123 tests) 4567ms`.
 _VITEST_FILE = re.compile(r"^\s*[^\s]*\s*(tests/\S+\.test\.tsx?)\s.*?(\d+)ms\s*$")
 
 

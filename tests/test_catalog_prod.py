@@ -4124,13 +4124,14 @@ class _ListingNetwork:
         self.pages = pages
         self.step = step
         self.status = status
+        self.headers: dict[str, str] = {}
         self.calls: list[str] = []
 
     async def get(self, url, **kwargs):
         self.calls.append(url)
         if "viewforum.php" in url:
             if self.status != 200:
-                return _Response(self.status)
+                return _Response(self.status, headers=self.headers)
             start = int(url.split("start=")[1]) if "start=" in url else 0
             count = len(self.pages)
             return _Response(200, _fearless_listing(
@@ -4359,6 +4360,9 @@ async def test_a_fearless_refusal_is_counted_once_and_a_background_one_is_no_sea
     # A 429 met by a search with an index in hand is recorded where it is met,
     # and the search is told so rather than recording it a second time.
     network.status = 429
+    # With no deadline of its own a 429 is a minute's cooldown, which the index
+    # pass below then sat out for real.
+    network.headers = {"retry-after": "0"}
     issues = ParseIssues()
     token = _PARSE_ISSUES.set(issues)
     try:

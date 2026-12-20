@@ -7,6 +7,7 @@ const SAME_TABLE = /Same table bytes as another source/;
 /** The chip each source or payload condition keeps, which is never the compatibility mark. */
 const BLOCKED_CHIPS = { refused: "Failed", gone: "Gone", unusable: "Not a table", encrypted: "Encrypted" };
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onFastClock } from "./setup/fastClock";
 
 const api = vi.hoisted(() => ({
   searchTables: vi.fn(),
@@ -1611,7 +1612,7 @@ describe("ProviderCatalog controller workflow", () => {
     expect(screen.getByRole("button", { name: /Example\.CT/ })).toBeTruthy();
   });
 
-  it("keeps a healthy download going when one status read is refused", async () => {
+  it("keeps a healthy download going when one status read is refused", onFastClock(async () => {
     // A failed read of the state is not a failed download. Writing `failed`
     // here did not only mislabel it: unmounting the window cancels anything
     // not terminal, so one refused RPC became the abort of a transfer that was
@@ -1631,9 +1632,9 @@ describe("ProviderCatalog controller workflow", () => {
     await waitFor(() => expect(api.pollTableAcquisition.mock.calls.length).toBeGreaterThan(1));
     await waitFor(() => expect(modal.queryByText("the backend did not answer")).toBeNull());
     expect(api.cancelTableAcquisition).not.toHaveBeenCalled();
-  });
+  }));
 
-  it("never turns an unreadable status into a cancelled download", async () => {
+  it("never turns an unreadable status into a cancelled download", onFastClock(async () => {
     // Retrying one refused read was only half of it. Once the budget ran out
     // the window still wrote `failed` into the acquisition, which is not a
     // label but an action: a terminal status turns the only press here into
@@ -1666,7 +1667,7 @@ describe("ProviderCatalog controller workflow", () => {
     await waitFor(() => expect(modal.queryByTestId("acquisition-status-unreadable")).toBeNull());
     expect(api.startTableAcquisition).toHaveBeenCalledTimes(1);
     expect(api.cancelTableAcquisition).not.toHaveBeenCalled();
-  }, 20_000);
+  }), 20_000);
 
   it("lets the user out of a download whose acquisition the backend has forgotten", async () => {
     // Close cancels what it closes, and cancelling an acquisition the backend

@@ -255,6 +255,35 @@ def test_any_frontend_source_routes_to_the_tests_written_for_it(monkeypatch):
     assert "frontend-component" not in [stage.key for stage in qa._auto_stages(["README.md"])]
 
 
+def test_a_frontend_suite_file_that_is_not_a_case_routes_to_its_suite(monkeypatch):
+    """A shared mock, harness or setup file is as much the suite as a case is.
+
+    The trigger matched only the test suffix, so a change to the module every
+    workflow case imports its mocks from, or to a setup file vitest loads
+    before each one, ran the repository rules and no component case at all.
+    The pure-behavior suite had the same hole with no suffix to match.
+    """
+    monkeypatch.setattr(qa, "_development_python", lambda: Path(sys.executable))
+    shared = (
+        "tests/workflowUi.harness.tsx",
+        "tests/workflowUi.doubles.ts",
+        "tests/deckyUiMock.tsx",
+        "tests/setup/fastClock.ts",
+        "tests/setup/compactDomErrors.ts",
+    )
+    for name in shared:
+        keys = [stage.key for stage in qa._auto_stages([name])]
+        assert "frontend-component" in keys, f"{name} did not route to the component suite"
+
+    # The pure-behavior suite is a script and a runner rather than a case.
+    for name in ("tests/ts_core_test.cjs", "scripts/test_ts_core.mjs"):
+        assert "frontend-core" in [stage.key for stage in qa._auto_stages([name])], f"{name} did not route to frontend-core"
+
+    # A Python test is the backend's, and a fixture is neither suite's module.
+    for name in ("tests/test_qa.py", "tests/fixtures/README.md"):
+        assert "frontend-component" not in [stage.key for stage in qa._auto_stages([name])]
+
+
 def test_there_is_one_full_gate_and_it_packages(monkeypatch):
     # Two profiles ran the same stages, the second adding half a second of
     # packaging, and the names invited running both: one read as the ordinary

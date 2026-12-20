@@ -226,8 +226,22 @@ FRONTEND_CONTROL_FILES = {
     "vitest.config.ts",
     "tests/typecheck-shims.d.ts",
 }
+# What `frontend-core` runs, which no suffix rule reaches: a change to either ran
+# nothing of the frontend at all.
+FRONTEND_CORE_TEST_FILES = {"tests/ts_core_test.cjs", "scripts/test_ts_core.mjs"}
 WSL_STAGE_KEYS = {"backend-full", "backend-linux-focused", "backend-linux-explicit"}
 NATIVE_PYTHON_STAGE_KEYS = {"backend-focused", "backend-explicit", "provider-live", "provider-direct"}
+
+
+def _is_frontend_test_module(name: str) -> bool:
+    """A file the component suite runs or imports: a case, or what cases share.
+
+    Not only `*.test.ts(x)`. The shared mocks, harnesses and setup files under
+    `tests/` decide what every case that imports them proves, and routing by
+    the test suffix alone let a change to one of them pass on the repository
+    rules without a single component case being run.
+    """
+    return name.startswith("tests/") and name.endswith((".ts", ".tsx"))
 
 
 def _is_frontend_change(name: str) -> bool:
@@ -235,7 +249,9 @@ def _is_frontend_change(name: str) -> bool:
         name.startswith("src/")
         or name.endswith(".tsx")
         or name.endswith(".test.ts")
+        or _is_frontend_test_module(name)
         or name in FRONTEND_CONTROL_FILES
+        or name in FRONTEND_CORE_TEST_FILES
     )
 
 
@@ -976,11 +992,11 @@ def _auto_stages(changed: list[str]) -> list[Stage]:
         # record means an unchanged tree does not pay it a second time.
         component = any(
             name.startswith("src/")
-            or (name.startswith("tests/") and (name.endswith(".test.ts") or name.endswith(".test.tsx")))
+            or _is_frontend_test_module(name)
             or name in {"vitest.config.ts", "pnpm-lock.yaml"}
             for name in frontend_names
         )
-        core = any(name.startswith("src/steam/") or name in {"src/index.tsx", "src/api.ts", "src/types.ts", "pnpm-lock.yaml"} for name in frontend_names)
+        core = any(name.startswith("src/steam/") or name in {"src/index.tsx", "src/api.ts", "src/types.ts", "pnpm-lock.yaml", *FRONTEND_CORE_TEST_FILES} for name in frontend_names)
         stages.extend(_frontend_stages(component=component, core=core))
     elif any(name.startswith("dist/") for name in changed):
         node = _node()

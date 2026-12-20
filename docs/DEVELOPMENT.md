@@ -83,7 +83,7 @@ python scripts/qa.py --pytest tests/test_profiles.py
 python scripts/qa.py --pytest tests/test_network_prod.py::test_partial_stream_failure_removes_download_staging
 python scripts/qa.py --vitest tests/uiModel.test.ts
 python scripts/qa.py --pytest tests/test_profiles.py --vitest tests/providerCatalog.test.tsx
-python scripts/qa.py --vitest tests/workflowUi.test.tsx --name "holds off the flags"
+python scripts/qa.py --vitest tests/workflowUi.cheats.test.tsx --name "holds off the flags"
 python scripts/qa.py --pytest tests/test_service.py --name "quiesce"
 python scripts/qa.py --pytest tests/test_service.py --name "quiesce" --exclude "stop"
 ```
@@ -117,7 +117,7 @@ A regression that passes on the commit it was written against says nothing about
 ```bash
 python3 scripts/qa_baseline_check.py --rev <reviewed-head> --vitest tests/providerCatalog.test.tsx
 python3 scripts/qa_baseline_check.py --rev <reviewed-head> --pytest tests/test_github_discovery_prod.py
-python3 scripts/qa_baseline_check.py --rev <reviewed-head> --vitest tests/workflowUi.test.tsx --name "the new case" --name "the other new case"
+python3 scripts/qa_baseline_check.py --rev <reviewed-head> --vitest tests/workflowUi --name "the new case" --name "the other new case"
 ```
 
 `--name` and `--exclude` narrow the selection exactly as they do for `qa.py`, which is what makes a file of a thousand cases affordable to prove a regression in. The revision's own `qa.py` runs the selection, so one too old to take either flag is refused by name with exit 2 rather than read as a run that failed; that revision also reads `--name` by its own rules.
@@ -251,7 +251,7 @@ python3 scripts/qa_durations.py --json
 
 It runs the same suites the gate runs, through the interpreter and Node `qa.py` itself resolves, and adds only a reporting flag: `--durations` for pytest and vitest's own per-file timings for the component suite. It reports the total, the sum of the rows it printed, and each row. `--timeout` bounds it and defaults to fifteen minutes.
 
-Use it before optimising anything about the gate, because the answer is routinely a handful of tests rather than the suite: one run of it found 91 seconds of a 108 second stage in 30 tests out of 906, and the worst of them was a fixture re-summing its own list on every append rather than anything the product does. Two kinds of finding come out of it and they are not the same. A test that is slow by accident is fixed in the test, and the fixture must be proved identical afterwards rather than assumed to be. A test that is slow because it waits on a production interval is fixed by naming that interval and letting the test set its own, and only where the test is about what the code decides rather than about the pacing itself; a test that is about the pacing keeps it.
+Use it before optimising anything about the gate, because the answer is routinely a handful of tests rather than the suite: one run of it found 91 seconds of a 108 second stage in 30 tests out of 906, and the worst of them was a fixture re-summing its own list on every append rather than anything the product does. Two kinds of finding come out of it and they are not the same. A test that is slow by accident is fixed in the test, and the fixture must be proved identical afterwards rather than assumed to be. A test that is slow because it waits on a production interval is fixed by naming that interval and letting the test set its own, and only where the test is about what the code decides rather than about the pacing itself; a test that is about the pacing keeps it. A component case that sits out the panel's own polls and retries, with no interval it could be handed, runs under `onFastClock` from `tests/setup/fastClock.ts`: the timers and the clock are faked and moved ten times faster than real time, so every wait keeps its proportion to every other and the case proves the same order of events in a tenth of the time. A case that fakes timers itself keeps its own. A 429 a fixture serves without `Retry-After` is a minute's cooldown in production, so a backend fixture that refuses a request says how long for, or the case behind it sits that minute out.
 
 A measurement taken with this helper is reproducible and worth recording. One taken by hand, with a stopwatch or a pasted `pytest` line, is not.
 

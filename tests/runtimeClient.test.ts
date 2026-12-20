@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onFastClock } from "./setup/fastClock";
 
 const api = vi.hoisted(() => ({
   getRuntimeStatus: vi.fn(),
@@ -1152,7 +1153,7 @@ describe("nested MemoryRecord topology", () => {
     expect(activeCommands()).toEqual([1, 2, 3]);
   });
 
-  it("gives up on a cheat its script never creates, bounded, and says which", async () => {
+  it("gives up on a cheat its script never creates, bounded, and says which", onFastClock(async () => {
     // The script ran and the record never appeared: a bounded number of reads,
     // nothing sent to the record that is not there, and a failure naming it.
     const results = [query(1, 1, false), query(2, 2, null, false)];
@@ -1176,7 +1177,7 @@ describe("nested MemoryRecord topology", () => {
       { record_id: 1, active: true, value: null, structure: ["Script"] },
     ])).rejects.toThrow(/Fly did not appear after its enclosing scripts were switched on/);
     expect(activeCommands()).toEqual([1]);
-  });
+  }));
 
   it("refuses a record that no ancestor in this call could ever create", async () => {
     const beforeQuery = [query(1, 1, null, false)];
