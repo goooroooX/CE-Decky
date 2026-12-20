@@ -64,9 +64,10 @@ export interface RuntimeDesiredState {
   held_off?: boolean;
   /**
    * Scripts this call switches on that must have run before this record is
-   * written. A flag a table files beside the script that allocates it, or
-   * inside an unrelated one, has a record before that script runs and no
-   * address until it has, so neither its depth nor its place orders it.
+   * read for its value and written: the ones around it, and the one that
+   * allocates it where the table files the record elsewhere, which neither its
+   * depth nor its place orders. Named by the caller, because only a script is
+   * waited for, and a place does not say what kind of record sits there.
    */
   after?: readonly number[];
   /**
@@ -973,7 +974,10 @@ export async function applyRuntimeSelection(
   // rather than by place, is written once that script has run: with the
   // records it creates, after every activation here has been answered. The
   // bridge answers a script's activation only once it has finished, so by
-  // then its allocation is there to write to.
+  // then its allocation is there to write to, at the defaults it wrote. What
+  // the record read before that is no answer: a script switched off leaves its
+  // old memory readable, so a flag held off the last time still read as off,
+  // its write was left out, and the next start brought that cheat back on.
   const switchedOnHere = new Set(ordered.flatMap((state) => state.active === true ? [state.record_id] : []));
   const waitsForAScriptHere = (state: RuntimeDesiredState): boolean =>
     (state.after ?? []).some((recordId) => recordId !== state.record_id && switchedOnHere.has(recordId));
@@ -1114,11 +1118,16 @@ export async function applyRuntimeSelection(
         stillMissing.delete(recordId);
       }
     };
-    for (let attempt = 0; attempt < MATERIALIZATION_ATTEMPTS && stillMissing.size > 0; attempt += 1) {
+    // A script that waits here itself goes first, and what waits for it is
+    // asked for in a later round. Only a round that got nowhere is counted.
+    for (let attempt = 0; attempt < MATERIALIZATION_ATTEMPTS && stillMissing.size > 0;) {
       if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, MATERIALIZATION_DELAY_MS));
       dropBlocked();
       if (stillMissing.size === 0) break;
-      const observed = await queryRuntimeControlsPartial(appId, [...stillMissing.keys()], before.envelope);
+      const waiting = stillMissing.size;
+      const ready = [...stillMissing.values()].filter((state) => !(state.after ?? []).some((recordId) =>
+        recordId !== state.record_id && stillMissing.get(recordId)?.active === true));
+      const observed = await queryRuntimeControlsPartial(appId, ready.map((state) => state.record_id), before.envelope);
       assertSameSession(before.envelope, observed.envelope, appId);
       lastEnvelope = observed.envelope;
       const pending: RuntimeCommandSpec[] = [];
@@ -1129,6 +1138,7 @@ export async function applyRuntimeSelection(
         pending.push(...commandsFor(desired, result));
         stillMissing.delete(result.record_id);
       }
+      attempt = stillMissing.size < waiting ? 0 : attempt + 1;
       total += pending.length;
       for (let offset = 0; offset < pending.length; offset += COMMAND_BATCH_SIZE) {
         const batch = await answeredBatch(pending.slice(offset, offset + COMMAND_BATCH_SIZE));

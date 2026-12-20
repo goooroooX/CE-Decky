@@ -2380,10 +2380,26 @@ describe("Home panel and managed setup", () => {
 
     await screen.findByTestId("cheats-remembered-offered");
     expect((within(screen.getByTestId("cheat-row-7")).getByTestId("toggle") as HTMLInputElement).checked).toBe(true);
+    // The header counts what the game holds, and the row says what is waiting.
+    expect(screen.getByTestId("cheats-summary").textContent).toMatch(/^0 active \u00b7 1 unapplied/);
+    expect(screen.getByTestId("cheats-remembered-offered").textContent).toContain("1 from last time, not on yet: press Apply");
     fireEvent.click(screen.getByRole("button", { name: "Controller Back" }));
     expect(screen.queryByTestId("unsaved-prompt")).toBeNull();
     expect(onCancel).toHaveBeenCalledOnce();
     expect(runtimeClient.applyRuntimeSelection).not.toHaveBeenCalled();
+  });
+
+  it("stops asking for Apply once the offered cheat is switched off here, and asks again once it is back on", async () => {
+    renderWithRememberedHealth();
+    const row = await screen.findByTestId("cheats-remembered-offered");
+    const toggle = () => within(screen.getByTestId("cheat-row-7")).getByTestId("toggle");
+    fireEvent.click(toggle());
+    expect(row.textContent).toContain("Cheats from last time are left off");
+    expect(row.textContent).not.toContain("press Apply");
+    expect(screen.getByTestId("cheats-summary").textContent).toMatch(/^0 active/);
+    expect(screen.getByTestId("cheats-summary").textContent).not.toContain("unapplied");
+    fireEvent.click(toggle());
+    expect(row.textContent).toContain("1 from last time, not on yet: press Apply");
   });
 
   it("switches the offered cheats on with Apply", async () => {
@@ -5015,8 +5031,58 @@ describe("Cheat selection workflow", () => {
     // goes on, and the one nobody asked for is written to its off key without
     // being switched at all.
     expect(byId.get(400)).toMatchObject({ active: true });
-    expect(byId.get(401)).toMatchObject({ active: true });
-    expect(byId.get(402)).toMatchObject({ active: null, value: "0" });
+    // Both wait for the script, whatever they read before it ran.
+    expect(byId.get(401)).toMatchObject({ active: true, after: [400] });
+    expect(byId.get(402)).toMatchObject({ active: null, value: "0", after: [400] });
+  });
+
+  it("holds off a cheat from last time that was unticked before its script started", async () => {
+    // It was sent as a cheat to switch off, ahead of the script, which then
+    // wrote its own default over that: the cheat came on and the press failed.
+    const script = {
+      id: 400, description: "Enable", path: ["Enable"], structure: ["Enable"], variable_type: "Auto Assembler Script",
+      kind: "script", group_header: false, has_assembler_script: true,
+      dropdown_values: [], dropdown_read_only: false, switch_on_value: null,
+    };
+    const flag = (id: number, name: string, safe: boolean) => ({
+      id, description: name, path: ["Enable", name], structure: ["Enable", name], variable_type: "4 Bytes",
+      kind: "dropdown", group_header: false, has_assembler_script: false,
+      dropdown_values: [["0", "Disabled"], ["1", "Enabled"]], dropdown_read_only: false,
+      switch_on_value: "1", declared_default: "1", switch_off_is_safe: safe,
+    });
+    const live = liveRuntime();
+    live.status.results = [400, 401, 402, 403].map((id) => ({ generation: 1, record_id: id, ok: true, active: false, value: id === 400 ? null : "??", error: null }));
+    api.getRuntimeStatus.mockResolvedValue(live);
+    runtimeClient.queryRuntimeControls.mockResolvedValue({ envelope: live, results: live.status.results });
+    runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: live.status.results, unavailable: [] });
+    const onApplied = vi.fn().mockResolvedValue(undefined);
+    runtimeClient.applyRuntimeSelection.mockImplementation(async () => {
+      const after = live.status.results.map((result: any) => ({ ...result, active: result.record_id <= 401 }));
+      runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: after, unavailable: [] });
+      return { envelope: live, results: after };
+    });
+    renderCheatModal({
+      inspection: { ...inspect, total_entries: 4, controls: [script, flag(401, "bGod", true), flag(402, "bTime", true), flag(403, "bRisky", false)] } as any,
+      rememberedPreferences: [{ record_id: 402, active: true, value: "1" }, { record_id: 403, active: true, value: "1" }],
+      onApplied,
+    });
+
+    await screen.findByTestId("cheats-remembered-offered");
+    const press = (id: number) => fireEvent.click(within(screen.getByTestId(`cheat-row-${id}`)).getByTestId("toggle"));
+    press(402);
+    press(403);
+    press(401);
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => expect(onApplied).toHaveBeenCalled());
+    const sent = new Map(runtimeClient.applyRuntimeSelection.mock.calls.at(-1)![1].map((state: any) => [state.record_id, state]));
+    expect(sent.get(401)).toMatchObject({ active: true });
+    expect(sent.get(402)).toMatchObject({ active: null, value: "0", held_off: true });
+    // Not proven safe to write off, so it is left on and named, like any other.
+    expect(sent.has(403)).toBe(false);
+    expect(onApplied.mock.calls[0][2].map((control: any) => control.id)).toEqual([403]);
+    // And both are remembered off, which is what unticking them asked for.
+    expect(onApplied.mock.calls[0][0].filter((item: any) => item.active === true).map((item: any) => item.record_id)).toEqual([401]);
   });
 
   it("switches on a cheat its scripts have not created yet, outermost script first", async () => {
@@ -7496,12 +7562,12 @@ describe("Pinned live controls", () => {
     fireEvent.click(within(row).getByTestId("toggle"));
 
     // The child carries the value its row shows rather than nothing: a switch
-    // states the value it is turning on with, and where that value is already
-    // what Cheat Engine holds, `applyRuntimeSelection` sends no `set_value` for
-    // it anyway. The script above it takes no value, because it has none.
+    // states the value it is turning on with, and what it reads before its
+    // script runs is not what that script leaves in it, so it waits for the
+    // script. The script above it takes no value, because it has none.
     await waitFor(() => expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalledWith(10, [
       { record_id: 20, active: true, value: null, structure: ["Party Damage Reduction"], label: "Party Damage Reduction" },
-      { record_id: 21, active: true, value: "40", structure: ["Party Damage Reduction", "Reduction %"], label: "Reduction %" },
+      { record_id: 21, active: true, value: "40", structure: ["Party Damage Reduction", "Reduction %"], label: "Reduction %", after: [20] },
     ]));
   });
 

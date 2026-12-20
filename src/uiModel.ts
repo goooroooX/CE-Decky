@@ -1991,9 +1991,8 @@ export function switchValuesFor(control: TableControl): { on: string; off: strin
  * key, unless the user asked for that one. It is sent as an ordinary desired
  * state with no active of its own: the record does not exist until the script
  * has run, which is exactly the case the runtime client's deferred path already
- * waits out. A flag the table files outside the script that allocates it
- * carries that script in `after`, because its record exists before the script
- * runs and its address does not.
+ * waits out. Each carries the scripts it waits for in `after`, because its
+ * record can exist before they run and read what their last run left there.
  */
 export function switchesToHoldOff(
   scripts: readonly TableControl[],
@@ -2059,8 +2058,22 @@ export interface HeldOffSwitch {
   value: string;
   /** The script whose start brings the default. */
   script: number;
-  /** Scripts that must be on before the write, where its record sits outside `script`. */
+  /** Scripts this press starts that must have run before the write. */
   after?: number[];
+}
+
+/**
+ * The scripts of `started` this record has to wait for: the ones around it, and
+ * the one that allocates it where the table files the record elsewhere.
+ */
+export function scriptsToWaitFor(
+  control: TableControl,
+  controls: readonly TableControl[],
+  started: readonly TableControl[],
+): number[] {
+  const around = new Set(enclosingScripts(control, controls).map((script) => script.id));
+  return started.flatMap((script) => script.id !== null && script.kind === "script" && script.id !== control.id
+    && (around.has(script.id) || control.owner_script_id === script.id) ? [script.id] : []);
 }
 
 /** Every switch a script this press starts declares on and nobody asked for. */
@@ -2095,10 +2108,9 @@ function switchCandidates(
       // The script that brought it, so a later report can say which one did.
       // Where only place decides, the innermost wins: a flag under two
       // nested scripts is that one's.
-      // Filed outside it, its record is there before the script runs and its
-      // address is not, so the write waits for the script by name rather than
-      // by where the record sits.
-      if (off !== null) held.set(control.id, { control, value: off, script: script.id, ...(inside ? {} : { after: [script.id] }) });
+      // Its record is there before the script runs, filed inside it or not, and
+      // what it reads then is not what the script will leave in it.
+      if (off !== null) held.set(control.id, { control, value: off, script: script.id, after: [...new Set([script.id, ...scriptsToWaitFor(control, controls, scripts)])] });
     }
   }
   return [...held.values()];

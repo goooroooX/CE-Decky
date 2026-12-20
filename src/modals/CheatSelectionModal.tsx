@@ -52,6 +52,7 @@ import {
   safeActionableControls,
   switchValuesFor,
   switchesLeftOn,
+  scriptsToWaitFor,
   switchesToHoldOff,
   unusedActiveScripts,
   rememberedScriptChoices,
@@ -194,7 +195,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
    * exact reason live control is unavailable, is one press away.
    */
   const storedOnlyLine = "Apply saves this table's selection; it runs when the game next starts.";
-  const rememberedOfferLine = "Apply switches these on in the running Cheat Engine; close without applying to leave it as it is.";
+  const rememberedOfferLine = "Selected because they were on last time; close without applying to leave the game as it is.";
   const storedOnlyHelp = liveUnavailableReason
     ? `${liveUnavailableReason} Apply saves the selection for this exact table and does not change the Cheat Engine running now; it is applied the next time this game starts Cheat Engine.`
     : autoloadEnabled
@@ -280,9 +281,9 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
   // again by hand every session. A record leaves this set when the reader
   // presses its switch, which makes it their edit rather than the offer.
   const [offered, setOffered] = useState<Set<number>>(new Set<number>());
-  // How many were offered, held so the row saying so does not come and go
+  // Which were offered, held so the row saying so does not come and go
   // under the reader as they switch them off one by one.
-  const [offeredCount, setOfferedCount] = useState(0);
+  const [offeredIds, setOfferedIds] = useState<readonly number[]>([]);
   const [loading, setLoading] = useState(true);
   // Records an inactive enclosing script has not created yet. They are not an
   // error; they simply cannot be read or set until their parent runs.
@@ -421,7 +422,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         if (offer.size > 0) {
           setTouchedActive(new Set(offer));
           setOffered(offer);
-          setOfferedCount(offer.size);
+          setOfferedIds([...offer]);
           logUi("cheats.remembered_offered", { app_id: appId, table: inspection.sha256.slice(0, 12), count: offer.size });
         }
         setUnavailableRecords(new Set(
@@ -537,10 +538,16 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
   const fullPageHeight = usePageHeight(listNode, visible.length, pageSize);
   // Counted the way the panel counts: a script listed with the scripts is said
   // beside the number, so the number matches the cheats this list shows, and
-  // the panel and this header give one answer for the same session.
-  const activeIds = Object.entries(staged).flatMap(([recordId, state]) => state.active === true ? [Number(recordId)] : []);
+  // the panel and this header give one answer for the same session: what the
+  // game holds, with a switch moved here counted as unapplied until Apply. One
+  // selected from last time read "1 active" over a game with nothing on.
+  const activeIds = Object.entries(storedOnly ? staged : lastConfirmed).flatMap(([recordId, state]) => state.active === true ? [Number(recordId)] : []);
   const activeScripts = activeIds.filter((recordId) => scriptListedIds.has(recordId)).length;
   const activeLabel = activeCountLabel(activeIds.length - activeScripts, activeScripts, storedOnly ? "selected" : "active");
+  // Selected from last time and still waiting for Apply, whoever touched it
+  // since; the row saying so stays either way, so the list does not move.
+  const offeredWaiting = offeredIds.filter((recordId) =>
+    staged[recordId]?.active === true && lastConfirmed[recordId]?.active !== true).length;
   // Whether this screen is drawn on a handheld, which decides how much of it is
   // a second line. `windowNode` is how it asks about the page it is actually in,
   // which is never the page this code runs in.
@@ -700,7 +707,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     // The form now shows what the game holds rather than the offer, so the row
     // saying Apply switches the offered cheats on would describe nothing.
     setOffered(new Set<number>());
-    setOfferedCount(0);
+    setOfferedIds([]);
     setTouchedValues(new Set<number>());
     notePartialCommit({ runtimeChanged: true });
     return true;
@@ -927,7 +934,40 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         return;
       }
 
-      const touchedIds = new Set<number>([...effectiveTouchedActive, ...touchedValues]);
+      // Exactly the scripts this press starts, which is neither more nor less
+      // than the set whose defaults arrive with it. `pluginManaged` was the
+      // wrong source in both directions: it carries every enclosing script in
+      // the table, because the startup profile is derived from it, so flags
+      // were written down under scripts that are not running - at addresses
+      // those scripts had not allocated yet, which read back as nothing and
+      // failed an Apply that switched nothing on, naming a flag the user had
+      // never touched. And it deliberately excludes a script the user switched
+      // on themselves, so doing that by hand brought the whole table's defaults
+      // with it and nothing held them off. A script that was already running
+      // is not here either: its defaults were dealt with when it started, and
+      // writing them again would undo a flag switched on since.
+      //
+      // A script, never a value with flags filed under it: that starts nothing,
+      // and holding its flags off wrote cheats the user had on under a script
+      // that was already running. Any script, not only one holding records: a
+      // script whose flags the table files beside it holds none of them.
+      const startedHere = safeControls.filter((control) => control.id !== null
+        && control.kind === "script"
+        && activeById.get(control.id) === true
+        && activeBefore.get(control.id) !== true);
+      const waitsFor = (control: TableControl) => {
+        const after = scriptsToWaitFor(control, safeControls, startedHere);
+        return after.length > 0 ? { after } : {};
+      };
+      // A cheat unticked here that was not on is nothing to switch off, and
+      // under a script this press starts it is one more default nobody asked
+      // for. Sent as a cheat to switch off it went ahead of the script, which
+      // wrote its own default over that: the cheat came on and the press failed.
+      const leftUnticked = (recordId: number): boolean => effective[recordId]?.active === false
+        && activeBefore.get(recordId) === false && waitsFor(controlById.get(recordId)!).after !== undefined;
+      const touchedIds = new Set<number>([
+        ...[...effectiveTouchedActive].filter((recordId) => !leftUnticked(recordId)), ...touchedValues,
+      ]);
       const desired: RuntimeDesiredState[] = safeControls.flatMap((control) => {
         if (control.id === null || !touchedIds.has(control.id)) return [];
         const state = effective[control.id];
@@ -978,6 +1018,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
           structure: control.structure,
           label: controlRowLabel(control),
           ...(requiresActive.length > 0 ? { requires_active: requiresActive } : {}),
+          ...waitsFor(control),
         }];
       });
       // A script carries the table author's own defaults with it, so every
@@ -986,27 +1027,6 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       // that was asked for while the game runs everything the script declared:
       // one real table turns on 22 of its 24 flags this way.
       //
-      // Exactly the scripts this press starts, which is neither more nor less
-      // than the set whose defaults arrive with it. `pluginManaged` was the
-      // wrong source in both directions: it carries every enclosing script in
-      // the table, because the startup profile is derived from it, so flags
-      // were written down under scripts that are not running - at addresses
-      // those scripts had not allocated yet, which read back as nothing and
-      // failed an Apply that switched nothing on, naming a flag the user had
-      // never touched. And it deliberately excludes a script the user switched
-      // on themselves, so doing that by hand brought the whole table's defaults
-      // with it and nothing held them off. A script that was already running
-      // is not here either: its defaults were dealt with when it started, and
-      // writing them again would undo a flag switched on since.
-      //
-      // A script, never a value with flags filed under it: that starts nothing,
-      // and holding its flags off wrote cheats the user had on under a script
-      // that was already running. Any script, not only one holding records: a
-      // script whose flags the table files beside it holds none of them.
-      const startedHere = safeControls.filter((control) => control.id !== null
-        && control.kind === "script"
-        && activeById.get(control.id) === true
-        && activeBefore.get(control.id) !== true);
       // A switch a typed value still answers for was asked about already.
       const stillTyped = switchesStillTyped(safeControls, configuredByIdRef.current, rememberedPreferences);
       const asked = new Set([...touchedIds, ...stillTyped]);
@@ -1042,6 +1062,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
           structure: control.structure,
           label: controlRowLabel(control),
           ...(running.length > 0 ? { requires_active: running } : {}),
+          ...waitsFor(control),
         });
       }
 
@@ -1339,14 +1360,14 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
               />
             </PanelSectionRow>
           )}
-          {offeredCount > 0 && !storedOnly && (
+          {offeredIds.length > 0 && !storedOnly && (
             <PanelSectionRow>
               {/* Mounted once the first read has settled and not before, which
                   is when this screen measures the space above its list. */}
               <PanelRow
                 truncate
                 testId="cheats-remembered-offered"
-                label={offeredCount === 1 ? "Selected as you last had it" : "Selected as you last had them"}
+                label={offeredWaiting > 0 ? `${offeredWaiting} from last time, not on yet: press Apply` : "Cheats from last time are left off"}
                 description={tight ? undefined : rememberedOfferLine}
                 help={tight ? rememberedOfferLine : undefined}
               />

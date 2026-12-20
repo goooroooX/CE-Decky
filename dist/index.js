@@ -5022,9 +5022,8 @@ function switchValuesFor(control) {
  * key, unless the user asked for that one. It is sent as an ordinary desired
  * state with no active of its own: the record does not exist until the script
  * has run, which is exactly the case the runtime client's deferred path already
- * waits out. A flag the table files outside the script that allocates it
- * carries that script in `after`, because its record exists before the script
- * runs and its address does not.
+ * waits out. Each carries the scripts it waits for in `after`, because its
+ * record can exist before they run and read what their last run left there.
  */
 function switchesToHoldOff(scripts, controls, requested, running) {
     // Only a flag whose own code was read and found to survive being written off.
@@ -5066,6 +5065,15 @@ function switchesLeftOn(scripts, controls, requested, running) {
         .filter(({ control }) => control.switch_off_is_safe !== true || !materializes(control, controls, running))
         .map(({ control }) => control);
 }
+/**
+ * The scripts of `started` this record has to wait for: the ones around it, and
+ * the one that allocates it where the table files the record elsewhere.
+ */
+function scriptsToWaitFor(control, controls, started) {
+    const around = new Set(enclosingScripts(control, controls).map((script) => script.id));
+    return started.flatMap((script) => script.id !== null && script.kind === "script" && script.id !== control.id
+        && (around.has(script.id) || control.owner_script_id === script.id) ? [script.id] : []);
+}
 /** Every switch a script this press starts declares on and nobody asked for. */
 function switchCandidates(scripts, controls, requested) {
     const held = new Map();
@@ -5098,11 +5106,10 @@ function switchCandidates(scripts, controls, requested) {
             // The script that brought it, so a later report can say which one did.
             // Where only place decides, the innermost wins: a flag under two
             // nested scripts is that one's.
-            // Filed outside it, its record is there before the script runs and its
-            // address is not, so the write waits for the script by name rather than
-            // by where the record sits.
+            // Its record is there before the script runs, filed inside it or not, and
+            // what it reads then is not what the script will leave in it.
             if (off !== null)
-                held.set(control.id, { control, value: off, script: script.id, ...(inside ? {} : { after: [script.id] }) });
+                held.set(control.id, { control, value: off, script: script.id, after: [...new Set([script.id, ...scriptsToWaitFor(control, controls, scripts)])] });
         }
     }
     return [...held.values()];
@@ -9517,7 +9524,10 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
     // rather than by place, is written once that script has run: with the
     // records it creates, after every activation here has been answered. The
     // bridge answers a script's activation only once it has finished, so by
-    // then its allocation is there to write to.
+    // then its allocation is there to write to, at the defaults it wrote. What
+    // the record read before that is no answer: a script switched off leaves its
+    // old memory readable, so a flag held off the last time still read as off,
+    // its write was left out, and the next start brought that cheat back on.
     const switchedOnHere = new Set(ordered.flatMap((state) => state.active === true ? [state.record_id] : []));
     const waitsForAScriptHere = (state) => (state.after ?? []).some((recordId) => recordId !== state.record_id && switchedOnHere.has(recordId));
     const required = ordered.flatMap((state) => state.requires_active ?? []);
@@ -9646,13 +9656,17 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
                 stillMissing.delete(recordId);
             }
         };
-        for (let attempt = 0; attempt < MATERIALIZATION_ATTEMPTS && stillMissing.size > 0; attempt += 1) {
+        // A script that waits here itself goes first, and what waits for it is
+        // asked for in a later round. Only a round that got nowhere is counted.
+        for (let attempt = 0; attempt < MATERIALIZATION_ATTEMPTS && stillMissing.size > 0;) {
             if (attempt > 0)
                 await new Promise((resolve) => setTimeout(resolve, MATERIALIZATION_DELAY_MS));
             dropBlocked();
             if (stillMissing.size === 0)
                 break;
-            const observed = await queryRuntimeControlsPartial(appId, [...stillMissing.keys()], before.envelope);
+            const waiting = stillMissing.size;
+            const ready = [...stillMissing.values()].filter((state) => !(state.after ?? []).some((recordId) => recordId !== state.record_id && stillMissing.get(recordId)?.active === true));
+            const observed = await queryRuntimeControlsPartial(appId, ready.map((state) => state.record_id), before.envelope);
             assertSameSession(before.envelope, observed.envelope, appId);
             lastEnvelope = observed.envelope;
             const pending = [];
@@ -9665,6 +9679,7 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
                 pending.push(...commandsFor(desired, result));
                 stillMissing.delete(result.record_id);
             }
+            attempt = stillMissing.size < waiting ? 0 : attempt + 1;
             total += pending.length;
             for (let offset = 0; offset < pending.length; offset += COMMAND_BATCH_SIZE) {
                 const batch = await answeredBatch(pending.slice(offset, offset + COMMAND_BATCH_SIZE));
@@ -12490,7 +12505,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
      * exact reason live control is unavailable, is one press away.
      */
     const storedOnlyLine = "Apply saves this table's selection; it runs when the game next starts.";
-    const rememberedOfferLine = "Apply switches these on in the running Cheat Engine; close without applying to leave it as it is.";
+    const rememberedOfferLine = "Selected because they were on last time; close without applying to leave the game as it is.";
     const storedOnlyHelp = liveUnavailableReason
         ? `${liveUnavailableReason} Apply saves the selection for this exact table and does not change the Cheat Engine running now; it is applied the next time this game starts Cheat Engine.`
         : autoloadEnabled
@@ -12569,9 +12584,9 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
     // again by hand every session. A record leaves this set when the reader
     // presses its switch, which makes it their edit rather than the offer.
     const [offered, setOffered] = SP_REACT.useState(new Set());
-    // How many were offered, held so the row saying so does not come and go
+    // Which were offered, held so the row saying so does not come and go
     // under the reader as they switch them off one by one.
-    const [offeredCount, setOfferedCount] = SP_REACT.useState(0);
+    const [offeredIds, setOfferedIds] = SP_REACT.useState([]);
     const [loading, setLoading] = SP_REACT.useState(true);
     // Records an inactive enclosing script has not created yet. They are not an
     // error; they simply cannot be read or set until their parent runs.
@@ -12696,7 +12711,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             if (offer.size > 0) {
                 setTouchedActive(new Set(offer));
                 setOffered(offer);
-                setOfferedCount(offer.size);
+                setOfferedIds([...offer]);
                 logUi("cheats.remembered_offered", { app_id: appId, table: inspection.sha256.slice(0, 12), count: offer.size });
             }
             setUnavailableRecords(new Set(unavailable.flatMap((result) => result.record_id === null ? [] : [result.record_id])));
@@ -12810,10 +12825,15 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
     const fullPageHeight = usePageHeight(listNode, visible.length, pageSize);
     // Counted the way the panel counts: a script listed with the scripts is said
     // beside the number, so the number matches the cheats this list shows, and
-    // the panel and this header give one answer for the same session.
-    const activeIds = Object.entries(staged).flatMap(([recordId, state]) => state.active === true ? [Number(recordId)] : []);
+    // the panel and this header give one answer for the same session: what the
+    // game holds, with a switch moved here counted as unapplied until Apply. One
+    // selected from last time read "1 active" over a game with nothing on.
+    const activeIds = Object.entries(storedOnly ? staged : lastConfirmed).flatMap(([recordId, state]) => state.active === true ? [Number(recordId)] : []);
     const activeScripts = activeIds.filter((recordId) => scriptListedIds.has(recordId)).length;
     const activeLabel = activeCountLabel(activeIds.length - activeScripts, activeScripts, storedOnly ? "selected" : "active");
+    // Selected from last time and still waiting for Apply, whoever touched it
+    // since; the row saying so stays either way, so the list does not move.
+    const offeredWaiting = offeredIds.filter((recordId) => staged[recordId]?.active === true && lastConfirmed[recordId]?.active !== true).length;
     // Whether this screen is drawn on a handheld, which decides how much of it is
     // a second line. `windowNode` is how it asks about the page it is actually in,
     // which is never the page this code runs in.
@@ -12974,7 +12994,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         // The form now shows what the game holds rather than the offer, so the row
         // saying Apply switches the offered cheats on would describe nothing.
         setOffered(new Set());
-        setOfferedCount(0);
+        setOfferedIds([]);
         setTouchedValues(new Set());
         notePartialCommit({ runtimeChanged: true });
         return true;
@@ -13198,7 +13218,40 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                 operation.completed({ stored_only: true });
                 return;
             }
-            const touchedIds = new Set([...effectiveTouchedActive, ...touchedValues]);
+            // Exactly the scripts this press starts, which is neither more nor less
+            // than the set whose defaults arrive with it. `pluginManaged` was the
+            // wrong source in both directions: it carries every enclosing script in
+            // the table, because the startup profile is derived from it, so flags
+            // were written down under scripts that are not running - at addresses
+            // those scripts had not allocated yet, which read back as nothing and
+            // failed an Apply that switched nothing on, naming a flag the user had
+            // never touched. And it deliberately excludes a script the user switched
+            // on themselves, so doing that by hand brought the whole table's defaults
+            // with it and nothing held them off. A script that was already running
+            // is not here either: its defaults were dealt with when it started, and
+            // writing them again would undo a flag switched on since.
+            //
+            // A script, never a value with flags filed under it: that starts nothing,
+            // and holding its flags off wrote cheats the user had on under a script
+            // that was already running. Any script, not only one holding records: a
+            // script whose flags the table files beside it holds none of them.
+            const startedHere = safeControls.filter((control) => control.id !== null
+                && control.kind === "script"
+                && activeById.get(control.id) === true
+                && activeBefore.get(control.id) !== true);
+            const waitsFor = (control) => {
+                const after = scriptsToWaitFor(control, safeControls, startedHere);
+                return after.length > 0 ? { after } : {};
+            };
+            // A cheat unticked here that was not on is nothing to switch off, and
+            // under a script this press starts it is one more default nobody asked
+            // for. Sent as a cheat to switch off it went ahead of the script, which
+            // wrote its own default over that: the cheat came on and the press failed.
+            const leftUnticked = (recordId) => effective[recordId]?.active === false
+                && activeBefore.get(recordId) === false && waitsFor(controlById.get(recordId)).after !== undefined;
+            const touchedIds = new Set([
+                ...[...effectiveTouchedActive].filter((recordId) => !leftUnticked(recordId)), ...touchedValues,
+            ]);
             const desired = safeControls.flatMap((control) => {
                 if (control.id === null || !touchedIds.has(control.id))
                     return [];
@@ -13251,6 +13304,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                         structure: control.structure,
                         label: controlRowLabel(control),
                         ...(requiresActive.length > 0 ? { requires_active: requiresActive } : {}),
+                        ...waitsFor(control),
                     }];
             });
             // A script carries the table author's own defaults with it, so every
@@ -13259,27 +13313,6 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             // that was asked for while the game runs everything the script declared:
             // one real table turns on 22 of its 24 flags this way.
             //
-            // Exactly the scripts this press starts, which is neither more nor less
-            // than the set whose defaults arrive with it. `pluginManaged` was the
-            // wrong source in both directions: it carries every enclosing script in
-            // the table, because the startup profile is derived from it, so flags
-            // were written down under scripts that are not running - at addresses
-            // those scripts had not allocated yet, which read back as nothing and
-            // failed an Apply that switched nothing on, naming a flag the user had
-            // never touched. And it deliberately excludes a script the user switched
-            // on themselves, so doing that by hand brought the whole table's defaults
-            // with it and nothing held them off. A script that was already running
-            // is not here either: its defaults were dealt with when it started, and
-            // writing them again would undo a flag switched on since.
-            //
-            // A script, never a value with flags filed under it: that starts nothing,
-            // and holding its flags off wrote cheats the user had on under a script
-            // that was already running. Any script, not only one holding records: a
-            // script whose flags the table files beside it holds none of them.
-            const startedHere = safeControls.filter((control) => control.id !== null
-                && control.kind === "script"
-                && activeById.get(control.id) === true
-                && activeBefore.get(control.id) !== true);
             // A switch a typed value still answers for was asked about already.
             const stillTyped = switchesStillTyped(safeControls, configuredByIdRef.current, rememberedPreferences);
             const asked = new Set([...touchedIds, ...stillTyped]);
@@ -13314,6 +13347,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                     structure: control.structure,
                     label: controlRowLabel(control),
                     ...(running.length > 0 ? { requires_active: running } : {}),
+                    ...waitsFor(control),
                 });
             }
             // Any mutation/revalidation failure after this point makes the previous
@@ -13514,7 +13548,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
     };
     return (SP_JSX.jsx(DFL.ModalRoot, { onCancel: traceUiAction("cheat_selection_modal.request_close", requestClose), children: SP_JSX.jsxs(DFL.Focusable, { ref: setWindowNode, style: { minWidth: 420, maxWidth: 620 }, children: [SP_JSX.jsx(DensePanel, { children: SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(SectionHeading, { children: "Configure cheats" }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { bottomSeparator: "thick", label: (SP_JSX.jsxs("div", { style: headerRowStyle, children: [SP_JSX.jsxs("div", { style: headerTextStyle, "data-testid": "cheats-summary", children: [SP_JSX.jsxs("div", { style: headerLabelStyle, children: [applying && applyRunningLong && applyProgress
                                                                 ? `${activeLabel} \u00b7 applying ${applyProgress.answered} of ${applyProgress.total}`
-                                                                : `${activeLabel}${unsavedCount > 0 ? ` \u00b7 ${unsavedCount} unapplied` : ""}`, tight ? SP_JSX.jsx("span", { style: headerInlineCountStyle, children: ` \u00b7 ${countsLine}` }) : null] }), tight ? null : SP_JSX.jsx("div", { style: headerDescriptionStyle, children: countsLine })] }), loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-loading", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), applying && applyRunningLong && !loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-applying", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), SP_JSX.jsxs("div", { style: headerToggleStyle, "data-testid": "show-scripts", children: [SP_JSX.jsx("span", { style: headerToggleLabelStyle, children: "Scripts" }), SP_JSX.jsx("div", { style: toggleBoxStyle, children: SP_JSX.jsx(SwitchBox, { name: "scripts", checked: showScripts, disabled: applying, style: CONTENTS_ONLY, children: SP_JSX.jsx(DFL.Toggle, { value: showScripts, disabled: applying, onChange: traceUiAction("cheat_selection_modal.show_scripts", (checked) => { clearError(); setShowScripts(checked); setPage(0); setExpanded(null); }, (shown) => ({ shown })) }) }) })] })] })) }) }), storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, scroll: true, testId: "cheats-stored-only", label: liveUnavailableReason ? "Live control is unavailable for this table" : "Cheat Engine is not running", description: tight ? undefined : storedOnlyLine, help: tight ? `${storedOnlyLine} ${storedOnlyHelp}` : storedOnlyHelp }) })), offeredCount > 0 && !storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, testId: "cheats-remembered-offered", label: offeredCount === 1 ? "Selected as you last had it" : "Selected as you last had them", description: tight ? undefined : rememberedOfferLine, help: tight ? rememberedOfferLine : undefined }) })), partialCommit && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Partly applied", description: [
+                                                                : `${activeLabel}${unsavedCount > 0 ? ` \u00b7 ${unsavedCount} unapplied` : ""}`, tight ? SP_JSX.jsx("span", { style: headerInlineCountStyle, children: ` \u00b7 ${countsLine}` }) : null] }), tight ? null : SP_JSX.jsx("div", { style: headerDescriptionStyle, children: countsLine })] }), loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-loading", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), applying && applyRunningLong && !loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-applying", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), SP_JSX.jsxs("div", { style: headerToggleStyle, "data-testid": "show-scripts", children: [SP_JSX.jsx("span", { style: headerToggleLabelStyle, children: "Scripts" }), SP_JSX.jsx("div", { style: toggleBoxStyle, children: SP_JSX.jsx(SwitchBox, { name: "scripts", checked: showScripts, disabled: applying, style: CONTENTS_ONLY, children: SP_JSX.jsx(DFL.Toggle, { value: showScripts, disabled: applying, onChange: traceUiAction("cheat_selection_modal.show_scripts", (checked) => { clearError(); setShowScripts(checked); setPage(0); setExpanded(null); }, (shown) => ({ shown })) }) }) })] })] })) }) }), storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, scroll: true, testId: "cheats-stored-only", label: liveUnavailableReason ? "Live control is unavailable for this table" : "Cheat Engine is not running", description: tight ? undefined : storedOnlyLine, help: tight ? `${storedOnlyLine} ${storedOnlyHelp}` : storedOnlyHelp }) })), offeredIds.length > 0 && !storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, testId: "cheats-remembered-offered", label: offeredWaiting > 0 ? `${offeredWaiting} from last time, not on yet: press Apply` : "Cheats from last time are left off", description: tight ? undefined : rememberedOfferLine, help: tight ? rememberedOfferLine : undefined }) })), partialCommit && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Partly applied", description: [
                                         partialCommit.runtimeChanged
                                             ? "Some commands were already accepted before this failed, so the rows below show what Cheat Engine actually holds rather than what was staged."
                                             : null,
@@ -19108,6 +19142,10 @@ function Content() {
         // The settings saved for what those scripts read, as Configure cheats and
         // Auto-load write them when they start the same scripts.
         const settings = settingsForStartedScripts(startedHere, controls, projected, configuredById, new Set([recordId, ...heldOff.flatMap(({ control: held }) => held.id === null ? [] : [held.id])]), stillTyped);
+        const waitsFor = (waiting) => {
+            const after = scriptsToWaitFor(waiting, controls, startedHere);
+            return after.length > 0 ? { after } : {};
+        };
         const desired = active
             ? [
                 ...ancestors.flatMap((ancestor) => ancestor.id === null ? [] : [{
@@ -19116,6 +19154,7 @@ function Content() {
                         value: null,
                         structure: ancestor.structure,
                         label: controlRowLabel(ancestor),
+                        ...waitsFor(ancestor),
                     }]),
                 {
                     record_id: recordId,
@@ -19128,6 +19167,7 @@ function Content() {
                     switch_values: switchValuesFor(control),
                     structure: control.structure,
                     label: controlRowLabel(control),
+                    ...waitsFor(control),
                 },
                 ...heldOff.flatMap(({ control: held, value, after }) => held.id === null ? [] : [{
                         record_id: held.id,
@@ -19146,6 +19186,7 @@ function Content() {
                     structure: setting.structure,
                     label: controlRowLabel(setting),
                     ...(running.length > 0 ? { requires_active: running } : {}),
+                    ...waitsFor(setting),
                 })),
                 ...releasedRows,
             ]

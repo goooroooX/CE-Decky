@@ -1665,6 +1665,76 @@ describe("a flag that waits for the script that allocates it", () => {
   });
 });
 
+describe("a script switched on again", () => {
+  beforeEach(() => {
+    api.getRuntimeStatus.mockReset();
+    api.writeRuntimeCommands.mockReset();
+    api.confirmTableWorking.mockReset();
+    api.confirmTableWorking.mockResolvedValue(true);
+  });
+
+  // What the device did: a script switched off leaves its memory readable, and
+  // switched on again it writes every flag it declares back to on. A record in
+  // `createdBy` exists only while the script named for it is on.
+  function restartedBridge(scripts: Record<number, number[]>, values: Record<number, string>, createdBy: Record<number, number> = {}) {
+    let generation = 1;
+    const results: any[] = [];
+    const active = new Map<number, boolean>();
+    const held = new Map(Object.entries(values).map(([id, value]) => [Number(id), value]));
+    api.getRuntimeStatus.mockImplementation(async () => envelope(generation, [...results]));
+    api.writeRuntimeCommands.mockImplementation(async (_appId: number, commands: any[]) => {
+      for (const command of commands) {
+        const id = command.record_id;
+        if (createdBy[id] !== undefined && active.get(createdBy[id]) !== true) {
+          results.push({ generation, record_id: id, ok: false, active: null, value: null, error: "MemoryRecord missing", error_code: "record_missing" });
+        } else {
+          if (command.kind === "set_active") {
+            active.set(id, command.value === "1");
+            if (command.value === "1") for (const flag of scripts[id] ?? []) held.set(flag, "1");
+          } else if (command.kind === "set_value") held.set(id, command.value);
+          results.push({ generation, record_id: id, ok: true, active: active.get(id) ?? false, value: held.get(id) ?? "", error: null });
+        }
+        generation += 1;
+      }
+      return { ok: true, count: commands.length, next_generation: generation };
+    });
+    return held;
+  }
+  const keys = { on: "1", off: "0" };
+
+  it("holds a flag off that still reads off from the last time the script ran", async () => {
+    const held = restartedBridge({ 1: [2, 3] }, { 2: "0", 3: "1" });
+    await applyRuntimeSelection(10, [
+      { record_id: 1, active: true, value: null, structure: ["0"], label: "Script" },
+      { record_id: 3, active: true, value: "1", structure: ["0", "1"], switch_values: keys, after: [1], label: "Asked" },
+      { record_id: 2, active: null, value: "0", structure: ["0", "0"], switch_values: keys, held_off: true, after: [1], label: "Flag" },
+    ]);
+    expect(held.get(2)).toBe("0");
+    expect(held.get(3)).toBe("1");
+  });
+
+  it.each([["created by this call", { 2: 1, 3: 1 }], ["there all along", {}]])("holds it off too where an inner script %s brings it back on", async (_name, createdBy) => {
+    const held = restartedBridge({ 2: [3] }, { 3: "0" }, createdBy);
+    await applyRuntimeSelection(10, [
+      { record_id: 1, active: true, value: null, structure: ["0"], label: "Outer" },
+      { record_id: 2, active: true, value: null, structure: ["0", "0"], after: [1], label: "Inner" },
+      { record_id: 3, active: null, value: "0", structure: ["0", "0", "0"], switch_values: keys, held_off: true, after: [1, 2], label: "Flag" },
+    ]);
+    expect(held.get(3)).toBe("0");
+  });
+
+  it("writes nothing again under a script that was already running", async () => {
+    restartedBridge({}, { 2: "0" });
+    await applyRuntimeSelection(10, [{ record_id: 1, active: true, value: null, structure: ["0"] }]);
+    api.writeRuntimeCommands.mockClear();
+    await applyRuntimeSelection(10, [
+      { record_id: 1, active: true, value: null, structure: ["0"] },
+      { record_id: 2, active: null, value: "0", structure: ["0", "0"], after: [1] },
+    ]);
+    expect(api.writeRuntimeCommands.mock.calls.flatMap((call: any[]) => call[1]).every((command: any) => command.kind === "query")).toBe(true);
+  });
+});
+
 describe("one refused cheat among several", () => {
   beforeEach(() => {
     api.getRuntimeStatus.mockReset();

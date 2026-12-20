@@ -1314,19 +1314,19 @@ describe("compact cheat rows", () => {
     // B alone brings neither: B allocates nothing, and A has not run.
     expect(switchesToHoldOff([scriptB], controls, new Set(), running(false, true))).toEqual([]);
     expect(switchesLeftOn([scriptB], controls, new Set(), running(false, true))).toEqual([]);
-    // Both: each held off after A, the one inside B also after B by its place.
+    // Both: each held off after A, the one inside B also after B, which is around it.
     expect(switchesToHoldOff([scriptA, scriptB], controls, new Set(), running(true, true))
-      .map((item) => [item.control.id, item.after])).toEqual([[42, [40]], [43, [40]]]);
+      .map((item) => [item.control.id, item.after])).toEqual([[42, [40]], [43, [40, 41]]]);
     // Not proven safe: named, never written. Attributed to no script and
     // inside none: nobody's to hold off.
     const unsafe = owned(44, ["Unsafe"], false);
     expect(switchesToHoldOff([scriptA], [scriptA, unsafe], new Set(), running(true, false))).toEqual([]);
     expect(switchesLeftOn([scriptA], [scriptA, unsafe], new Set(), running(true, false)).map((control) => control.id)).toEqual([44]);
     expect(switchesToHoldOff([scriptA], [scriptA, { ...beside, owner_script_id: null }], new Set())).toEqual([]);
-    // A flag inside its own declaring script waits for it by place, as before.
+    // A flag inside its own declaring script waits for it as well.
     const own = { ...owned(46, ["A", "Own"]) };
     expect(switchesToHoldOff([scriptA], [scriptA, own], new Set(), running(true, false))
-      .map((item) => [item.control.id, item.after])).toEqual([[46, undefined]]);
+      .map((item) => [item.control.id, item.after])).toEqual([[46, [40]]]);
   });
 
   it("says what Disable all switched off apart from what it put back", () => {
