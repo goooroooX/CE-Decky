@@ -9,6 +9,7 @@ These are backend and package checks on Linux x86-64; the Quick Access Menu, con
 | CE Decky | Decky | Result | Checked | Detail | Key |
 |---|---|---|---|---|---|
 | 0.9.39 | [v4.0.0](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0) (stable) | COMPATIBLE | [2026-12-17 14:29 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/50076001717/attempts/1) | CE Decky 0.9.39 passed in Decky v4.0.0. | `github/0.9.39/5da9b4f5d87e3ffd+v4.0.0/e8f10df8b2f7e213` |
+| 0.9.39 | [v4.0.1-pre1](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.1-pre1) (prerelease) | PENDING | waiting since 2026-12-22 15:07 UTC | Not tested yet. | `github/0.9.39/5da9b4f5d87e3ffd+v4.0.1-pre1/d36fd2ba5d56ab06` |
 
 ## Earlier pairs
 
