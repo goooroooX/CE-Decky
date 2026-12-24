@@ -44,6 +44,8 @@ Use read-only discovery when diagnosing a fresh machine:
 python scripts/qa.py --check-env
 ```
 
+`python_dev` is what a `--pytest` selection needs and `full_suite` what the whole backend suite needs beside it, the workers it runs on. An environment restored before those were added runs every selection as it is and reports only the whole suite as owed a `--bootstrap`, natively and in WSL alike.
+
 Do not update `pnpm-lock.yaml` incidentally. A dependency change must update the manifest and lockfile together, explain why the pin changed, and run the full gate.
 
 ### Local frontend fallback
@@ -160,7 +162,7 @@ Two things bound what reuse can cost. The record lives under ignored `build/`, s
 
 Because `dist/index.js` is tracked and every profile that builds the frontend rewrites it, run `frontend` or `release` before committing frontend source, and stage the rebuilt bundle in the same commit. A commit of the source alone is followed by the next build rewriting a file that commit already claimed to be finished with, which costs a second commit, a second release run and a second install, and leaves the package that was just verified belonging to no commit.
 
-The complete Python suite uses POSIX executable fixtures, symlink semantics, and POSIX-to-Wine `Z:` conversion. On Windows the runner searches installed WSL distributions and uses one only when Python 3.11+ and the pinned dev dependencies are already valid. Otherwise the backend-full stage is `INCOMPLETE`; it does not run the known-incompatible native suite or attempt privileged OS provisioning. Linux/CI remains authoritative. Never add broad skips to make security/path tests appear portable.
+The complete Python suite uses POSIX executable fixtures, symlink semantics, and POSIX-to-Wine `Z:` conversion. On Windows the runner searches installed WSL distributions and uses one only when Python 3.11+ and the dev dependencies the stage needs are already there. Otherwise the stage is `INCOMPLETE`; it does not run the known-incompatible native suite or attempt privileged OS provisioning. Linux/CI remains authoritative. Never add broad skips to make security/path tests appear portable.
 
 ### Reading a screen instead of photographing it
 

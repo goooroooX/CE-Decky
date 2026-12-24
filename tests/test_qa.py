@@ -1458,7 +1458,7 @@ def test_the_development_python_is_probed_once_until_a_bootstrap_clears_it(monke
     """`--bootstrap` cleared a cache this lookup no longer had, and every run with it died."""
     probes: list[Path] = []
     monkeypatch.setattr(qa, "_venv_python", lambda venv: Path(sys.executable))
-    monkeypatch.setattr(qa, "_pinned_python_requirements_satisfied", lambda python: probes.append(python) or True)
+    monkeypatch.setattr(qa, "_pinned_python_requirements_satisfied", lambda python, **_kwargs: probes.append(python) or True)
     qa._development_python.cache_clear()
     try:
         assert qa._development_python() == qa._development_python() == Path(sys.executable)
@@ -1484,3 +1484,82 @@ def test_bootstrap_rebuilds_a_venv_its_interpreter_has_outgrown(monkeypatch, tmp
     assert qa._bootstrap_python() == python
     assert commands[0] == [sys.executable, "-m", "venv", "--clear", str(tmp_path / ".venv")]
     assert commands[1][1:4] == ["-m", "pip", "install"]
+
+
+def _old_environment(monkeypatch, tmp_path: Path) -> Path:
+    """A checkout whose `.venv` was restored before the suite ran on workers.
+
+    Every pin but theirs is met, there and nowhere else, as on a host whose
+    system Python has no pytest.
+    """
+    monkeypatch.setattr(qa, "ROOT", tmp_path)
+    (tmp_path / "requirements-dev.txt").write_text(
+        "pytest==9\nhttpx==1\nexecnet==2\npytest-xdist==3\n", encoding="utf-8")
+    python = qa._venv_python(tmp_path / ".venv")
+    python.parent.mkdir(parents=True)
+    python.write_text("", encoding="utf-8")
+
+    def probe(command):
+        if Path(command[0]) != python:
+            return SimpleNamespace(returncode=1)
+        asked = json.loads(command[3]) if len(command) > 3 else command[2]
+        return SimpleNamespace(returncode=int("pytest-xdist" in asked or "execnet" in asked or "import xdist" in asked))
+
+    monkeypatch.setattr(qa, "_run_probe", probe)
+    return python
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the backend stages run through WSL there")
+def test_an_environment_older_than_the_workers_still_runs_a_selection(monkeypatch, tmp_path, capsys):
+    """The whole `.venv` was passed over for one package only the full suite uses."""
+    python = _old_environment(monkeypatch, tmp_path)
+    monkeypatch.setitem(sys.modules, "scripts.browser_probe", SimpleNamespace(discover_browser=lambda: None))
+    qa._development_python.cache_clear()
+    try:
+        assert qa._development_python() == python
+        focused = qa._backend_focused_stage(["tests/test_paths.py"])
+        assert focused is not None and focused.incomplete_reason is None and focused.command[0] == str(python)
+        full = qa._backend_full_stage()
+        assert full.command == () and "--bootstrap" in (full.incomplete_reason or "")
+        assert qa._check_environment() == qa.EXIT_OK
+        said = dict(line.split(None, 1) for line in capsys.readouterr().out.splitlines())
+        assert said["python_dev"] == "ready" and said["full_suite"] == full.incomplete_reason
+        # And what it is told to run is what puts it right.
+        installs: list[list[str]] = []
+        monkeypatch.setattr(qa.subprocess, "run", lambda command, **_kwargs: installs.append(command) or SimpleNamespace(
+            returncode=0, stdout="", stderr=""))
+        assert qa._bootstrap_python() == python
+        assert [command[:4] for command in installs] == [[str(python), "-m", "pip", "install"]]
+    finally:
+        qa._development_python.cache_clear()
+
+
+def test_a_wsl_environment_older_than_the_workers_still_runs_a_selection(monkeypatch, tmp_path):
+    monkeypatch.setattr(qa, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(qa, "ROOT", tmp_path)
+    (tmp_path / "requirements-dev.txt").write_text("pytest==9\n", encoding="utf-8")
+    monkeypatch.setattr(qa, "_wsl_distros", lambda: ("wsl.exe", ["Ubuntu"]))
+    monkeypatch.setattr(qa, "_wsl_root", lambda wsl, distro: "/repo")
+    relative = qa._wsl_venv_relative("Ubuntu")
+    commands: list[list[str]] = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        restored = any("pip" in earlier for earlier in commands)
+        lacking = f"{relative}/bin/python" not in command or ("xdist" in command[-1] and not restored)
+        return SimpleNamespace(returncode=int("-c" in command and "pytest" in command[-1] and lacking), stdout="", stderr="")
+
+    monkeypatch.setattr(qa.subprocess, "run", run)
+    focused = qa._backend_focused_stage(["tests/test_service.py"], linux=True)
+    assert focused is not None and focused.incomplete_reason is None and focused.command[-1] == "tests/test_service.py"
+    explicit = qa._explicit_pytest_stages(["tests/test_service.py"])
+    assert [(stage.key, stage.incomplete_reason) for stage in explicit] == [("backend-linux-explicit", None)]
+    full = qa._backend_full_stage()
+    assert full.command == () and "--bootstrap" in (full.incomplete_reason or "")
+
+    # A restored environment that names these exact pins and still lacks one.
+    marker = tmp_path / relative / ".ce-decky-requirements.sha256"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(qa._hash_files(tmp_path / "requirements-dev.txt") + "\n", encoding="ascii")
+    qa._bootstrap_wsl_dependencies()
+    assert qa._backend_full_stage().incomplete_reason is None

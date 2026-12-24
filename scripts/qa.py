@@ -279,13 +279,24 @@ def _venv_python(directory: Path) -> Path:
     return directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
+# What a run of the backend suite imports, and what running the whole of it on
+# workers needs beside that. Asked by stage rather than as one list: a
+# selection starts no workers, so an environment restored before they were
+# added still runs one, natively and in WSL alike, and only the whole suite
+# there is owed a `--bootstrap`.
+BACKEND_MODULES = ("pytest", "httpx", "bs4", "defusedxml")
+PARALLEL_BACKEND_MODULES = (*BACKEND_MODULES, "xdist")
+# The pins only the workers need: the package and the one it brings with it.
+PARALLEL_ONLY_PACKAGES = frozenset({"pytest-xdist", "execnet"})
+
+
 def _python_has(python: Path, modules: Iterable[str]) -> bool:
     imports = ";".join(f"import {module}" for module in modules)
     probe = _run_probe([str(python), "-c", imports])
     return bool(probe and probe.returncode == 0)
 
 
-def _pinned_python_requirements_satisfied(python: Path) -> bool:
+def _pinned_python_requirements_satisfied(python: Path, *, without: Iterable[str] = ()) -> bool:
     expected: dict[str, str] = {}
     for raw in (ROOT / "requirements-dev.txt").read_text(encoding="utf-8").splitlines():
         line = raw.strip()
@@ -294,7 +305,8 @@ def _pinned_python_requirements_satisfied(python: Path) -> bool:
         if "==" not in line:
             return False
         name, version = line.split("==", 1)
-        expected[name.strip()] = version.strip()
+        if name.strip() not in without:
+            expected[name.strip()] = version.strip()
     script = (
         "import importlib.metadata as m,json,sys;"
         "e=json.loads(sys.argv[1]);"
@@ -316,8 +328,11 @@ def _store_container_engine() -> str | None:
 # probe. `main` clears it once a bootstrap has changed what the answer is.
 @lru_cache(maxsize=1)
 def _development_python() -> Path:
+    # Held to every pin but the workers': the stage that starts them asks for
+    # those itself, and without this a `.venv` older than they are was passed
+    # over for a system Python that has no pytest at all.
     candidate = _venv_python(ROOT / ".venv")
-    if candidate.is_file() and _pinned_python_requirements_satisfied(candidate):
+    if candidate.is_file() and _pinned_python_requirements_satisfied(candidate, without=PARALLEL_ONLY_PACKAGES):
         return candidate
     return Path(sys.executable)
 
@@ -642,6 +657,17 @@ def _wsl_venv_relative(distro: str) -> str:
     return f"build/wsl/{safe or 'default'}/venv"
 
 
+def _wsl_python_has(wsl: str, distro: str, wsl_root: str, python: str, modules: Iterable[str]) -> bool:
+    """Whether this distro's Python is recent enough and imports these modules."""
+    probe = subprocess.run(
+        [wsl, "-d", distro, "--cd", wsl_root, "--", python, "-c",
+         f"import {','.join(('sys', *modules))}; assert sys.version_info >= (3,11)"],
+        capture_output=True,
+        timeout=20,
+    )
+    return probe.returncode == 0
+
+
 def _bootstrap_wsl_dependencies() -> None:
     wsl, distros = _wsl_distros()
     if not wsl or not distros:
@@ -662,12 +688,7 @@ def _bootstrap_wsl_dependencies() -> None:
         venv_python = f"{relative}/bin/python"
         marker = ROOT / relative / ".ce-decky-requirements.sha256"
         marker_matches = marker.is_file() and marker.read_text(encoding="ascii").strip() == fingerprint
-        probe = subprocess.run(
-            [wsl, "-d", distro, "--cd", wsl_root, "--", venv_python, "-c", "import sys,pytest,xdist,httpx,bs4,defusedxml; assert sys.version_info >= (3,11)"],
-            capture_output=True,
-            timeout=20,
-        ) if marker_matches else None
-        if not marker_matches or probe is None or probe.returncode:
+        if not marker_matches or not _wsl_python_has(wsl, distro, wsl_root, venv_python, PARALLEL_BACKEND_MODULES):
             created = subprocess.run(
                 [wsl, "-d", distro, "--cd", wsl_root, "--", "python3", "-m", "venv", "--copies", relative],
                 capture_output=True,
@@ -693,7 +714,9 @@ def _bootstrap_wsl_dependencies() -> None:
     raise RuntimeError("no WSL distro provides Python 3.11+; install it there or use Linux CI/SteamOS")
 
 
-def _wsl_backend_command(python_args: tuple[str, ...]) -> tuple[tuple[str, ...] | None, str | None]:
+def _wsl_backend_command(
+    python_args: tuple[str, ...], modules: Iterable[str] = BACKEND_MODULES,
+) -> tuple[tuple[str, ...] | None, str | None]:
     if os.name != "nt":
         return (str(_development_python()), *python_args), None
     wsl, distros = _wsl_distros()
@@ -706,14 +729,9 @@ def _wsl_backend_command(python_args: tuple[str, ...]) -> tuple[tuple[str, ...] 
         if not wsl_root:
             continue
         for python in (f"{_wsl_venv_relative(distro)}/bin/python", "python3"):
-            probe = subprocess.run(
-                [wsl, "-d", distro, "--cd", wsl_root, "--", python, "-c", "import sys,pytest,xdist,httpx,bs4,defusedxml; assert sys.version_info >= (3,11)"],
-                capture_output=True,
-                timeout=20,
-            )
-            if probe.returncode == 0:
+            if _wsl_python_has(wsl, distro, wsl_root, python, modules):
                 return (wsl, "-d", distro, "--cd", wsl_root, "--", python, *python_args), None
-    return None, "no WSL distro has Python 3.11+ with the pinned dev dependencies; use Linux CI/SteamOS"
+    return None, "no WSL distro has Python 3.11+ with the pinned dev dependencies; rerun with --bootstrap, or use Linux CI/SteamOS"
 
 
 def _frontend_stage(key: str, relative_module: str, *arguments: str) -> Stage:
@@ -851,9 +869,12 @@ def _backend_full_stage() -> Stage:
     9.3 to 9.8 every time. Only here: a focused or explicit selection is a
     handful of cases, and starting the workers costs more than they would save.
     """
-    if os.name != "nt" and not _python_has(_development_python(), ("pytest", "xdist", "httpx", "bs4", "defusedxml")):
+    if os.name != "nt" and not _python_has(_development_python(), PARALLEL_BACKEND_MODULES):
         return Stage("backend-full", incomplete_reason="Python dev dependencies are absent; rerun with --bootstrap")
-    command, reason = _wsl_backend_command(("-m", "pytest", "--tb=short", "--disable-warnings", "-n", "auto", "--dist", "worksteal"))
+    command, reason = _wsl_backend_command(
+        ("-m", "pytest", "--tb=short", "--disable-warnings", "-n", "auto", "--dist", "worksteal"),
+        PARALLEL_BACKEND_MODULES,
+    )
     return Stage("backend-full", command or (), timeout=1800.0, incomplete_reason=reason)
 
 
@@ -866,7 +887,7 @@ def _backend_focused_stage(tests: list[str], *, key: str = "backend-focused", li
         command, reason = _wsl_backend_command(("-m", "pytest", "--tb=short", "--disable-warnings", *tests))
         return Stage(key, command or (), timeout=1200.0, incomplete_reason=reason)
     python = _development_python()
-    if not _python_has(python, ("pytest", "httpx", "bs4", "defusedxml")):
+    if not _python_has(python, BACKEND_MODULES):
         return Stage(key, incomplete_reason="Python dev dependencies are absent; rerun with --bootstrap")
     return Stage(
         key,
@@ -1550,7 +1571,9 @@ def _check_environment() -> int:
     wsl_command, wsl_reason = _wsl_backend_command(("--version",))
     values = {
         "python": f"{python} ({platform.python_version()})",
-        "python_dev": "ready" if _python_has(python, ("pytest", "httpx", "bs4", "defusedxml")) else "missing",
+        "python_dev": "ready" if _python_has(python, BACKEND_MODULES) else "missing",
+        # Asked of the stage itself, so this cannot say one thing and the gate another.
+        "full_suite": _backend_full_stage().incomplete_reason or "ready",
         "node": _node() or "not detected (needed only for frontend)",
         "gh": shutil.which("gh") or "not detected (needed only to read CI)",
         "frontend": "ready" if _frontend_ready() else "not restored",
