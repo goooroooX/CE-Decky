@@ -1111,9 +1111,36 @@ local function heldRefusal(desired, waits, recordId)
   return nil
 end
 
+-- Ask every record at the top of the table to read its address again. Children
+-- follow their parent (`TAddresslist.ReinterpretAddresses`).
+--
+-- Cheat Engine does this itself when its own symbols finish loading, and when a
+-- script it switched registered a symbol through Auto Assembler. A module list
+-- registered from Lua does not set that off, and neither does a script that
+-- allocates from Lua with `autoAssemble`: until its next pass, every fifteenth
+-- tick of its update timer, a record of such a script reads `??`, or after a
+-- restart of the script still stands at the memory the last one gave back, and
+-- a value written then lands there. A field of `state` because this chunk has
+-- no room for another local.
+state.reread_addresses = function()
+  local count = addressListCount()
+  if not count then return end
+  for index = 0, math.min(count, MAX_QUIESCE_RECORDS) - 1 do
+    local ok, record = pcall(function() return AddressList.getMemoryRecord(index) end)
+    if ok and record ~= nil then
+      local parentOk, parent = pcall(function() return record.Parent end)
+      if parentOk and parent == nil then pcall(function() record.reinterpret() end) end
+    end
+  end
+end
+
+-- Whether Cheat Engine is still switching this record. Asked after every switch
+-- this makes, so a script it is done with has its records' addresses read again
+-- here, before anything reads or writes one.
 local function recordAsyncProcessing(record)
   local ok, processing = pcall(function() return record.AsyncProcessing end)
   if not ok then return nil, tostring(processing) end
+  if processing ~= true and isScriptRecord(record) then state.reread_addresses() end
   return processing == true, nil
 end
 
@@ -2861,23 +2888,6 @@ do
     pcall(function() registered.list.unregister() end)
   end
 
-  -- Ask every record at the top of the table to read its address again. Cheat
-  -- Engine does this itself when its own symbols finish loading; a module list
-  -- registered from Lua does not set that off, and a table is loaded before the
-  -- attach, so its records would go on reading `??`. Children follow their
-  -- parent (`TAddresslist.ReinterpretAddresses`).
-  local function reinterpretRecords()
-    local count = addressListCount()
-    if not count then return end
-    for index = 0, math.min(count, MAX_QUIESCE_RECORDS) - 1 do
-      local ok, record = pcall(function() return AddressList.getMemoryRecord(index) end)
-      if ok and record ~= nil then
-        local parentOk, parent = pcall(function() return record.Parent end)
-        if parentOk and parent == nil then pcall(function() record.reinterpret() end) end
-      end
-    end
-  end
-
   -- A list that can no longer be shown to be right is taken out rather than
   -- kept: a module that moved or went would otherwise still resolve to where it
   -- was, and a cheat would read or write whatever is there now. Records then
@@ -2886,7 +2896,7 @@ do
     if state.module_symbols ~= nil then
       takeBackModuleSymbols()
       state.modules_filled = 0
-      reinterpretRecords()
+      state.reread_addresses()
     end
     state.module_handles = nil
     state.module_fill_error = boundedStatusText(why)
@@ -3001,7 +3011,7 @@ do
     if #missing == 0 then
       if previous ~= nil then
         takeBackModuleSymbols()
-        reinterpretRecords()
+        state.reread_addresses()
       end
       state.modules_filled = 0
       state.module_handles = modules.handles
@@ -3054,7 +3064,7 @@ do
     state.modules_filled = #missing
     state.module_handles = modules.handles
     state.module_watch = true
-    reinterpretRecords()
+    state.reread_addresses()
   end
 
   -- Whether the game's module set moved since the list was made, and if it did,

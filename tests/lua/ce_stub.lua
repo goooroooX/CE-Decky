@@ -103,7 +103,21 @@ local function current_address(definition)
   return state.resolve_module(names[1])
 end
 
+-- A record whose address is memory a script allocates from Lua, `allocated_by`
+-- its ID: each start of that script allocates anew, and the record stands where
+-- the script's memory was when its address was last read.
+local function allocated_value(definition)
+  local at = state.record_places[definition.id]
+  if at == nil then return "??" end
+  return state.script_memory[at] and (state.script_memory[at][definition.id] or tostring(definition.value or "0")) or "freed"
+end
+
+local function read_places_again()
+  for id, owner in pairs(state.record_owners) do state.record_places[id] = state.script_places[owner] end
+end
+
 local function record_proxy(definition)
+  if definition.allocated_by then state.record_owners[definition.id] = definition.allocated_by end
   local backing = {
     ID = definition.id,
     Active = definition.active and true or false,
@@ -127,6 +141,12 @@ local function record_proxy(definition)
     -- right: a script frees what its children live inside, so it goes last.
     if not value then
       state.deactivations[#state.deactivations + 1] = definition.id
+    end
+    if definition.allocates then
+      if state.script_places[definition.id] then state.script_memory[state.script_places[definition.id]] = nil end
+      state.script_starts = state.script_starts + 1
+      state.script_places[definition.id] = value and state.script_starts or nil
+      if value then state.script_memory[state.script_starts] = {} end
     end
     if definition.focus_on_settle then
       state.foreground_window = 1024
@@ -194,6 +214,7 @@ local function record_proxy(definition)
         return function()
           state.events[#state.events + 1] = "reinterpret " .. tostring(definition.id)
           state.reinterpreted = state.reinterpreted + 1
+          read_places_again()
         end
       end
       -- Cheat Engine's address list is flat and a record knows its own parent,
@@ -206,6 +227,7 @@ local function record_proxy(definition)
       if key == "Value" and definition.value_follows_address and current_address(definition) == 0 then
         return "??"
       end
+      if key == "Value" and definition.allocated_by then return allocated_value(definition) end
       return backing[key]
     end,
     __newindex = function(object, key, value)
@@ -253,6 +275,13 @@ local function record_proxy(definition)
         if definition.value_follows_address then
           if current_address(definition) == 0 then return end
           if tonumber(value) == nil then error("not a value: " .. tostring(value), 0) end
+        end
+        if definition.allocated_by then
+          local at = state.record_places[definition.id]
+          local memory = at and state.script_memory[at]
+          if memory then memory[definition.id] = tostring(value) end
+          if at and not memory then state.events[#state.events + 1] = "wrote freed memory " .. tostring(definition.id) end
+          return
         end
         -- A table that clamps or coerces what was written is a real outcome.
         -- And one answered in the record's own notation, hexadecimal or a float,
@@ -334,6 +363,11 @@ function stub.install(scenario)
   state.records = {}
   state.events = {}
   state.reinterpreted = 0
+  state.record_owners = {}
+  state.record_places = {}
+  state.script_places = {}
+  state.script_memory = {}
+  state.script_starts = 0
   state.registered_lists = {}
   state.register_calls = 0
   state.unregister_calls = 0

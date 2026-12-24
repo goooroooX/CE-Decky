@@ -4,6 +4,7 @@ Versions are listed newest first. Entries are concise summaries of notable outco
 
 ## 0.9.40 — 2026-12-24
 
+- [Fixed] A value saved for a cheat is written where the cheat reads it when its script sets that place up from Lua. For the first seconds after such a script came on Cheat Engine had not found the place yet, so **Load last table & cheats** failed and undid everything, and after a script was switched off and on again the value went to memory the script had already given back.
 - [Fixed] Opening a damaged or deliberately malformed table, with tens of thousands of characters in one address or script line or thousands of labels in one script, no longer stops CE Decky from answering for as long as it takes to read.
 - [Fixed] **Load last table & cheats** no longer fails and undoes everything it switched on when Cheat Engine shows a saved value in another form, such as `00000001` for `1`, `000000FF` for `ff` or `5.0` for `5`. **Apply** takes such a value as written too. A value the game really changed still stops it.
 - [Fixed] A table's own "attach to the game" script is no longer switched on for a cheat filed inside it, by **Load last table & cheats** by a press, or as one of the cheats Configure cheats selects from last time. It opens the game by name again, which with two programs of that name could move Cheat Engine to the wrong one. Switching it on yourself still works, and so do the cheats inside it.

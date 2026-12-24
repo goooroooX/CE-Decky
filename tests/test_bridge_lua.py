@@ -2876,6 +2876,50 @@ def test_startup_takes_its_value_back_in_the_records_own_notation(tmp_path: Path
     assert same or "read back" in (wrote.error or "")
 
 
+_FROM_LUA = "{$lua}\n[ENABLE]\nautoAssemble(source)\n[DISABLE]\nautoAssemble(source, info)\n"
+
+
+def _allocated_from_lua(**script: object) -> dict[str, object]:
+    """A script that allocates from Lua, and a record that stands in what it allocates."""
+    return {
+        "target_process": "game.exe", "target_pid": 4321, "record_order": [5, 6],
+        "records": {5: {"active": False, "script": _FROM_LUA, "allocates": True, **script},
+                    6: {"value": "2.0", "allocated_by": 5}},
+    }
+
+
+@pytest.mark.parametrize("script", [{}, {"activation_async_ticks": 2}], ids=["at once", "async"])
+def test_startup_writes_a_value_into_what_a_script_has_just_allocated_from_lua(tmp_path: Path, script: dict):
+    """Cheat Engine finds such an address by itself only seconds later, and the value read back `??`."""
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(startup=(
+            StartupAction(record_id=5, kind="active", value="1", path=()),
+            StartupAction(record_id=6, kind="value", value="6", path=()),
+        )),
+        scenario={**_allocated_from_lua(**script), "steps": [{"ticks": 6}]},
+    )
+    assert run.status().startup_state == "applied"
+    assert "value 6 6" in run.stdout
+
+
+@pytest.mark.parametrize("script", [{}, {"activation_async_ticks": 2, "disable_settles_at_once": True}], ids=["at once", "async"])
+def test_a_value_never_lands_in_what_a_restarted_script_gave_back(tmp_path: Path, script: dict):
+    commands = [
+        RuntimeCommand(1, "set_active", 5, "1"), RuntimeCommand(2, "set_active", 5, "0"), RuntimeCommand(3, "query", 6),
+        RuntimeCommand(4, "set_value", 6, "9"), RuntimeCommand(5, "set_active", 5, "1"), RuntimeCommand(6, "query", 6),
+        RuntimeCommand(7, "set_value", 6, "6"),
+    ]
+    run = _run(
+        tmp_path, descriptor=_descriptor(), scenario={**_allocated_from_lua(**script), "steps": [{"ticks": 14}]},
+        controls={"control.txt": _control(*commands)},
+    )
+    answered = {item.generation: item.value for item in run.status().results}
+    # Nothing while the script is off, then its own default, then what was written.
+    assert (answered[3], answered[4], answered[6], answered[7]) == ("??", "??", "2.0", "6")
+    assert not [event for event in _events(run) if event.startswith("wrote freed memory")]
+
+
 def test_bridge_reports_an_unattached_target_without_failing(tmp_path: Path):
     run = _run(
         tmp_path,
