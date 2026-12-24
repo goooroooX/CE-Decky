@@ -2271,15 +2271,17 @@ def same_written_value(left: str, right: str) -> bool:
     """Whether two spellings are one number, as the panel compares them (`sameWrittenValue`).
 
     Cheat Engine answers in the record's own notation, so the `0` typed for a
-    record reads back `00000000` or `0.0`. Compared as text with the padding
-    dropped rather than through a number, which would call two different 64-bit
-    values the same.
+    record reads back `00000000` or `0.0`, and the `ff` typed for one shown as
+    hexadecimal reads back `000000FF`. Compared as text with the padding and
+    the case of its digits dropped rather than through a number, which would
+    call two different 64-bit values the same.
     """
     def plain(text: str) -> str:
         text = text.strip()
         digits = re.fullmatch(r"(-?)0*([0-9]+?)(?:\.([0-9]*?)0*)?", text)
         if digits is None:
-            return text
+            hexadecimal = re.fullmatch(r"0*([0-9A-Fa-f]+)", text)
+            return hexadecimal.group(1).lower() if hexadecimal else text
         number = digits.group(2) + (f".{digits.group(3)}" if digits.group(3) else "")
         return number if number == "0" else digits.group(1) + number
 

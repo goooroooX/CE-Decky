@@ -1262,7 +1262,7 @@ export async function applyRuntimeSelection(
       && (alreadyAbsentOff.has(missing.record_id) || destroyedByAncestor(desired))
     ) continue;
     // The name the reader saw on the row, where this call carried one. A bare
-    // A bare record number is the same non-information as no message at all:
+    // record number is the same non-information as no message at all:
     // it is on no screen the reader has, and the record may be one CE Decky
     // asked about rather than one they chose.
     const named = desired?.label ?? `MemoryRecord ${missing.record_id}`;

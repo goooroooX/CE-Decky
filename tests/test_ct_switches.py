@@ -4,6 +4,8 @@ from __future__ import annotations
 from hashlib import sha256
 import json
 from pathlib import Path
+from time import process_time
+from xml.etree.ElementTree import Element
 from xml.sax.saxutils import escape
 
 import pytest
@@ -11,7 +13,7 @@ import pytest
 from ce_decky import session_protocol
 from ce_decky.ct_flags import two_valued_flags
 from ce_decky.ct_hooks import bytes_held, flags_safe_to_switch_off
-from ce_decky.ct_inspector import MAX_DROPDOWN_BYTES, inspect_table
+from ce_decky.ct_inspector import MAX_DROPDOWN_BYTES, _address_symbols, _place_at, inspect_table
 from ce_decky.profiles import ConfiguredValue, GameProfile, StartupPreference
 from ce_decky.session_protocol import (
     effective_startup_plan, outside_read_only_list, script_switch_ids, startup_left_on, switch_off_owners, switch_off_values,
@@ -351,6 +353,10 @@ def test_a_number_frozen_at_a_borrowed_lists_other_key_stays_at_it(tmp_path: Pat
 
 def test_two_numbers_are_the_same_only_where_nothing_but_padding_differs():
     same = session_protocol.same_written_value
+    # Letters make a number too, where Cheat Engine shows a record as hexadecimal.
+    assert same("ff", "000000FF") and same("A", "0a") and same("7ff6A0", " 007FF6a0 ")
+    assert not same("FF", "FFF") and not same("A0", "A") and not same("0xFF", "FF") and not same("1e1", "10")
+    assert not same("on", "ON") and not same("-ff", "ff")
     assert same("1", "00000001") and same(" 1 ", "1.000") and same("-0", "0") and same("1.50", "01.5") and same("??", "??")
     assert not same("1", "10") and not same("-1", "1") and not same("0", "??") and not same("1.5", "15")
     # Two 64-bit numbers one apart are one number as a double.
@@ -950,6 +956,46 @@ def test_a_script_that_names_the_game_owns_none_of_its_memory(tmp_path: Path, sc
     # The game's memory, so a stop writes its off key without any script's say.
     assert switch_off_values(inspection) == ((2, "0"),)
     assert _steps(inspection, [StartupPreference(2, True, "1")]) == [(2, "value", "1"), (2, "active", "1")]
+
+
+@pytest.mark.parametrize("address, symbols", [
+    ('"game.exe"+bFlag', {"bflag"}), ("my game.exe+bFlag", {"bflag"}), ("lib.so.dll bFlag", {"bflag"}), ('"bFlag"+4', {"bflag"}),
+    ("[[bOne]+bTwo]+bFlag", {"bflag"}), ("[bOne+[bTwo]", {"bone"}), ("bOne]+[bTwo]", {"bone"}), ('"game.exe', set()),
+    ('"bFlag"+"game.exe"', {"bflag"}), ("bFlag*bTwo.5", {"bflag", "btwo"}),
+])
+def test_the_names_an_address_is_computed_from(address: str, symbols: set[str]):
+    assert _address_symbols(address, Element("CheatEntry")) == symbols
+
+
+@pytest.mark.parametrize("address, place", [
+    ("bFlag", ("bflag", 0)), ('"bFlag"+4', ("bflag", 4)), ('" bFlag + 0x10 - $8 "', ("bflag", 8)), ("bFlag +C\t+ 4", ("bflag", 16)),
+    ("bFlag+", None), ("bFlag 4", None), ("bFlag+123456789", None), ("bFlag+bTwo", None), ("game.exe+10", None), ("+4", None),
+])
+def test_the_one_place_an_address_names(address: str, place: tuple[str, int] | None):
+    assert _place_at(address) == place
+
+
+_LONG = 60_000
+
+
+@pytest.mark.parametrize("address, line", [
+    ("bFlag" + " " * _LONG + "x", "nop"), ("a" * _LONG, "nop"), ("bFlag" + "+ " * (_LONG // 2) + "x", "nop"),
+    ('"' + "a." * (_LONG // 2), "nop"), ("a.1" * (_LONG // 3), "nop"), ("[" * _LONG + "]" * _LONG, "nop"),
+    ("bFlag", "define(a,b" + " " * _LONG + "x"), ("bFlag", "define(a,b" + " " * _LONG + ")x"),
+    ("bFlag", "define(a," + " " * _LONG), ("bFlag", "openProcess(" + "a" * _LONG + ")"),
+    ("bFlag", "cmp eax,[bFlag]\n" + "".join(f"at{index}:\n" for index in range(4000))),
+], ids=["spaces", "word", "signs", "quote", "dots", "brackets", "define", "define closed", "define empty", "attach", "labels"])
+def test_a_malformed_table_is_read_as_fast_as_any_other(tmp_path: Path, address: str, line: str):
+    """One pattern read again from each character of a downloaded file stops the whole backend while it runs.
+
+    Some of these took over twenty seconds, and take a few hundredths of one.
+    """
+    hook = "alloc(code,64)\ncode:\ncmp dword ptr [bFlag],1\njne o\nmov eax,1\no:\njmp r\nbFlag:\ndd 0\ngame.exe+10:\njmp code\nr:\n"
+    started = process_time()
+    _inspect(
+        tmp_path, _script(1, f"[ENABLE]\nalloc(bFlag,4)\nregistersymbol(bFlag)\n{line}\n{hook}[DISABLE]\n"),
+        _script(3, f"[ENABLE]\n{line}\n[DISABLE]\n"), _entry(2, "Cheat", address=address))
+    assert process_time() - started < 1.5
 
 
 @pytest.mark.parametrize("script", [

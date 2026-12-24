@@ -280,3 +280,6 @@ def test_only_a_line_that_is_nothing_but_an_attach_call_counts_as_machinery(tmp_
     assert _is_attach_only(canonical % 'process("anything")') is False
     # The attach call as an argument to something else is that something else.
     assert _is_attach_only(canonical % 'luacall(openProcess("game.exe"))') is False
+    # And so is something else as the attach call's own argument.
+    assert _is_attach_only(canonical % 'openProcess(startTrainer ())') is False
+    assert _is_attach_only(canonical % 'openProcess(pid, 1startTrainer())') is False

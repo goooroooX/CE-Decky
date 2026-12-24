@@ -1193,6 +1193,13 @@ describe("compact cheat rows", () => {
     expect(sameWrittenValue("1.50", "1.5")).toBe(true);
     expect(sameWrittenValue("-0", "0")).toBe(true);
     expect(sameWrittenValue("0", "00")).toBe(true);
+    // Letters make a number too, where Cheat Engine shows a record as hexadecimal.
+    expect(sameWrittenValue("ff", " 000000FF ")).toBe(true);
+    expect(sameWrittenValue("A", "0a")).toBe(true);
+    expect(sameWrittenValue("FF", "FFF")).toBe(false);
+    expect(sameWrittenValue("A0", "A")).toBe(false);
+    expect(sameWrittenValue("0xFF", "FF")).toBe(false);
+    expect(sameWrittenValue("on", "ON")).toBe(false);
     expect(sameWrittenValue("10", "1")).toBe(false);
     expect(sameWrittenValue("-1", "1")).toBe(false);
     expect(sameWrittenValue("", "0")).toBe(false);

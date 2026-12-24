@@ -76,7 +76,10 @@ _PROCESS_RE = re.compile(r"(?i)(?:^|[\\/\s\"',(\[=])((?:[^\\/\s\"',()\[\]=]+\.ex
 # script, which is the visible outcome.
 ATTACH_CALL_NAMES = frozenset({"openprocess", "attachtoprocess", "getprocessidfromprocessname"})
 _ATTACH_STATEMENT_RE = re.compile(r"(?i)^\s*(?:local\s+[A-Za-z_]\w*\s*=\s*)?([A-Za-z_]\w*)\s*\(")
-_CALL_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.]*)\s*\(")
+# Every name, with the bracket that makes it a call where it has one. The bracket
+# is optional so that a long name without one is passed over once, rather than
+# read again from each of its letters.
+_NAME_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.]*)\s*(\()?")
 
 
 def _script_sections(text: str) -> tuple[str, str]:
@@ -110,7 +113,7 @@ def _is_attach_statement(line: str) -> bool:
             # idiom nested; anything else inside it is not identifiable.
             return all(
                 name.casefold() in ATTACH_CALL_NAMES
-                for name in _CALL_NAME_RE.findall(line[match.end():index])
+                for name, call in _NAME_RE.findall(line[match.end():index]) if call
             )
     return False
 
@@ -955,13 +958,18 @@ _OWN_ALLOCATION_RE = re.compile(r"(?mi)^[\t ]*alloc(?:nx|xo)?[\t ]*\([\t ]*([A-Z
 _ELSEWHERE_RE = re.compile(r"(?mi)^[\t ]*(?:aobscan\w*|define)[\t ]*\([\t ]*([A-Za-z_]\w*)")
 # Where a script goes over to Lua or C, and back.
 _LANGUAGE_RE = re.compile(r"(?i)\{\$(lua|luacode|c|ccode|asm)\b[^}]*\}")
-_BRACKETED_RE = re.compile(r"\[[^\[\]]*\]")
-# A module, quoted or not, with everything before its extension: none of the
-# words in `"game.exe"+10` is a symbol, whatever a script calls its own.
-_MODULE_RE = re.compile(r'"[^"]*\.[^"]*"|[^"\[\]+*]*\.[A-Za-z]\w*')
+# An address is up to 256 KiB of a downloaded file's text, and one pattern that
+# reads it again from each of its characters stops this whole process for as long
+# as that takes. So none here puts two repeats that match the same text side by
+# side, and none searches for something that has to be read to its end first.
+#
+# The parts of an address a module's name is one of: something quoted, and what
+# stands between two operators. And the extension that says it is one.
+_ADDRESS_PART_RE = re.compile(r'"[^"]*"|[^"\[\]+*]+')
+_EXTENSION_RE = re.compile(r"\.[A-Za-z]\w*")
 # One symbol and constants beside it, quoted or not, and one of those constants.
 _SYMBOL_AND_OFFSETS_RE = re.compile(
-    r'"?\s*([A-Za-z_]\w*)\s*"?((?:\s*[+-]\s*(?:0[xX]|\$)?[0-9A-Fa-f]{1,8}){0,8})\s*"?')
+    r'"?\s*([A-Za-z_]\w*)\s*(?:"\s*)?((?:[+-]\s*(?:0[xX]|\$)?[0-9A-Fa-f]{1,8}\s*){0,8})"?')
 _OFFSET_RE = re.compile(r"([+-])\s*(?:0[xX]|\$)?([0-9A-Fa-f]+)")
 _ADDRESS_WORD_RE = re.compile(r"\b[A-Za-z_]\w*")
 # What one script's declarations may cost to read. The largest real script here
@@ -1137,15 +1145,37 @@ def _address_symbols(address: str, element: ET.Element) -> frozenset[str]:
     offsets = _first_child(element, "Offsets")
     if offsets is not None and any(local_tag(child.tag) == "Offset" for child in offsets):
         return frozenset()
-    outside = address
-    # Innermost first, so a nested dereference comes out whole; bounded by the
-    # address itself, which the record's own size limit has already admitted.
-    while True:
-        stripped = _BRACKETED_RE.sub(" ", outside)
-        if stripped == outside:
-            break
-        outside = stripped
-    return frozenset(word.casefold() for word in _ADDRESS_WORD_RE.findall(_MODULE_RE.sub(" ", outside)))
+    outside = _ADDRESS_PART_RE.sub(_without_module, _outside_brackets(address))
+    return frozenset(word.casefold() for word in _ADDRESS_WORD_RE.findall(outside))
+
+
+def _outside_brackets(address: str) -> str:
+    """The address with every bracket and what it holds taken out, a nested one whole.
+
+    One without its other half is left where it is, and so is what follows it.
+    """
+    kept: list[str] = []
+    opened: list[int] = []
+    for part in re.split(r"([\[\]])", address):
+        if part == "[":
+            opened.append(len(kept))
+        elif part == "]" and opened:
+            del kept[opened.pop():]
+            part = " "
+        kept.append(part)
+    return "".join(kept)
+
+
+def _without_module(part: re.Match[str]) -> str:
+    """One part of an address without the module it names, quoted or not, and everything before its extension.
+
+    None of the words in `"game.exe"+10` is a symbol, whatever a script calls its own.
+    """
+    text = part.group(0)
+    if text.startswith('"'):
+        return " " if "." in text else text
+    ends = [found.end() for found in _EXTENSION_RE.finditer(text)]
+    return " " + text[ends[-1]:] if ends else text
 
 
 def _declared_defaults(script: str | None) -> dict[str, str]:

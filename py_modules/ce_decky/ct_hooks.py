@@ -54,6 +54,10 @@ MAX_SCRIPT_CHARS = 2_000_000
 # A hook is tens of lines; a walk that needs more than this is a script shaped
 # in a way this does not follow.
 MAX_STATES = 4000
+# And what the questions about one script may cost together, one being asked from
+# each of its labels: about two seconds. The largest of 413 real tables takes
+# 371 thousand; past this no flag of the script is called safe.
+MAX_WALKED = 1_000_000
 # How many unmatched modifications a path may carry. Deeper than this is a block
 # doing something this model has no opinion about.
 MAX_PENDING = 4
@@ -199,6 +203,8 @@ def _changes_a_register(line: str, pending: list[tuple[str, str]], dependent: bo
 class _Script:
     def __init__(self, lines: list[str]) -> None:
         self.lines = lines
+        # How many states every walk so far has read, against `MAX_WALKED`.
+        self.walked = 0
         # Keyed casefolded, as every name this file compares is: Cheat Engine
         # resolves a label and a symbol whatever their case, so `bEnableFlag`
         # and `BENABLEFLAG` are one flag, and a use spelled differently from
@@ -242,6 +248,7 @@ class _Script:
             if key in seen:
                 continue
             seen.add(key)
+            self.walked += 1
             if len(seen) > MAX_STATES or len(balance) > MAX_PENDING:
                 return {((_UNREADABLE,), because)}
             if index >= len(self.lines):
@@ -358,11 +365,14 @@ def flags_safe_to_switch_off(script: str | None) -> frozenset[str]:
             if word.casefold() in reader.at:
                 used_otherwise.add(word.casefold())
 
-    refused: set[str] = set()
+    # Walked only while a flag is left to answer for: most scripts hold none.
+    safe = tested - used_otherwise
     for start in reader.at.values():
+        if not safe or reader.walked > MAX_WALKED:
+            return frozenset()
         for _balance, because in reader.unbalanced_exits(start):
-            refused |= because
-    return frozenset(tested - used_otherwise - refused)
+            safe -= because
+    return frozenset(safe)
 
 
 # What a comparison with a symbol reads, by the size written beside it. With

@@ -29,7 +29,7 @@ from .ct_hooks import (
     _place, _words,
 )
 
-_DEFINED = re.compile(r"^\s*define\s*\(\s*([A-Za-z_]\w*)\s*,\s*([^()]+?)\s*\)\s*$", re.IGNORECASE)
+_DEFINED = re.compile(r"^\s*define\s*\(\s*([A-Za-z_]\w*)\s*,([^()]+)\)\s*$", re.IGNORECASE)
 _JUMPS_TO = re.compile(r"^\s*j[a-z]+\s+(?:(?:short|near|long|far)\s+)?", re.IGNORECASE)
 
 

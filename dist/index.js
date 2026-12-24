@@ -4986,15 +4986,16 @@ function switchValueFor(control, active) {
  * Whether a read-back is the value that was written, as the bridge judges it.
  *
  * Cheat Engine answers in the record's own notation, so a `1` written to a
- * record shown as hexadecimal reads back `00000001` and one written to a float
- * may read back `1.0`. Compared as text with the padding dropped rather than
- * through a number, which would call two different 64-bit values the same.
+ * record shown as hexadecimal reads back `00000001`, an `ff` reads back
+ * `000000FF`, and one written to a float may read back `1.0`. Compared as text
+ * with the padding and the case of its digits dropped rather than through a
+ * number, which would call two different 64-bit values the same.
  */
 function sameWrittenValue(left, right) {
     const plain = (text) => {
         const digits = /^(-?)0*(\d+?)(?:\.(\d*?)0*)?$/.exec(text.trim());
         if (!digits)
-            return text.trim();
+            return /^0*([\da-f]+)$/i.exec(text.trim())?.[1].toLowerCase() ?? text.trim();
         const number = digits[2] + (digits[3] ? `.${digits[3]}` : "");
         return number === "0" ? "0" : digits[1] + number;
     };
@@ -10035,7 +10036,7 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
             && (alreadyAbsentOff.has(missing.record_id) || destroyedByAncestor(desired)))
             continue;
         // The name the reader saw on the row, where this call carried one. A bare
-        // A bare record number is the same non-information as no message at all:
+        // record number is the same non-information as no message at all:
         // it is on no screen the reader has, and the record may be one CE Decky
         // asked about rather than one they chose.
         const named = desired?.label ?? `MemoryRecord ${missing.record_id}`;
@@ -19755,13 +19756,13 @@ function Content() {
                 // nobody asked for.
                 if (heldOff.length > 0) {
                     const finalById = new Map(finalState.results.flatMap((result) => result.record_id === null ? [] : [[result.record_id, result]]));
-                    for (const script of ancestors) {
-                        const mine = heldOff.filter((item) => item.script === script.id);
-                        if (script.id === null || mine.length === 0)
-                            continue;
+                    // Over the scripts that held something off, which is the pressed
+                    // record itself where that is the script.
+                    for (const scriptId of new Set(heldOff.map((item) => item.script))) {
+                        const mine = heldOff.filter((item) => item.script === scriptId);
                         logUi("runtime.flags_held_off", {
                             session: confirmed.envelope?.prepared?.session_id ?? null,
-                            script_record_id: script.id,
+                            script_record_id: scriptId,
                             written: mine.length,
                             failed: mine.filter((item) => item.control.id !== null && !sameWrittenValue(finalById.get(item.control.id)?.value ?? "", item.value)).length,
                         });

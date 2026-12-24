@@ -1149,16 +1149,20 @@ end
 -- Whether what was read back is the value that was written.
 --
 -- Cheat Engine answers in the record's own notation, so the `1` written to a
--- record shown as hex reads back `00000001`, and one written to a float may
--- read back `1.0`. Two decimal numbers are compared digit by digit with the
--- padding dropped, as the panel and the backend compare them, and never
--- through a number, which would call two different 64-bit values the same.
+-- record shown as hex reads back `00000001`, an `ff` reads back `000000FF`, and
+-- one written to a float may read back `1.0`. Two numbers are compared digit by
+-- digit with the padding and the case of the digits dropped, as the panel and
+-- the backend compare them, and never through a number, which would call two
+-- different 64-bit values the same.
 -- Anything else is text, and only the same text is the same value.
 local function sameValue(written, readBack)
   if written == readBack then return true end
   local function plain(value)
     local sign, whole, fraction = tostring(value):match("^%s*(%-?)(%d+)%.?(%d*)%s*$")
-    if not whole then return nil end
+    if not whole then
+      local hexadecimal = tostring(value):match("^%s*0*(%x+)%s*$")
+      return hexadecimal and hexadecimal:lower()
+    end
     whole = whole:gsub("^0+", "")
     fraction = fraction:gsub("0+$", "")
     if whole == "" then whole = "0" end

@@ -146,6 +146,9 @@ describe("Pinned live controls", () => {
     expect(byId.get(500)).toMatchObject({ active: true });
     expect(byId.get(502)).toMatchObject({ active: null, value: "0", held_off: true, after: [500] });
     expect(byId.has(511)).toBe(false);
+    // What a later report is read from names the pressed script, and what it did not manage to put down.
+    const held = () => readSupportLog().entries.filter((entry) => entry.event === "runtime.flags_held_off").map((entry) => entry.fields);
+    await waitFor(() => expect(held()).toMatchObject([{ script_record_id: "500", written: "1", failed: "1" }]));
   });
 
   it("does not switch a pinned cheat off through another record of the same flag", async () => {

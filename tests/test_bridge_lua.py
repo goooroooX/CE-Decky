@@ -2845,6 +2845,7 @@ def test_bridge_startup_value_must_read_back_as_written(tmp_path: Path):
 @pytest.mark.parametrize("written, answered, same", [
     ("1", "00000001", True), ("0", "00000000", True), ("5", "5.0", True), ("-5", "-0005.00", True), ("1.50", "1.5", True),
     ("9223372036854775807", "09223372036854775807", True), ("on", "on", True),
+    ("ff", "000000FF", True), ("A", "0a", True), ("FF", "FFF", False), ("a0", "A", False), ("1e1", "10", False),
     ("9223372036854775807", "9223372036854775806", False), ("9007199254740993", "9007199254740992", False),
     ("10", "1", False), ("5", "-5", False), ("1.5", "1.05", False), ("1", "0x1", False), ("1", "??", False), ("on", "ON", False),
 ])

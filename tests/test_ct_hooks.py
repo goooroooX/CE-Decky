@@ -75,6 +75,13 @@ def test_a_flag_read_in_a_way_this_does_not_follow_is_not_offered_as_safe():
     assert "benableplain" not in flags_safe_to_switch_off(script)
 
 
+def test_a_script_too_long_to_follow_offers_no_flag_as_safe(monkeypatch):
+    """What was not walked was not read, so the flags it did not refuse are not proven either."""
+    assert "benableplain" in flags_safe_to_switch_off(SAFE_AND_UNSAFE)
+    monkeypatch.setattr("ce_decky.ct_hooks.MAX_WALKED", 5)
+    assert flags_safe_to_switch_off(SAFE_AND_UNSAFE) == frozenset()
+
+
 def test_a_flag_nothing_tests_is_not_safe_either():
     """Nothing read it here, which is not the same as nothing reading it."""
     script = SAFE_AND_UNSAFE.replace("cmp dword ptr [bEnablePlain],1\njne short lblPlainSkip\n", "")

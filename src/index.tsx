@@ -3520,12 +3520,13 @@ function Content() {
           const finalById = new Map(finalState.results.flatMap(
             (result) => result.record_id === null ? [] : [[result.record_id, result] as const],
           ));
-          for (const script of ancestors) {
-            const mine = heldOff.filter((item) => item.script === script.id);
-            if (script.id === null || mine.length === 0) continue;
+          // Over the scripts that held something off, which is the pressed
+          // record itself where that is the script.
+          for (const scriptId of new Set(heldOff.map((item) => item.script))) {
+            const mine = heldOff.filter((item) => item.script === scriptId);
             logUi("runtime.flags_held_off", {
               session: confirmed.envelope?.prepared?.session_id ?? null,
-              script_record_id: script.id,
+              script_record_id: scriptId,
               written: mine.length,
               failed: mine.filter((item) => item.control.id !== null && !sameWrittenValue(finalById.get(item.control.id)?.value ?? "", item.value)).length,
             });

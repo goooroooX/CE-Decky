@@ -1950,14 +1950,15 @@ export function switchValueFor(control: TableControl, active: boolean | null): s
  * Whether a read-back is the value that was written, as the bridge judges it.
  *
  * Cheat Engine answers in the record's own notation, so a `1` written to a
- * record shown as hexadecimal reads back `00000001` and one written to a float
- * may read back `1.0`. Compared as text with the padding dropped rather than
- * through a number, which would call two different 64-bit values the same.
+ * record shown as hexadecimal reads back `00000001`, an `ff` reads back
+ * `000000FF`, and one written to a float may read back `1.0`. Compared as text
+ * with the padding and the case of its digits dropped rather than through a
+ * number, which would call two different 64-bit values the same.
  */
 export function sameWrittenValue(left: string, right: string): boolean {
   const plain = (text: string) => {
     const digits = /^(-?)0*(\d+?)(?:\.(\d*?)0*)?$/.exec(text.trim());
-    if (!digits) return text.trim();
+    if (!digits) return /^0*([\da-f]+)$/i.exec(text.trim())?.[1].toLowerCase() ?? text.trim();
     const number = digits[2] + (digits[3] ? `.${digits[3]}` : "");
     return number === "0" ? "0" : digits[1] + number;
   };
