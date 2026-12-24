@@ -267,6 +267,29 @@ def test_a_shortcut_that_does_not_start_the_game_itself_waits_for_through_launch
                                         target_process=target) is None
 
 
+def test_a_shortcut_with_the_game_in_its_own_folder_needs_no_through_launcher(monkeypatch, tmp_path: Path):
+    """An Unreal game's shortcut starts a small program beside the game, and that game is installed."""
+    game = tmp_path / "Game"
+    deep = game / "Project" / "Binaries" / "Win64"
+    deep.mkdir(parents=True)
+    (deep / "Project-Win64-Shipping.exe").touch()
+    _library(monkeypatch, shortcuts=[3000000123], programs={3000000123: str(game / "Game.exe")})
+
+    def refusal(target: str) -> str | None:
+        return launcher.not_here_reason(3000000123, shortcut=True, user_home=tmp_path, through_launcher=False,
+                                        target_process=target)
+
+    assert refusal("project-win64-shipping.EXE") is None
+    assert "--through-launcher" in refusal("Other.exe")
+    # Deeper than a game keeps its own program is some other program's folder.
+    (deep / "more").mkdir()
+    (deep / "more" / "Deep.exe").touch()
+    assert "--through-launcher" in refusal("Deep.exe")
+    # A crowded folder is given up on rather than read whole.
+    monkeypatch.setattr(launcher, "MAX_GAME_FOLDERS", 2)
+    assert "--through-launcher" in refusal("Project-Win64-Shipping.exe")
+
+
 def test_launch_refuses_before_asking_steam(monkeypatch, tmp_path: Path, capsys):
     _library(monkeypatch)
     monkeypatch.setattr(launcher.host_platform, "require", lambda name: None)

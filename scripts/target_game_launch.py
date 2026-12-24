@@ -35,12 +35,13 @@ A profile is not an install: it outlives the game it was made for, and Steam's
 URI for a game that is not here offers to download it. So `launch` first asks
 the plugin's own `local_library` whether this device holds the game, and refuses
 one it does not. A shortcut is started only when the program it names is the
-game's own target process from that profile, and otherwise only with
-`--through-launcher` for a game known to be installed: a store front puts a
-shortcut in the library for every game an account owns, the launcher it names
-is on the disk whether or not the game is, and starting it for one that is not
-installs it. What a launcher is called, and whether it is a Windows program
-itself, is no test of one, so neither is used.
+game's own target process from that profile, or has that program in its own
+folder, as the small program an Unreal game ships beside itself does, and
+otherwise only with `--through-launcher` for a game known to be installed: a
+store front puts a shortcut in the library for every game an account owns, the
+launcher it names is on the disk whether or not the game is, and starting it
+for one that is not installs it. What a launcher is called, and whether it is a
+Windows program itself, is no test of one, so neither is used.
 """
 from __future__ import annotations
 
@@ -166,6 +167,36 @@ def starts_the_game(program: str | None, target_process: str | None) -> bool:
     return bool(program and target_process) and Path(program).name.casefold() == target_process.casefold()
 
 
+# An Unreal game keeps its own program three folders under the one its shortcut
+# starts (`<project>/Binaries/Win64`), and this reads that far and no further. A
+# shortcut to something kept in a crowded folder stops at the folder bound.
+MAX_GAME_FOLDER_DEPTH = 3
+MAX_GAME_FOLDERS = 2000
+
+
+def holds_the_game(program: str | None, target_process: str | None) -> bool:
+    """Whether the game's target process is a file in the shortcut's own folder.
+
+    A store front's launcher keeps no game beside itself, so a program found
+    there is the game, installed, whatever starts it. Not found is no answer
+    about the game, only that this cannot show it is here.
+    """
+    if not program or not target_process:
+        return False
+    wanted = target_process.casefold()
+    top = Path(program).parent
+    seen = 0
+    for folder, folders, files in os.walk(top):
+        if any(name.casefold() == wanted for name in files):
+            return True
+        seen += 1
+        if seen >= MAX_GAME_FOLDERS:
+            return False
+        if len(Path(folder).relative_to(top).parts) >= MAX_GAME_FOLDER_DEPTH:
+            folders.clear()
+    return False
+
+
 def _user_home() -> Path:
     if __package__:
         from .target_plugin_install import resolve_install_authority
@@ -197,12 +228,12 @@ def not_here_reason(
                 return f"whether this shortcut is on this device is unknown: {library['shortcuts_reason']}"
             return "this device's shortcuts.vdf holds no such shortcut, or the program it starts is not on this disk"
         program = shortcut_program(user_home, app_id)
-        if through_launcher or starts_the_game(program, target_process):
+        if through_launcher or starts_the_game(program, target_process) or holds_the_game(program, target_process):
             return None
         starts = program or "a command with no absolute program"
         wanted = f"the game's target process {target_process}" if target_process else "a target process CE Decky knows for this game"
         return (
-            f"this shortcut starts {starts} rather than {wanted}, so it may be a launcher: whether the game"
+            f"this shortcut starts {starts} rather than {wanted}, which is not in its folder either, so it may be a launcher: whether the game"
             " behind it is installed is not visible here, and a launcher may install it. Pass --through-launcher"
             " only once you know the game is installed"
         )

@@ -618,3 +618,95 @@ def test_the_compatibility_migration_is_previewed_and_then_confirmed_without_tou
     # A file that is not what the preview said is reported, not passed.
     TableCompatibility(store).record(20, "b" * 64, "game.exe", {"pe_version": "2"}, failure_epoch="0" * 32)
     assert target_state_probe.compatibility_migration(home, evidence)["matches_preview"] is False
+
+
+def _check_library(monkeypatch, *, steam=(), shortcuts=None):
+    """The library both the probe and the launcher's own refusal are asked about."""
+    from scripts import target_game_launch
+
+    programs = dict(shortcuts or {})
+    library = {"steam_app_ids": list(steam), "unstartable_app_ids": [], "shortcut_app_ids": list(programs),
+               "reason": None, "shortcuts_reason": None}
+    for module in (target_state_probe, target_game_launch):
+        monkeypatch.setattr(module, "local_library", lambda _home: library)
+        monkeypatch.setattr(module, "shortcut_program", lambda _home, app_id: programs.get(app_id))
+
+
+def test_device_check_names_the_games_a_check_can_be_run_on_and_why_not_the_rest(tmp_path: Path, monkeypatch):
+    from ce_decky.profiles import StartupPreference
+    from ce_decky.table_blocklist import CAUSE_REFUSED, TableBlocklist
+    from ce_decky.table_compatibility import TableCompatibility
+    from ce_decky.table_store import TableStore
+
+    home, _settings = _target_home(tmp_path)
+    managed = home / ".cheat-engine-decky"
+    state = managed / "state"
+    shas = []
+    for name in ("a", "b", "marked"):
+        source = tmp_path / f"{name}.CT"
+        source.write_text(PLAN_TABLE.replace("<CheatTable", f"<!--{name}--><CheatTable", 1), encoding="utf-8")
+        shas.append(TableStore(managed / "tables").import_ct(str(source)).sha256)
+    good, other, marked = shas
+    store = ProfileStore(state / "profiles.json")
+    compatibility = TableCompatibility(state / "table_compatibility.json")
+
+    def game(app_id, name, *, shortcut=False, table=good, consent=True, worked=True, target="a.exe"):
+        store.upsert(app_id=app_id, name=name, is_shortcut=shortcut, table_sha256=table, target_process=target)
+        if table and consent:
+            store.set_execution_consent(app_id=app_id, table_sha256=table, consent=True)
+        if table and worked:
+            compatibility.record(app_id, table, target or "a.exe", {"pe_version": "1.0"}, failure_epoch="0" * 32)
+
+    game(620, "Replays nothing more")
+    game(621, "Replays a value")
+    store.set_remembered(app_id=621, table_sha256=good, states=[StartupPreference(3, True, "5")])
+    game(622, "Not here")
+    game(3000000123, "Store game", shortcut=True)
+    game(3000000124, "Own program", shortcut=True)
+    game(623, "Never worked", worked=False)
+    game(628, "Another worked")
+    game(628, "Another worked", table=other, worked=False)
+    game(624, "Not authorized", consent=False)
+    game(625, "Marked", table=marked)
+    game(626, "No table", table=None)
+    game(627, "No target", target=None)
+    TableBlocklist(state / "blocked_tables.json").block(sha256=marked, reason="refused", app_id=625, cause=CAUSE_REFUSED)
+    _check_library(monkeypatch, steam=[620, 621, 623, 624, 625, 626, 627, 628],
+                   shortcuts={3000000123: "/store/bin/launcher", 3000000124: "/games/x/A.exe"})
+    _fake_process(tmp_path / "proc", 500, b"SteamAppId=620", b"STEAM_COMPAT_APP_ID=620")
+
+    report = target_state_probe.device_check(home, tmp_path / "proc")
+
+    fits = {row["app_id"]: row for row in report["fits"]}
+    assert set(fits) == {620, 621, 3000000124}
+    # What replays most comes first, because it is what a check has to work with.
+    assert report["fits"][0]["app_id"] == 621 and fits[621]["replays"]["values"] == 1
+    assert fits[621]["table"] == "a.CT" and fits[621]["table_sha256"] == good
+    assert fits[3000000124]["starts"] == "/games/x/A.exe"
+    against = {row["app_id"]: " ".join(row["against"]) for row in report["does_not_fit"]}
+    assert set(against) == {622, 3000000123, 623, 624, 625, 626, 627, 628}
+    assert "manifest" in against[622] and "launcher" in against[3000000123]
+    assert "though another of its tables has" in against[628] and "another" not in against[623]
+    assert "no record of working" in against[623] and "not authorized" in against[624]
+    assert "marked not working" in against[625] and "no table" in against[626]
+    assert "no target process" in against[627]
+
+
+def test_device_check_counts_an_unreadable_record_against_a_game_rather_than_guessing(tmp_path: Path, monkeypatch):
+    home, _settings = _target_home(tmp_path)
+    state = home / ".cheat-engine-decky" / "state"
+    ProfileStore(state / "profiles.json").upsert(
+        app_id=620, name="A", is_shortcut=False, table_sha256="a" * 64, target_process="a.exe")
+    (state / "table_compatibility.json").write_text("{", encoding="utf-8")
+    _check_library(monkeypatch, steam=[620])
+
+    report = target_state_probe.device_check(home, tmp_path / "proc")
+
+    assert report["fits"] == [] and "table_compatibility" in report["table_evidence_errors"]
+    assert "whether its table worked is unknown: that record could not be read" in report["does_not_fit"][0]["against"]
+
+
+def test_device_check_is_a_mode_of_its_own(capsys):
+    with pytest.raises(SystemExit):
+        target_state_probe.main(["--device-check", "--appid", "620"])
+    assert "mode of its own" in capsys.readouterr().err

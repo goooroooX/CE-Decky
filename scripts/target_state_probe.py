@@ -28,10 +28,10 @@ import time
 
 if __package__:
     from . import host_platform
-    from .target_game_launch import starts_the_game
+    from .target_game_launch import not_here_reason, starts_the_game
 else:
     import host_platform
-    from target_game_launch import starts_the_game
+    from target_game_launch import not_here_reason, starts_the_game
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_ROOT = ROOT / "py_modules"
@@ -837,6 +837,109 @@ def compatibility_migration(home: Path, evidence: Path) -> dict[str, object]:
     return report
 
 
+def _device_check_row(
+    profile: GameProfile, home: Path, tables_root: Path, evidence: dict[str, object], running: list[int] | None,
+) -> dict[str, object]:
+    """One game as a candidate for a device check: what it offers, and what is against it.
+
+    `against` is empty only for a game a check can be run on as it stands: it is
+    here and `target_game_launch.py launch` would start it, and the table it has
+    selected is held, authorized, has worked and is not marked otherwise. A
+    question whose store could not be read counts against it, since a check
+    that turns out to be impossible costs the maintainer a game start.
+    """
+    digest = profile.table_sha256
+    held, not_working, worked = evidence["held"], evidence["not_working"], evidence["worked"]
+    record = worked.get((profile.app_id, digest)) if worked is not None and digest else None
+    against: list[str] = []
+    absent = not_here_reason(
+        profile.app_id, shortcut=profile.is_shortcut, user_home=home, through_launcher=False,
+        target_process=profile.target_process,
+    )
+    if absent:
+        against.append(absent)
+    if not profile.target_process:
+        against.append("no target process is known for it")
+    if not digest:
+        against.append("no table is selected")
+    else:
+        if held is None:
+            against.append("whether its table is held is unknown: the table store could not be read")
+        elif digest not in held:
+            against.append("its selected table is not in the table store")
+        if profile.execution_consent_sha256 != digest:
+            against.append("its selected table is not authorized to run")
+        if not_working is None:
+            against.append("whether its table is marked not working is unknown: that record could not be read")
+        elif digest in not_working:
+            against.append("its selected table is marked not working")
+        elif worked is None:
+            against.append("whether its table worked is unknown: that record could not be read")
+        elif record is None:
+            another = any((profile.app_id, other) in worked for other in profile.table_library)
+            against.append("its selected table has no record of working here"
+                           + (", though another of its tables has" if another else ""))
+    row: dict[str, object] = {
+        "app_id": profile.app_id,
+        "name": profile.name,
+        "is_shortcut": profile.is_shortcut,
+        "target_process": profile.target_process,
+        "running": None if running is None else profile.app_id in running,
+        "autoload_enabled": profile.autoload_enabled,
+        "against": against,
+    }
+    if profile.is_shortcut:
+        row["starts"] = shortcut_program(home, profile.app_id)
+    if against:
+        return row
+    # What Auto-load would replay is what a check of a start, a switch or a
+    # value has to work with, so it is counted by kind from the planner's plan.
+    plan = _startup_plan(profile, tables_root)
+    actions = plan["actions"]
+    row["table"] = held[digest]
+    row["table_sha256"] = digest
+    row["last_working_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(record["last_working_at"]))
+    row["replays"] = {
+        "switched_on": sum(item["kind"] == "active" and item["value"] == "1" for item in actions),
+        "switched_off": sum(item["kind"] == "active" and item["value"] == "0" for item in actions),
+        "values": sum(item["kind"] == "value" for item in actions),
+    } if plan["error"] is None else None
+    row["replays_error"] = plan["error"]
+    return row
+
+
+def device_check(home: Path, proc_root: Path = Path("/proc")) -> dict[str, object]:
+    """Which games on this device a live check can be run on, and why the rest cannot.
+
+    Read only. The games that fit come first by how much they replay, so the
+    first is the one a start, a switch and a value can all be checked on.
+    Nothing on disk says that a program is an emulator, so each row names the
+    program it starts and the process its table attaches to, and leaves that to
+    the reader.
+    """
+    home = _directory(home, "DECKY_USER_HOME")
+    managed_root = home / ".cheat-engine-decky"
+    state_root, tables_root = managed_root / "state", managed_root / "tables"
+    profiles = ProfileStore(state_root / "profiles.json").list_profiles()
+    evidence, errors = _table_evidence(state_root, tables_root)
+    observed = observe_running_app_ids(proc_root=_directory(proc_root, "proc root"))
+    running = list(observed.app_ids) if observed.available else None
+    rows = [_device_check_row(profile, home, tables_root, evidence, running) for profile in profiles]
+
+    def replayed(row: dict[str, object]) -> int:
+        return sum((row["replays"] or {}).values())
+
+    fits = sorted((row for row in rows if not row["against"]), key=lambda row: (-replayed(row), row["name"]))
+    return {
+        "schema": 1,
+        "mode": "device_check_games",
+        "fits": fits,
+        "does_not_fit": [row for row in rows if row["against"]],
+        "running_app_ids": running,
+        "table_evidence_errors": errors,
+    }
+
+
 def _paths(home: Path | None, settings_dir: Path | None) -> tuple[Path, Path, str]:
     """The two paths, from the command line or else from the install authority.
 
@@ -983,6 +1086,11 @@ def _parser() -> argparse.ArgumentParser:
         help="instead of the snapshot: preview the positive record's rewrite into DIR before an install, "
              "and with the same DIR afterwards confirm the file holds exactly that; writes only into DIR",
     )
+    parser.add_argument(
+        "--device-check", action="store_true",
+        help="instead of the snapshot: which games here a live check can be run on, the ones that replay most "
+             "first, and what is against each of the rest",
+    )
     parser.add_argument("--proc-root", type=Path, default=Path("/proc"), help=argparse.SUPPRESS)
     return parser
 
@@ -994,6 +1102,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--baseline compares startup plans; add --startup-plan")
     if args.baseline and args.compatibility_migration is not None:
         parser.error("--compatibility-migration is a mode of its own; it takes no --baseline")
+    if args.device_check and (args.startup_plan or args.appid is not None or args.compatibility_migration is not None):
+        parser.error("--device-check is a mode of its own, over every game")
     try:
         host_platform.require("The plugin state probe")
     except host_platform.UnsupportedHost as exc:
@@ -1002,6 +1112,8 @@ def main(argv: list[str] | None = None) -> int:
         home, settings_dir, paths_from = _paths(args.home, args.settings_dir)
         if args.compatibility_migration is not None:
             report = compatibility_migration(home, args.compatibility_migration)
+        elif args.device_check:
+            report = device_check(home, args.proc_root)
         elif args.baseline:
             candidate = probe(home, settings_dir, args.appid, args.proc_root, startup_plan=True)
             report = plans_against(args.baseline, candidate, home, settings_dir, args.appid)
