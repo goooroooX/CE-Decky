@@ -3162,6 +3162,26 @@ export function scriptsBehind(control: TableControl, controls: readonly TableCon
 }
 
 /**
+ * Whether what this record reads is its own, by which scripts are running.
+ *
+ * Every script behind its address has to be: after one stops, the record can
+ * go on reading what is left in memory that has been given back. `allocated`
+ * is every switch some script of the table allocates. One whose script is not
+ * known, because two of them use the name, has no memory while none runs.
+ */
+export function addressStands(
+  control: TableControl,
+  controls: readonly TableControl[],
+  allocated: ReadonlySet<number>,
+  activeById: ReadonlyMap<number, boolean | null>,
+): boolean {
+  const behind = scriptsBehind(control, controls);
+  if (behind.length > 0) return behind.every((scriptId) => activeById.get(scriptId) === true);
+  return control.id === null || !allocated.has(control.id)
+    || controls.some((script) => script.id !== null && createsRecords(script) && activeById.get(script.id) === true);
+}
+
+/**
  * Whether another record that is on once the press is done holds some of the
  * same memory this one does.
  *

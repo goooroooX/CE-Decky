@@ -27,6 +27,12 @@ export interface DeactivateAllResult {
   /** Records already off that still held their on key, written back to their off key. */
   corrected: number;
   correctedIds: readonly number[];
+  /**
+   * Switches that did not read their off key after it was written, and what to
+   * say about the first. Handed back rather than thrown, because everything
+   * else is off by then and the caller still has that to remember.
+   */
+  notPutBack?: { recordIds: readonly number[]; error: RuntimeOperationError };
   envelope: RuntimeEnvelope;
 }
 
@@ -67,7 +73,8 @@ export interface RuntimeDesiredState {
    * read for its value and written: the ones around it, and the one that
    * allocates it where the table files the record elsewhere, which neither its
    * depth nor its place orders. Named by the caller, because only a script is
-   * waited for, and a place does not say what kind of record sits there.
+   * waited for, and a place does not say what kind of record sits there. A
+   * record switched off here is released without waiting; only its write waits.
    */
   after?: readonly number[];
   /**
@@ -1005,9 +1012,13 @@ export async function applyRuntimeSelection(
   const missing = new Set(before.unavailable.flatMap((result) => result.record_id === null ? [] : [result.record_id]));
   const alreadyAbsentOff = new Set<number>();
   const deferred: RuntimeDesiredState[] = [];
+  // What goes off and also has a value to write under a script this call starts
+  // is released with the rest and written once that script has run.
+  const releasedFirst = new Set<number>();
   for (const desired of ordered) {
-    if (desired.active !== false && waitsForAScriptHere(desired)) {
+    if (waitsForAScriptHere(desired) && (desired.active !== false || wantedValue(desired) !== null)) {
       deferred.push(desired);
+      if (desired.active === false) releasedFirst.add(desired.record_id);
       continue;
     }
     if (!missing.has(desired.record_id)) continue;
@@ -1091,8 +1102,11 @@ export async function applyRuntimeSelection(
   const mutations: RuntimeCommandSpec[] = [];
   const deferredIds = new Set(deferred.map((state) => state.record_id));
   for (const desired of ordered) {
-    if (deferredIds.has(desired.record_id)) continue;
     const observed = current.get(desired.record_id);
+    if (releasedFirst.has(desired.record_id) && observed?.active === true) {
+      mutations.push({ kind: "set_active", record_id: desired.record_id, value: "0" });
+    }
+    if (deferredIds.has(desired.record_id)) continue;
     if (!observed) continue;
     mutations.push(...commandsFor(desired, observed));
   }
@@ -1412,9 +1426,9 @@ export async function deactivateAllActiveControls(
   const staleAllocated = holdingOn.filter((recordId) => allocated(recordId) && addressIsLive(recordId));
   const staleOff = holdingOn.filter((recordId) => !allocated(recordId));
   const correctedIds: number[] = [];
-  // Said once everything is off: what one flag refused is no reason to leave
-  // the scripts running.
-  let notPutBack: RuntimeOperationError | null = null;
+  // Said once everything else is done: what one flag refused is no reason to
+  // leave the scripts running or another flag at its on value.
+  const notPutBack: { recordId: number; error: RuntimeOperationError }[] = [];
   if (activeIds.length === 0 && staleOff.length === 0 && staleAllocated.length === 0) {
     return { queried: unique.length, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], envelope: queried.envelope };
   }
@@ -1461,22 +1475,28 @@ export async function deactivateAllActiveControls(
       && offValues.has(result.record_id) && !readsNothing(result) ? [result.record_id] : []),
     ...staleAllocated,
   ];
-  if (puttingBack.length > 0) {
-    await runForRecordChunks(
+  const putBackToOff = async (recordIds: readonly number[], from: RuntimeEnvelope): Promise<RuntimeEnvelope> => {
+    if (recordIds.length === 0) return from;
+    const written = await runForRecordChunks(
       appId,
-      puttingBack,
+      recordIds,
       (recordId) => ({ kind: "set_value", record_id: recordId, value: offValues.get(recordId)! }),
       (results, _completedBefore, batchEnvelope) => {
         for (const result of results) {
           if (result.record_id === null) continue;
           const stale = !running.has(result.record_id);
-          if (!putBack(result, onValues)) notPutBack ??= notPutBackError(result, stale, batchEnvelope);
-          else if (stale) correctedIds.push(result.record_id);
+          // By what it reads, not by the acknowledgement: the bridge answers
+          // that the assignment was made, whatever the game holds after it.
+          if (!result.ok || !holdsWritten(result.value, offValues.get(result.record_id)!)) {
+            notPutBack.push({ recordId: result.record_id, error: notPutBackError(result, stale, batchEnvelope) });
+          } else if (stale) correctedIds.push(result.record_id);
         }
       },
-      queried.envelope,
+      from,
     );
-  }
+    return written.envelope;
+  };
+  await putBackToOff(puttingBack, queried.envelope);
   await release(activeIds.filter((recordId) => memory.scripts.has(recordId)));
 
   if (activeIds.length > 0) {
@@ -1533,25 +1553,10 @@ export async function deactivateAllActiveControls(
   for (const result of verified.results) {
     if (result.record_id !== null) latest.set(result.record_id, result);
   }
-  const restored = new Map<number, string>();
-  for (const recordId of activeIds) {
-    const value = offValues.get(recordId);
+  envelope = await putBackToOff(activeIds.filter((recordId) => {
     const answer = latest.get(recordId);
-    if (value !== undefined && !allocated(recordId) && answer?.ok && !readsNothing(answer)) restored.set(recordId, value);
-  }
-  if (restored.size > 0) {
-    const written = await runForRecordChunks(
-      appId,
-      [...restored.keys()],
-      (recordId) => ({ kind: "set_value", record_id: recordId, value: restored.get(recordId)! }),
-      (results, _completedBefore, batchEnvelope) => {
-        const failed = results.find((result) => !putBack(result, onValues));
-        if (failed) throw notPutBackError(failed, false, batchEnvelope);
-      },
-      verified.envelope,
-    );
-    envelope = written.envelope;
-  }
+    return offValues.has(recordId) && !allocated(recordId) && answer?.ok === true && !readsNothing(answer);
+  }), envelope);
   // Read again first, in this exact session: switching a script off destroys
   // the records it created, and one that is gone has nothing to write to and
   // its script's own disable is what put it back. Each write is then read back,
@@ -1559,24 +1564,9 @@ export async function deactivateAllActiveControls(
   // the thing this is here to stop.
   if (staleOff.length > 0) {
     const reread = await queryRuntimeControlsPartial(appId, staleOff, envelope);
-    envelope = reread.envelope;
-    const correcting = reread.results.flatMap((result) => holdsOnKey(result) ? [result.record_id as number] : []);
-    if (correcting.length > 0) {
-      const written = await runForRecordChunks(
-        appId,
-        correcting,
-        (recordId) => ({ kind: "set_value", record_id: recordId, value: offValues.get(recordId)! }),
-        (results, _completedBefore, batchEnvelope) => {
-          const failed = results.find((result) => !putBack(result, onValues));
-          if (failed) throw notPutBackError(failed, true, batchEnvelope);
-        },
-        envelope,
-      );
-      envelope = written.envelope;
-      correctedIds.push(...correcting);
-    }
+    envelope = await putBackToOff(
+      reread.results.flatMap((result) => holdsOnKey(result) ? [result.record_id as number] : []), reread.envelope);
   }
-  if (notPutBack) throw notPutBack;
   return {
     queried: unique.length,
     active: activeIds.length,
@@ -1584,6 +1574,7 @@ export async function deactivateAllActiveControls(
     deactivatedIds: activeIds,
     corrected: correctedIds.length,
     correctedIds,
+    ...(notPutBack.length > 0 ? { notPutBack: { recordIds: notPutBack.map((item) => item.recordId), error: notPutBack[0].error } } : {}),
     envelope,
   };
 }
@@ -1591,18 +1582,6 @@ export async function deactivateAllActiveControls(
 /** Whether Cheat Engine answered that this record stands at nothing it can read. */
 function readsNothing(result: RuntimeResult): boolean {
   return result.value?.trim() === "??";
-}
-
-/**
- * Whether a switch was put back to off, by what it read after the write.
- *
- * Still at its on key is the failure, whatever the bridge acknowledged; another
- * spelling of off is not. One with no on key to compare with, which is the
- * game's own memory, is answered by the write alone.
- */
-function putBack(result: RuntimeResult, onValues: ReadonlyMap<number, string>): boolean {
-  const on = result.record_id === null ? undefined : onValues.get(result.record_id);
-  return result.ok && !(on !== undefined && holdsWritten(result.value, on));
 }
 
 /** `wasOff` is a switch that was off already and still held its on key. */

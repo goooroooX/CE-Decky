@@ -981,6 +981,41 @@ def test_a_registered_symbol_and_an_offset_from_it_are_its_scripts(tmp_path: Pat
     assert _owner(tmp_path, script, "bFlag", _script(3, script)) is None
 
 
+@pytest.mark.parametrize(("one", "same"), [
+    ("bFlag+C", "bFlag+8+4"), ("bFlag+8", "bFlag+0x8"), ("bFlag+8", '"bFlag" + $08'), ("bFlag", "bFlag+4-4"), ("bFlag-4", "bFlag+4-8"),
+])
+def test_two_spellings_of_one_place_are_one_flag(tmp_path: Path, one: str, same: str):
+    """Told apart, choosing the cheat at one wrote the other's remembered off key over it."""
+    script = "[ENABLE]\nalloc(bFlag,64)\nregistersymbol(bFlag)\nbFlag:\ndd 0\n[DISABLE]"
+    inspection = _inspect(tmp_path, _script(1, script), _entry(2, "Cheat", address=one, more=ON_OFF),
+                          _entry(3, "Again", address=same, more=ON_OFF), _entry(4, "Beside", address=f"{one}+4", more=ON_OFF))
+    placed = {control.id: control for control in inspection.controls}
+    assert [placed[record_id].owner_script_id for record_id in (2, 3, 4)] == [1, 1, 1]
+    assert placed[2].storage == placed[3].storage is not None and placed[4].storage is None
+    steps = _steps(inspection, [StartupPreference(2, True, "1"), StartupPreference(3, False, "0"), StartupPreference(4, False, "0")])
+    assert (2, "value", "1") in steps and (3, "value", "0") not in steps and (4, "value", "0") in steps
+
+
+def test_a_flag_behind_the_name_has_the_default_the_script_puts_there(tmp_path: Path):
+    """The one beside it was read as starting at the first flag's default, and as proven by its hook."""
+    def flags(data: str, offset: str = "4"):
+        inspection = _inspect(tmp_path, _script(1, _narrow(data)), _entry(2, "First", address="bFlag", more=ON_OFF),
+                              _entry(3, "Second", address=f"bFlag+{offset}", more=ON_OFF))
+        return inspection, {control.id: control for control in inspection.controls}
+    running = [StartupPreference(1, True, None)]
+    inspection, found = flags("dd 1\ndd 0")
+    assert [(found[one].declared_default, found[one].owner_script_id) for one in (2, 3)] == [("1", 1), ("0", 1)]
+    assert found[3].switch_off_is_safe is False
+    assert _left_on(inspection, running) == () and (3, "value", "0") not in _steps(inspection, running)
+    inspection, found = flags("dd 0 1")
+    assert (found[2].declared_default, found[3].declared_default) == ("0", "1")
+    # On with its script and not proven, so it is named rather than written.
+    assert _left_on(inspection, running) == (3,) and _steps(inspection, running) == [(1, "active", "1")]
+    # Inside a number, past the last one, ahead of the first: nothing is declared there.
+    for data, offset in (("dd 1 1", "2"), ("dd 1", "8"), ("dd 1 1", "4-8")):
+        assert flags(data, offset)[1][3].declared_default is None, (data, offset)
+
+
 def test_what_a_stop_leaves_out_is_still_read_the_wide_way(tmp_path: Path):
     """Not knowing the owner is no proof the address is the game's."""
     script = "[ENABLE]\nalloc(bFlag,4)\nbFlag:\ndd 1\n[DISABLE]"

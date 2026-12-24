@@ -1417,7 +1417,7 @@ describe("Disable all and switches already off", () => {
   // A bridge that holds each record's state and applies what it is sent, so
   // what is asserted is what the game would be left holding.
   type Held = { active: boolean; value: string; exists: boolean };
-  function fakeBridge(state: Map<number, Held>, onSetActive?: (recordId: number, active: boolean) => void, stuck: ReadonlySet<number> = new Set()) {
+  function fakeBridge(state: Map<number, Held>, onSetActive?: (recordId: number, active: boolean) => void, stuck: ReadonlySet<number> = new Set(), readsBack: ReadonlyMap<number, string> = new Map()) {
     let generation = 1;
     const results: any[] = [];
     api.getRuntimeStatus.mockImplementation(async () => envelope(generation, [...results]));
@@ -1431,7 +1431,7 @@ describe("Disable all and switches already off", () => {
             record.active = command.value === "1";
             onSetActive?.(command.record_id, record.active);
           }
-          if (command.kind === "set_value" && !stuck.has(command.record_id)) record.value = command.value;
+          if (command.kind === "set_value" && !stuck.has(command.record_id)) record.value = readsBack.get(command.record_id) ?? command.value;
           results.push({ generation, record_id: command.record_id, ok: true, active: record.active, value: record.value, error: null });
         }
         generation += 1;
@@ -1499,8 +1499,35 @@ describe("Disable all and switches already off", () => {
     const state = new Map<number, Held>([[1, { active: false, value: "1", exists: true }]]);
     fakeBridge(state, undefined, new Set([1]));
 
-    await expect(deactivateAllActiveControls(10, [1], new Map([[1, "0"]]), new Map([[1, "1"]]))).rejects.toThrow(/could not be put back to off/);
+    const result = await deactivateAllActiveControls(10, [1], new Map([[1, "0"]]), new Map([[1, "1"]]));
+
+    expect(result).toMatchObject({ corrected: 0, correctedIds: [], notPutBack: { recordIds: [1] } });
+    expect(result.notPutBack!.error.message).toMatch(/could not be put back to off/);
   });
+
+  it.each([["1", false], ["2", false], ["??", false], ["00000000", true], ["0", true]])(
+    "counts a switch that reads %s after its off key was written as put back: %s", async (kept, putBack) => {
+      // 1 is the game's own and nothing was ever chosen for it, so it has no
+      // on key here; 2 stands in memory 9 allocates; 3 is off and holds on.
+      // 4 is written last and answers for itself, whatever the others read.
+      const state = new Map<number, Held>([
+        [1, { active: true, value: "1", exists: true }], [2, { active: true, value: "1", exists: true }],
+        [3, { active: false, value: "1", exists: true }], [4, { active: false, value: "1", exists: true }],
+        [9, { active: true, value: "", exists: true }],
+      ]);
+      const sent = fakeBridge(state, undefined, new Set(), new Map([[1, kept], [2, kept], [3, kept]]));
+
+      const result = await deactivateAllActiveControls(
+        10, [1, 2, 3, 4, 9], new Map([1, 2, 3, 4].map((id) => [id, "0"])), new Map([[2, "1"], [3, "1"], [4, "1"]]),
+        { scripts: new Set([9]), behind: new Map([[2, [9]]]) });
+
+      expect(sent().filter(([kind]) => kind === "set_value").map(([, id]) => id)).toEqual([2, 1, 3, 4]);
+      expect([...state.values()].map((record) => record.active)).toEqual([false, false, false, false, false]);
+      expect(result.deactivatedIds).toEqual([1, 2, 9]);
+      expect(result.correctedIds).toEqual(putBack ? [3, 4] : [4]);
+      expect(result.notPutBack?.recordIds ?? []).toEqual(putBack ? [] : [2, 1, 3]);
+      if (!putBack) expect(result.notPutBack!.error).toBeInstanceOf(RuntimeOperationError);
+    });
 
   describe("a flag in memory a script allocates", () => {
     // 9 allocates the memory of 1, which the table files beside it.
@@ -1558,7 +1585,9 @@ describe("Disable all and switches already off", () => {
         const state = held(active, "1");
         fakeBridge(state, undefined, new Set([1]));
 
-        await expect(deactivateAllActiveControls(10, [1, 2, 9], off, on, memory)).rejects.toThrow(/could not be put back to/);
+        const result = await deactivateAllActiveControls(10, [1, 2, 9], off, on, memory);
+        expect(result.notPutBack!.recordIds).toEqual([1]);
+        expect(result.notPutBack!.error.message).toMatch(/could not be put back to/);
 
         expect([...state.values()].map((record) => record.active)).toEqual([false, false, false]);
         expect(state.get(2)!.value).toBe("0");
@@ -1836,6 +1865,26 @@ describe("a script switched on again", () => {
     ]);
     expect(held.get(3)).toBe("0");
   });
+
+  it.each([["there all along", {}, "9"], ["created by this call", { 2: 1 }, undefined]])(
+    "releases a record at once and writes its value after the script, %s", async (_name, createdBy, stale) => {
+      // The script gives the setting its own default, so written ahead of it
+      // the number was lost, or landed on what its last run left behind.
+      restartedBridge({ 1: [2, 4] }, { 2: "9", 4: "0" }, createdBy);
+      if (stale) await applyRuntimeSelection(10, [{ record_id: 2, active: true, value: null, structure: ["1"], label: "Setting" }]);
+      api.writeRuntimeCommands.mockClear();
+
+      await applyRuntimeSelection(10, [
+        { record_id: 2, active: false, value: "8", structure: ["1"], after: [1], label: "Setting" },
+        { record_id: 1, active: true, value: null, structure: ["0"], label: "Script" },
+        { record_id: 4, active: true, value: "1", structure: ["0", "0"], switch_values: keys, after: [1], label: "Cheat" },
+      ]);
+
+      const sent = api.writeRuntimeCommands.mock.calls.flatMap((call: any[]) => call[1])
+        .filter((command: any) => command.kind !== "query" && command.record_id !== 4)
+        .map((command: any) => [command.kind, command.record_id, command.value]);
+      expect(sent).toEqual([...(stale ? [["set_active", 2, "0"]] : []), ["set_active", 1, "1"], ["set_value", 2, "8"]]);
+    });
 
   it("writes nothing again under a script that was already running", async () => {
     restartedBridge({}, { 2: "0" });

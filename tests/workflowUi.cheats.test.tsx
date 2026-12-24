@@ -667,6 +667,160 @@ describe("Cheat selection workflow", () => {
     expect(remembered.find((item: any) => item.record_id === from)?.value ?? null).toBeNull();
   });
 
+  describe("a cheat from last time turned down", () => {
+    const script = (id: number, structure: string[], more: Record<string, unknown> = {}) => ({
+      id, description: structure.at(-1), path: structure, structure, variable_type: "Auto Assembler Script",
+      kind: "script", group_header: false, has_assembler_script: true,
+      dropdown_values: [], dropdown_read_only: false, switch_on_value: null, ...more,
+    });
+    const flag = (id: number, structure: string[], more: Record<string, unknown> = {}) => ({
+      id, description: structure.at(-1), path: structure, structure, variable_type: "4 Bytes",
+      kind: "dropdown", group_header: false, has_assembler_script: false,
+      dropdown_values: [["0", "Disabled"], ["1", "Enabled"]], dropdown_read_only: false, switch_on_value: "1", ...more,
+    });
+    const reads = (record_id: number, active: boolean, value: string | null = null) =>
+      ({ generation: 1, record_id, ok: true, active, value, error: null });
+    const missing = (record_id: number) => ({ generation: 1, record_id, ok: false, active: null, value: null, error: "MemoryRecord missing", error_code: "record_missing" });
+    const press = (id: number) => fireEvent.click(within(screen.getByTestId(`cheat-row-${id}`)).getByTestId("toggle"));
+
+    /** Opens the screen on what the game holds, and answers an Apply with what was asked for. */
+    async function open(controls: any[], results: any[], overrides: Record<string, any>) {
+      const live = liveRuntime();
+      const [answered, unavailable] = [results.filter((one) => one.ok), results.filter((one) => !one.ok)];
+      live.status.results = answered;
+      api.getRuntimeStatus.mockResolvedValue(live);
+      runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: answered, unavailable });
+      runtimeClient.applyRuntimeSelection.mockImplementation(async (_app: number, desired: any[]) => {
+        const asked = new Map(desired.map((one) => [one.record_id, one.active]));
+        const after = answered.map((one) => ({ ...one, active: asked.get(one.record_id) ?? one.active }));
+        runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: after, unavailable });
+        return { envelope: live, results: after };
+      });
+      const onApplied = vi.fn(async (..._args: any[]) => undefined);
+      renderCheatModal({ inspection: { ...inspect, total_entries: controls.length, controls, ...overrides.table } as any, onApplied, ...overrides.props });
+      await screen.findByTestId(`cheat-row-${controls.at(-1).id}`);
+      return {
+        apply: async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+          await waitFor(() => expect(onApplied).toHaveBeenCalled());
+          const sent: any[] = runtimeClient.applyRuntimeSelection.mock.calls.at(-1)![1];
+          return { sent, remembered: onApplied.mock.calls.at(-1)![0] as any[] };
+        },
+      };
+    }
+
+    it("never switches a record that only attaches Cheat Engine back on, and leaves its own switch working", async () => {
+      // It opens the game by name, which can take Cheat Engine off the exact
+      // process it was given, and it was sent from behind Scripts, unseen.
+      const controls = [script(1, ["Attach"], { attach_only: true }), script(2, ["Other"]), script(3, ["Fly"])];
+      const remembered = { props: { rememberedPreferences: [{ record_id: 1, active: true, value: null }] } };
+      const first = await open(controls, [reads(1, false), reads(2, false), reads(3, false)], remembered);
+      expect(screen.queryByTestId("cheats-remembered-offered")).toBeNull();
+      expect(screen.queryByTestId("cheat-row-1")).toBeNull();
+      press(3);
+      expect((await first.apply()).sent.map((one) => [one.record_id, one.active])).toEqual([[3, true]]);
+      cleanup();
+
+      const second = await open(controls, [reads(1, false), reads(2, false), reads(3, false)], remembered);
+      fireEvent.click(within(screen.getByTestId("show-scripts")).getByTestId("toggle"));
+      press(1);
+      const { sent, remembered: kept } = await second.apply();
+      expect(sent.map((one) => [one.record_id, one.active])).toEqual([[1, true]]);
+      expect(kept).toEqual([{ record_id: 1, active: true, value: null }]);
+    });
+
+    // 1 is the flag, 2 allocates it, 3 is a cheat of its own applied beside it.
+    const beside = [flag(1, ["bGod"], { owner_script_id: 2 }), script(2, ["Allocate"]), script(3, ["Fly"])];
+    const inside = [flag(1, ["Allocate", "bGod"], { owner_script_id: 2 }), script(2, ["Allocate"]), script(3, ["Fly"])];
+    const nameless = [flag(1, ["bGod"]), script(2, ["Allocate"]), script(3, ["Fly"])];
+    const own = [flag(1, ["bGod"]), script(3, ["Fly"])];
+    it.each([
+      ["reads nothing, its script off", beside, [reads(1, false, "??"), reads(2, false), reads(3, false)]],
+      ["reads what its script left behind", beside, [reads(1, false, "1"), reads(2, false), reads(3, false)]],
+      ["stands inside a script that is off", inside, [reads(1, false, "1"), reads(2, false), reads(3, false)]],
+      ["is missing under a script that is off", inside, [missing(1), reads(2, false), reads(3, false)]],
+      ["is allocated by a script nothing names, with none running", nameless, [reads(1, false, "1"), reads(2, false), reads(3, false)]],
+      ["reads nothing although its script runs", beside, [reads(1, false, "??"), reads(2, true), reads(3, false)]],
+      ["reads nothing in the game's own memory", own, [reads(1, false, "??"), reads(3, false)]],
+    ])("writes no off key and remembers none where it %s", async (_name, controls, results) => {
+      for (const switch_off_is_safe of [true, false]) {
+        const table = controls.map((control) => control.id === 1 ? { ...control, switch_off_is_safe } : control);
+        const screenOf = await open(table, results, {
+          props: { rememberedPreferences: [{ record_id: 1, active: true, value: "1" }] },
+          table: { script_switch_ids: controls === own ? [] : [1] },
+        });
+        await screen.findByTestId("cheats-remembered-offered");
+        press(1);
+        press(3);
+        const { sent, remembered } = await screenOf.apply();
+        expect(sent.find((one) => one.record_id === 3)).toMatchObject({ active: true });
+        const turnedDown = sent.find((one) => one.record_id === 1);
+        expect([turnedDown?.active ?? false, turnedDown?.value ?? null, turnedDown?.switch_values ?? null]).toEqual([false, null, null]);
+        expect(remembered.find((one) => one.record_id === 1)).toEqual({ record_id: 1, active: false, value: null });
+        cleanup();
+      }
+    });
+
+    it.each([
+      ["under a script that runs", beside, [reads(1, false, "1"), reads(2, true), reads(3, false)]],
+      ["in the game's own memory", own, [reads(1, false, "1"), reads(3, false)]],
+    ])("still puts right one the game holds on %s", async (_name, controls, results) => {
+      const screenOf = await open(controls, results, {
+        props: { rememberedPreferences: [{ record_id: 1, active: true, value: "1" }] },
+        table: { script_switch_ids: controls === own ? [] : [1] },
+      });
+      await screen.findByTestId("cheats-remembered-offered");
+      press(1);
+      expect((await screenOf.apply()).sent).toEqual([
+        expect.objectContaining({ record_id: 1, active: false, switch_values: { on: "1", off: "0" } })]);
+    });
+
+    const amount = (structure: string[], more: Record<string, unknown> = {}) => ({
+      ...flag(1, structure, more), kind: "value", dropdown_values: [], switch_on_value: null });
+    // 2 allocates the setting, wherever the table files it; 4 is a cheat inside 2.
+    const nested = [amount(["Allocate", "Amount"]), script(2, ["Allocate"]), flag(4, ["Allocate", "bGod"], { owner_script_id: 2 })];
+    const detached = [amount(["Outer", "Amount"], { owner_script_id: 2 }), script(5, ["Outer"]), script(2, ["Allocate"]), flag(4, ["Allocate", "bGod"], { owner_script_id: 2 })];
+    const settings: [string, any[], any[]][] = [
+      ["missing", nested, [missing(1), reads(2, false), missing(4)]],
+      ["at what its script left behind", nested, [reads(1, false, "8"), reads(2, false), reads(4, false, "0")]],
+      ["filed inside another script", detached, [reads(1, false, "3"), reads(5, true), reads(2, false), reads(4, false, "0")]],
+    ];
+    it.each(settings)("writes a setting edited beside its unticked switch once, after its script has run: %s", async (_name, controls, results) => {
+      for (const offered of [true, false]) {
+        const screenOf = await open(controls, results, {
+          props: { rememberedPreferences: offered ? [{ record_id: 1, active: true, value: "3" }] : [], configuredValues: [{ record_id: 1, value: "3" }] },
+        });
+        // Offered it is on already; otherwise pressed on and back off again.
+        if (!offered) press(1);
+        press(1);
+        const row = within(screen.getByTestId("cheat-row-1"));
+        if (!row.queryByLabelText("Value")) await revealDetails(row);
+        fireEvent.change(row.getByLabelText("Value"), { target: { value: "8" } });
+        press(4);
+        const { sent, remembered } = await screenOf.apply();
+        const mine = sent.filter((one) => one.record_id === 1);
+        expect(mine).toEqual([expect.objectContaining({ record_id: 1, active: null, value: "8", after: [2] })]);
+        expect(mine[0].before).toBeUndefined();
+        expect(mine[0].requires_active).toEqual(controls === detached ? [5] : undefined);
+        expect(remembered.find((one) => one.record_id === 1)).toMatchObject({ active: false });
+        cleanup();
+      }
+    });
+
+    it("releases a cheat that is on and writes its new setting after the script started for it", async () => {
+      const screenOf = await open(detached, [reads(1, true, "3"), reads(5, true), reads(2, false), reads(4, false, "0")],
+        // Outer was chosen by hand, so it stays on with nothing under it on.
+        { props: { rememberedPreferences: [{ record_id: 5, active: true, value: null }] } });
+      press(1);
+      const row = within(screen.getByTestId("cheat-row-1"));
+      if (!row.queryByLabelText("Value")) await revealDetails(row);
+      fireEvent.change(row.getByLabelText("Value"), { target: { value: "8" } });
+      press(4);
+      expect((await screenOf.apply()).sent.filter((one) => one.record_id === 1)).toEqual([
+        expect.objectContaining({ active: false, value: "8", after: [2] })]);
+    });
+  });
+
   it("starts the script that allocates a cheat filed outside it, chosen by itself", async () => {
     // Chosen alone, the cheat went on at an address nothing had allocated yet.
     const script = (id: number, structure: string[]) => ({

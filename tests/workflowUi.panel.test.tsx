@@ -1643,6 +1643,30 @@ describe("Pinned live controls", () => {
     expect((screen.getByRole("button", { name: "Disable all" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it("remembers what Disable all switched off although one cheat did not take its off key", async () => {
+    // Thrown before it was remembered, every cheat that had gone off came back
+    // with the next Auto-load, for one the game would not let go of.
+    const flag = { ...inspect.controls[0], id: 7, kind: "dropdown", dropdown_values: [["0", "Off"], ["1", "On"]], switch_on_value: "1" };
+    api.inspectTableSha.mockResolvedValue({ ...inspect, controls: [flag] });
+    api.setRememberedCheats.mockClear();
+    api.setRememberedCheats.mockResolvedValue({});
+    const live = liveRuntime();
+    runtimeClient.deactivateAllActiveControls.mockResolvedValue({
+      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], envelope: live,
+      notPutBack: { recordIds: [7], error: new Error("one could not be put back to its off value") },
+    });
+    renderContent();
+
+    await screen.findByText("1 active");
+    runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({
+      envelope: live, results: [{ generation: 9, record_id: 7, ok: true, active: false, value: "1", error: null }], unavailable: [] });
+    fireEvent.click(await screen.findByRole("button", { name: "Disable all" }));
+
+    await waitFor(() => expect(failureShown()).toMatch(/could not be put back to its off value/));
+    // Off, and without the key it still reads, which would switch it back on.
+    expect(api.setRememberedCheats.mock.calls.at(-1)![2]).toContainEqual({ record_id: 7, active: false, value: null });
+  });
+
   it("does not rewrite remembered cheats when Disable all loses the target", async () => {
     api.setRememberedCheats.mockClear();
     runtimeClient.deactivateAllActiveControls.mockRejectedValue(new Error("target process is not attached"));

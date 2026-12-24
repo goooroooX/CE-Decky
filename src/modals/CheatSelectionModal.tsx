@@ -61,6 +61,7 @@ import {
   activeCheatsUnder,
   offWithoutSwitchKeys,
   absentUnderStoppedScripts,
+  addressStands,
   activeCountLabel,
   pinnedControlValue,
   enclosingScripts,
@@ -431,11 +432,15 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         // Whatever reads off now and was remembered on, including a cheat its
         // script has not created yet: Apply switches that script on first.
         // One that reads nothing proves nothing and is left alone.
+        // Nor is a record that only attaches Cheat Engine: switching it on opens
+        // the game by name, which can take Cheat Engine off the exact process it
+        // was given, and Auto-load never replays it either. Its own switch works.
         // Nor is one frozen at a number typed while it had a field: that is
         // how such a cheat was kept off, and Auto-load keeps it there too.
         const frozen = switchesFrozenAsTyped(safeControls, startupPreferences, rememberedPreferences, configuredByIdRef.current);
         const offer = new Set(effectiveStartupPreferences(startupPreferences, rememberedPreferences).flatMap((preference) =>
           preference.active === true && next[preference.record_id]?.active === false && !frozen.has(preference.record_id)
+          && controlById.get(preference.record_id)?.attach_only !== true
             ? [preference.record_id] : []));
         // Offered is switched on here as a press would: a list with one entry
         // brings that entry with it, or the cheat holds whatever the game does.
@@ -865,6 +870,49 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       }));
       for (const recordId of releasedForAnother) releasedWithOnKey.add(recordId);
       const offWithNoKey = new Set([...wentOffWithScript, ...releasedForAnother]);
+      // Exactly the scripts this press starts, which is neither more nor less
+      // than the set whose defaults arrive with it. `pluginManaged` was the
+      // wrong source in both directions: it carries every enclosing script in
+      // the table, because the startup profile is derived from it, so flags
+      // were written down under scripts that are not running - at addresses
+      // those scripts had not allocated yet, which read back as nothing and
+      // failed an Apply that switched nothing on, naming a flag the user had
+      // never touched. And it deliberately excludes a script the user switched
+      // on themselves, so doing that by hand brought the whole table's defaults
+      // with it and nothing held them off. A script that was already running
+      // is not here either: its defaults were dealt with when it started, and
+      // writing them again would undo a flag switched on since.
+      //
+      // A script, never a value with flags filed under it: that starts nothing,
+      // and holding its flags off wrote cheats the user had on under a script
+      // that was already running. Any script, not only one holding records: a
+      // script whose flags the table files beside it holds none of them.
+      const startedHere = safeControls.filter((control) => control.id !== null
+        && control.kind === "script"
+        && activeById.get(control.id) === true
+        && activeBefore.get(control.id) !== true);
+      const waitsFor = (control: TableControl) => {
+        const after = scriptsToWaitFor(control, safeControls, startedHere);
+        return after.length > 0 ? { after } : {};
+      };
+      // Off when this screen last read it and left off: an offer turned down, or
+      // a switch pressed on and back. There is nothing of it to release.
+      const stayedOff = (recordId: number): boolean => effectiveTouchedActive.has(recordId)
+        && effective[recordId]?.active === false && activeBefore.get(recordId) === false;
+      // Such a switch gets its off key only where the game holds one to put
+      // right: every script behind its address was running already, and it
+      // reads something. Anywhere else the write would fail the press or land
+      // on memory nobody owns, and the key remembered beside off would be one
+      // that was never written.
+      const allocated = new Set(inspection.script_switch_ids ?? []);
+      if (!storedOnly) for (const recordId of touchedActive) {
+        const control = controlById.get(recordId);
+        if (!control || !controlIsSwitch(control) || !stayedOff(recordId)) continue;
+        if (addressStands(control, safeControls, allocated, activeBefore)
+          && displayableControlValue(currentValuesRef.current.get(recordId)) !== null) continue;
+        releasedWithOnKey.add(recordId);
+        offWithNoKey.add(recordId);
+      }
       // A script this Apply did not touch keeps what is remembered for it:
       // nothing is remembered for one CE Decky switched on by itself, so what
       // is there is a choice the user made in an earlier press. Clearing every
@@ -973,37 +1021,12 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         return;
       }
 
-      // Exactly the scripts this press starts, which is neither more nor less
-      // than the set whose defaults arrive with it. `pluginManaged` was the
-      // wrong source in both directions: it carries every enclosing script in
-      // the table, because the startup profile is derived from it, so flags
-      // were written down under scripts that are not running - at addresses
-      // those scripts had not allocated yet, which read back as nothing and
-      // failed an Apply that switched nothing on, naming a flag the user had
-      // never touched. And it deliberately excludes a script the user switched
-      // on themselves, so doing that by hand brought the whole table's defaults
-      // with it and nothing held them off. A script that was already running
-      // is not here either: its defaults were dealt with when it started, and
-      // writing them again would undo a flag switched on since.
-      //
-      // A script, never a value with flags filed under it: that starts nothing,
-      // and holding its flags off wrote cheats the user had on under a script
-      // that was already running. Any script, not only one holding records: a
-      // script whose flags the table files beside it holds none of them.
-      const startedHere = safeControls.filter((control) => control.id !== null
-        && control.kind === "script"
-        && activeById.get(control.id) === true
-        && activeBefore.get(control.id) !== true);
-      const waitsFor = (control: TableControl) => {
-        const after = scriptsToWaitFor(control, safeControls, startedHere);
-        return after.length > 0 ? { after } : {};
-      };
       // A cheat unticked here that was not on is nothing to switch off, and
       // under a script this press starts it is one more default nobody asked
       // for. Sent as a cheat to switch off it went ahead of the script, which
       // wrote its own default over that: the cheat came on and the press failed.
-      const leftUnticked = (recordId: number): boolean => effective[recordId]?.active === false
-        && activeBefore.get(recordId) === false && waitsFor(controlById.get(recordId)!).after !== undefined;
+      const leftUnticked = (recordId: number): boolean => stayedOff(recordId)
+        && waitsFor(controlById.get(recordId)!).after !== undefined;
       const touchedIds = new Set<number>([
         ...[...effectiveTouchedActive].filter((recordId) => !leftUnticked(recordId)), ...touchedValues,
       ]);
@@ -1011,7 +1034,6 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         if (control.id === null || !touchedIds.has(control.id)) return [];
         const state = effective[control.id];
         if (!state) return [];
-        const active = effectiveTouchedActive.has(control.id) ? state.active : null;
         // Emptying the field asks for the stored configuration to be dropped,
         // not for a blank to be written into the game's memory.
         //
@@ -1023,6 +1045,14 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         // unfrozen, exactly where Auto-load writes it (`readByRunningScripts`),
         // and nothing is frozen that was not itself switched on.
         //
+        // Nor is one written whose memory a record that is on holds: Cheat
+        // Engine keeps that one's value there.
+        const setting = state.active !== true && touchedValues.has(control.id)
+          && readByRunningScripts(control, safeControls, activeById) && !heldByAnother(control, safeControls, activeById);
+        // A setting of a record that was off and stays off is that write and
+        // nothing else. Sent as a record to switch off it went ahead of the
+        // scripts this press starts, onto memory they had not allocated yet.
+        const active = effectiveTouchedActive.has(control.id) && !(stayedOff(control.id) && setting) ? state.active : null;
         // A record this press switches on gets its saved choice. One with no
         // choice and a readable value is switched on over what it holds; an
         // unreadable one needs its remembered fallback sent explicitly. A saved
@@ -1033,10 +1063,6 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         const valueOnEnable = active === true && controlNeedsValueInput(control)
           && (declaredValue(control, configuredByIdRef.current.get(control.id) ?? null) !== null
             || presentableControlValue(currentValuesRef.current.get(control.id)) === null);
-        // Nor is one written whose memory a record that is on holds: Cheat
-        // Engine keeps that one's value there.
-        const setting = state.active !== true && touchedValues.has(control.id)
-          && readByRunningScripts(control, safeControls, activeById) && !heldByAnother(control, safeControls, activeById);
         const brought = active === true ? onlyValueOf(control.id) : null;
         const value = brought ?? (!deferredValues.has(control.id)
           && (state.active === true && (touchedValues.has(control.id) || valueOnEnable) || setting)
@@ -1052,6 +1078,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
               .filter((scriptId) => !effectiveTouchedActive.has(scriptId)),
           ]
           : [];
+        const waits = waitsFor(control);
         return [{
           record_id: control.id,
           active,
@@ -1060,7 +1087,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
           structure: control.structure,
           label: controlRowLabel(control),
           ...(requiresActive.length > 0 ? { requires_active: requiresActive } : {}),
-          ...(active === false ? scriptToGoOffBefore(control, safeControls) : waitsFor(control)),
+          ...(active === false && waits.after === undefined ? scriptToGoOffBefore(control, safeControls) : waits),
         }];
       });
       // A script carries the table author's own defaults with it, so every

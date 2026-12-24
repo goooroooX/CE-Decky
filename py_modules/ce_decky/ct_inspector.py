@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
+from functools import cached_property
 from pathlib import Path
 from hashlib import sha256 as _sha256
 import io
@@ -579,7 +580,7 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
     # Settled after the walk, because the script that allocates a symbol may
     # come after the record that reads it.
     controls = [
-        _with_detached_owner(replace(control, script_owned=True), facts.counted_from, script_facts)
+        _with_detached_owner(replace(control, script_owned=True), facts.place, script_facts)
         if not owner.isdisjoint(allocated) else control
         for control, owner, facts in zip(controls, owners, records)
     ]
@@ -784,7 +785,6 @@ def _walk_entry(
         symbol=symbol_at(address) if offsets is None or not len(offsets) else None,
         place=_place_at(address) if offsets is None or not len(offsets) else None,
         bits=_bits_of(element, variable_type),
-        counted_from=_counted_from(address) if offsets is None or not len(offsets) else None,
     )
     if records is not None:
         records.append(facts)
@@ -956,9 +956,10 @@ _BRACKETED_RE = re.compile(r"\[[^\[\]]*\]")
 # A module, quoted or not, with everything before its extension: none of the
 # words in `"game.exe"+10` is a symbol, whatever a script calls its own.
 _MODULE_RE = re.compile(r'"[^"]*\.[^"]*"|[^"\[\]+*]*\.[A-Za-z]\w*')
-# One symbol and constants beside it, quoted or not.
+# One symbol and constants beside it, quoted or not, and one of those constants.
 _SYMBOL_AND_OFFSETS_RE = re.compile(
-    r'"?\s*([A-Za-z_]\w*)\s*"?(?:\s*[+-]\s*(?:0x|\$)?[0-9A-Fa-f]{1,8})*\s*"?')
+    r'"?\s*([A-Za-z_]\w*)\s*"?((?:\s*[+-]\s*(?:0[xX]|\$)?[0-9A-Fa-f]{1,8}){0,8})\s*"?')
+_OFFSET_RE = re.compile(r"([+-])\s*(?:0[xX]|\$)?([0-9A-Fa-f]+)")
 _ADDRESS_WORD_RE = re.compile(r"\b[A-Za-z_]\w*")
 # What one script's declarations may cost to read. The largest real script here
 # declares 48; a file that declares more than this is not what this sentence is
@@ -993,8 +994,25 @@ class ScriptFacts:
     # read more widely than is, because what it decides is a write left out.
     provides: frozenset[str] = frozenset()
 
+    @cached_property
+    def _laid_out(self) -> dict[str, list[tuple[int, str]]]:
+        return declared_values(_without_disable(self.text))
 
-def _with_detached_owner(control: TableControl, symbol: str | None, scripts: list[ScriptFacts]) -> TableControl:
+    def declared_at(self, symbol: str, offset: int) -> str | None:
+        """What this script puts so many bytes behind that name, or `None` where no value of its starts there."""
+        if offset == 0:
+            return self.declares.get(symbol)
+        at = 0
+        for size, text in self._laid_out.get(symbol, ()):
+            if at >= offset:
+                break
+            at += size
+        else:
+            return None
+        return text if at == offset else None
+
+
+def _with_detached_owner(control: TableControl, place: tuple[str, int] | None, scripts: list[ScriptFacts]) -> TableControl:
     """The record with the script that allocates it, where it sits outside that script.
 
     A record under its script already has that script's declaration and its
@@ -1008,10 +1026,15 @@ def _with_detached_owner(control: TableControl, symbol: str | None, scripts: lis
     address when it is switched on (`_provided_symbols`). Two are a question
     this cannot answer, and an ID the table uses for more than one script
     names none of them.
+
+    What the script declares and how it was read are about the name itself. A
+    record some bytes behind it is another number, with the default the script
+    puts at exactly that place where it puts one, and nothing read of its off.
     """
-    if symbol is None or control.owner_script_id is not None:
+    if place is None or control.owner_script_id is not None:
         # Handed down already, nearest script first.
         return control
+    symbol, offset = place
     defining = [script for script in scripts if symbol in script.provides]
     if len(defining) != 1 or defining[0].record_id is None:
         return control
@@ -1023,8 +1046,8 @@ def _with_detached_owner(control: TableControl, symbol: str | None, scripts: lis
     return replace(
         control,
         owner_script_id=owner.record_id,
-        declared_default=owner.declares.get(symbol),
-        switch_off_is_safe=symbol in owner.safe,
+        declared_default=owner.declared_at(symbol, offset),
+        switch_off_is_safe=offset == 0 and symbol in owner.safe,
     )
 
 
@@ -1201,15 +1224,12 @@ class RecordFacts:
     linked_to: str | None
     # The one symbol this record's address is, where it is nothing more.
     symbol: str | None
-    # The symbol its address starts at and how many bytes behind it, where the
-    # address is that and nothing more.
+    # The symbol its address is counted from and how many bytes behind it, where
+    # it is that and constants, and not read through a pointer.
     place: tuple[str, int] | None = None
     # The first bit from its address this record is, and how many, or `None`
     # where its type does not say.
     bits: tuple[int, int] | None = None
-    # The symbol its address is counted from, with constants and nothing else
-    # beside it, where it is not read through a pointer.
-    counted_from: str | None = None
 
     @property
     def reaches(self) -> int | None:
@@ -1247,15 +1267,17 @@ def symbol_at(address: str) -> str | None:
 
 
 def _place_at(address: str) -> tuple[str, int] | None:
-    """The symbol this address starts at, casefolded, and how many bytes behind it, or `None` for any other."""
-    found = re.fullmatch(r'"?\s*([A-Za-z_]\w*)\s*"?\s*(?:\+\s*([0-9A-Fa-f]{1,8})\s*"?)?', address.strip())
-    return (found.group(1).casefold(), int(found.group(2) or "0", 16)) if found else None
+    """The one symbol this address is counted from, casefolded, and how many bytes behind it, or `None` for any other.
 
-
-def _counted_from(address: str) -> str | None:
-    """The one symbol this address is computed from, casefolded, or `None` for any other expression."""
+    The one reading of it, for which script a record belongs to and for which
+    records stand in the same memory: `bFlag+C` and `bFlag+8+4` are one place,
+    and every constant is hexadecimal, as Cheat Engine reads it.
+    """
     found = _SYMBOL_AND_OFFSETS_RE.fullmatch(address.strip())
-    return found.group(1).casefold() if found else None
+    if found is None:
+        return None
+    return found.group(1).casefold(), sum(
+        int(digits, 16) * (-1 if sign == "-" else 1) for sign, digits in _OFFSET_RE.findall(found.group(2)))
 
 
 def _with_shared_storage(controls: list[TableControl], records: list[RecordFacts]) -> list[TableControl]:
@@ -1278,12 +1300,12 @@ def _with_shared_storage(controls: list[TableControl], records: list[RecordFacts
     for name, spans in placed.items():
         # In order of where they start, so whatever a record reaches back into
         # reaches the one that has come furthest so far.
-        furthest = (-1, -1, -1)
+        furthest: tuple[int, int, int] | None = None
         for span in sorted(spans):
-            if span[0] <= furthest[1]:
+            if furthest is not None and span[0] <= furthest[1]:
                 for first, last, index in (furthest, span):
                     shared[index] = (name, first, last)
-            furthest = max(furthest, span, key=lambda one: one[1])
+            furthest = span if furthest is None else max(furthest, span, key=lambda one: one[1])
     return [replace(control, storage=shared[index]) if index in shared else control for index, control in enumerate(controls)]
 
 

@@ -3704,6 +3704,8 @@ function Content() {
         already_off_ids: alreadyOff.slice(0, 16),
         corrected: result.corrected,
         corrected_ids: result.correctedIds.slice(0, 16),
+        // Written to off and not reading it afterwards.
+        not_put_back_ids: result.notPutBack?.recordIds.slice(0, 16) ?? [],
         // Off, on in the game and not this call's to write: what a report that
         // a cheat stayed on after Disable all would have to be read from.
         left_on_in_game: leftOnInGame.length,
@@ -3714,8 +3716,10 @@ function Content() {
       // off by hand: the key read back can be its on key, and remembered beside
       // "off" it is replayed under a running script as the cheat on. Values
       // are kept; Auto-load writes none for a record whose script stays off.
+      // Nor does one that did not take its off key keep what it read instead.
       const wentOffWithScript = new Set(controls.flatMap((control) =>
         control.id !== null && touched.has(control.id) && sitsInsideScript(control, controls) ? [control.id] : []));
+      const offWithNoKey = new Set([...wentOffWithScript, ...result.notPutBack?.recordIds ?? []]);
       // The scripts that hold records are dropped from what is remembered,
       // since nothing under them is on. A value with values under it is a cheat
       // and is remembered off like one, with the value it held kept.
@@ -3724,7 +3728,7 @@ function Content() {
         control.id !== null && control.kind === "script" && enclosing.has(control.id) ? [control.id] : []));
       const remembered = offWithoutSwitchKeys(rememberedSelection(
         controls, finalState.results, current.remembered, touched, new Set<number>(), holdingScripts,
-      ), wentOffWithScript, controls);
+      ), offWithNoKey, controls);
       // The game has already been changed. Whatever happens to the durable half,
       // Home shows what Cheat Engine actually holds now.
       recordLiveSnapshot([...finalState.results, ...finalState.unavailable], finalState.envelope);
@@ -3750,6 +3754,9 @@ function Content() {
         });
       }
       await refreshStatus().catch(() => undefined);
+      // Said only now: everything that did go off is remembered off, or the
+      // next Auto-load would bring it all back for one flag the game refused.
+      if (result.notPutBack) throw result.notPutBack.error;
       toaster.toast({
         title: "CE Decky",
         body: disableAllSummary(result.deactivated, result.corrected),
