@@ -916,6 +916,34 @@ def control_ready(answer: dict[str, Any]) -> tuple[bool, str]:
     return False, "absent"
 
 
+# How long a press waits for its control to be there and enabled. A panel draws
+# a button a moment after what it is about changed: the start button follows a
+# stop once the backend has proved it, and a press made before that was refused.
+PRESS_WAIT_SECONDS = 10.0
+
+
+def press_when_ready(
+    fetch: Callable[[], list[dict[str, Any]]], label: str, timeout: float, *, seconds: float = PRESS_WAIT_SECONDS,
+) -> dict[str, Any]:
+    """Press a control once it can be pressed, waiting a bounded moment for that.
+
+    Only dry presses are repeated and the real one is made once, so a press
+    whose answer was lost is never made again. A name on several controls is
+    refused at once, and one that never became ready with what was last seen.
+    """
+    seen: dict[str, Any] = {}
+
+    def look() -> tuple[bool, Any]:
+        seen["pages"] = fetch()
+        seen["answer"] = press(seen["pages"], label, timeout, dry=True)
+        return control_ready(seen["answer"])
+
+    wait_until(seconds, look)
+    if not seen["answer"].get("ready"):
+        return seen["answer"]
+    return press(seen["pages"], label, timeout)
+
+
 def choose(pages: list[dict[str, Any]], label: str, timeout: float) -> dict[str, Any]:
     """Pick one option of a dropdown, through Steam's own menu.
 
@@ -1236,7 +1264,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--press", action="append", default=[], metavar="LABEL",
-        help="open one of this plugin's screens by the name on its control; repeat to go deeper",
+        help="open one of this plugin's screens by the name on its control, waiting up to ten seconds for that"
+             " control to be there and enabled; repeat to go deeper",
     )
     parser.add_argument(
         "--choose", action="append", default=[], metavar="OPTION",
@@ -1349,7 +1378,10 @@ def main() -> int:
             print(f"panel read: {exc}", file=sys.stderr)
             return 1
     for label in args.press:
-        pressed = press(pages, label, args.timeout)
+        try:
+            pressed = press_when_ready(lambda: _pages(args.endpoint, args.timeout), label, args.timeout)
+        except ProbeError as exc:
+            pressed = {"pressed": False, "reason": str(exc)}
         if not pressed.get("pressed"):
             print(f"panel read: could not press {label!r}: {pressed.get('reason')}", file=sys.stderr)
             if made:

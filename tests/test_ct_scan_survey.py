@@ -247,7 +247,7 @@ def test_two_revisions_answers_are_compared_by_what_they_say_about_the_corpus():
     diff = survey.compare_answers(before, after)
     # When and where each ran, and the path a row was found at, are not findings.
     assert diff["changed"] == {"read_only": {"baseline": 0, "candidate": 1}}
-    assert diff["tables"] == {"same": 0, "moved": 1, "examples": ["abababab"],
+    assert diff["tables"] == {"same": 0, "moved": 1, "fields": {"read_only": 1}, "examples": ["abababab"],
                               "only_baseline": ["cdcdcdcd"], "only_candidate": ["efefefef"]}
     assert diff["same"] is False
     assert survey.compare_answers({"tables": 3, "utc": "a"}, {"tables": 3, "utc": "b"}) == {"same": True, "changed": {}}
@@ -298,3 +298,24 @@ def test_a_script_is_given_the_role_the_production_reader_proves():
     assert survey.script_role(GATED) == ("idle_at_start", None)
     assert survey.script_role(GATED.replace("je @f", "jne @f")) == ("cheat", "skips_the_game_code")
     assert survey.script_role(None) == ("cheat", None)
+
+
+def test_the_whole_inspection_names_the_field_that_moved_and_nothing_else(tmp_path: Path, monkeypatch):
+    from dataclasses import replace
+
+    (tmp_path / "one.CT").write_text(
+        '<?xml version="1.0"?><CheatTable CheatEngineTableVersion="45"><CheatEntries><CheatEntry><ID>1</ID>'
+        '<Description>A</Description><VariableType>4 Bytes</VariableType><Address>game.exe+1</Address></CheatEntry>'
+        '</CheatEntries></CheatTable>', encoding="utf-8")
+    before = survey.inspection_corpus([tmp_path])
+    assert survey.compare_answers(before, survey.inspection_corpus([tmp_path]))["same"] is True
+
+    inspect = survey.inspect_table
+
+    def moved(path, digest):
+        found = inspect(path, digest)
+        return replace(found, controls=tuple(replace(control, kind="script") for control in found.controls))
+
+    monkeypatch.setattr(survey, "inspect_table", moved)
+    diff = survey.compare_answers(before, survey.inspection_corpus([tmp_path]))
+    assert diff["same"] is False and diff["tables"]["fields"] == {"control.kind": 1}

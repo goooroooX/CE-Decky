@@ -271,10 +271,12 @@ class RestoreBackend:
         # What a stop with Auto-load held leaves for the rest of the game's run.
         self.autoload_held = False
         self.holds_unreadable = False
+        self.refuses_cheats = False
         self.before = {"name": "A game", "is_shortcut": True, "target_process": "game.exe",
                        "table_sha256": before_table, "execution_consent_sha256": before_consent,
                        "autoload_enabled": before_autoload, "previous_table_sha256": P,
-                       "table_library": [P], "table_history": [P]}
+                       "table_library": [P], "table_history": [P],
+                       "remembered": [], "configured_values": [], "startup": [], "pinned": []}
 
     def recorded(self, app_id=APP):
         return {"schema": 1, "app_id": app_id, "profile": dict(self.before),
@@ -318,6 +320,12 @@ class RestoreBackend:
             if args[2]:
                 # The backend's own answer to switching it on: the Stop is lifted.
                 self.autoload_held = False
+            return dict(game)
+        if method in ("set_remembered_cheats", "set_configured_values"):
+            assert args[1] == game["table_sha256"], "cheats are only ever kept for the selected table"
+            if self.refuses_cheats:
+                raise RuntimeError("that value is not one the list declares")
+            game[{"set_remembered_cheats": "remembered"}.get(method, "configured_values")] = args[2]
             return dict(game)
         if method == "delete_table":
             self.store.discard(args[0])
@@ -504,3 +512,60 @@ def test_selected_refuses_a_game_with_no_table_and_never_guesses(monkeypatch):
 def test_selected_and_a_table_sha_are_one_choice():
     with pytest.raises(SystemExit):
         switcher.main(["--appid", str(APP), "--selected", "--table-sha", NEW])
+
+
+def _checked_game():
+    """A game whose own table was checked with a shorter set of cheats than the maintainer had."""
+    backend = RestoreBackend()
+    backend.running, backend.prepared = False, None
+    game = backend.profiles[APP]
+    game.update(remembered=[{"record_id": 5, "active": True, "value": None}, {"record_id": 6, "active": None, "value": "6"}],
+                configured_values=[{"record_id": 6, "value": "6"}], pinned=[5], startup=[])
+    recorded = switcher.snapshot(APP, backend)
+    game.update(remembered=[], configured_values=[], autoload_enabled=True)
+    backend.calls.clear()
+    return backend, game, recorded
+
+
+def test_restore_puts_back_the_cheats_a_check_changed_and_then_auto_load():
+    backend, game, recorded = _checked_game()
+    report = switcher.restore(APP, recorded, backend)
+
+    assert game["remembered"] == recorded["profile"]["remembered"] and len(game["remembered"]) == 2
+    assert game["configured_values"] == [{"record_id": 6, "value": "6"}]
+    assert report["ok"] is True and report["not_restored"] == {}
+    assert {"remembered", "configured_values", "autoload_enabled"} <= set(report["restored"])
+    writes = [method for method in backend.methods() if method.startswith("set_")]
+    assert writes == ["set_remembered_cheats", "set_configured_values", "set_autoload"]
+
+
+def test_cheats_the_backend_will_not_take_back_are_named_and_the_rest_is_restored():
+    backend, game, recorded = _checked_game()
+    backend.refuses_cheats = True
+    report = switcher.restore(APP, recorded, backend)
+
+    assert report["ok"] is False and game["autoload_enabled"] is False
+    assert "not one the list declares" in report["not_restored"]["remembered"]["reason"]
+    assert "autoload_enabled" in report["restored"]
+
+
+def test_auto_load_stays_off_when_the_cheats_it_would_start_with_were_not_put_back():
+    backend, game, recorded = _checked_game()
+    recorded["profile"]["autoload_enabled"] = True
+    game["autoload_enabled"] = False
+    backend.refuses_cheats = True
+    report = switcher.restore(APP, recorded, backend)
+
+    assert game["autoload_enabled"] is False and "set_autoload" not in backend.methods()
+    assert "not put back" in report["not_restored"]["autoload_enabled"]["reason"] and report["ok"] is False
+
+
+def test_a_snapshot_from_before_cheats_were_recorded_leaves_them_alone():
+    backend, game, recorded = _checked_game()
+    for field in ("remembered", "configured_values", "startup", "pinned"):
+        del recorded["profile"][field]
+    game["remembered"] = [{"record_id": 7, "active": True, "value": None}]
+    report = switcher.restore(APP, recorded, backend)
+
+    assert game["remembered"] == [{"record_id": 7, "active": True, "value": None}]
+    assert report["ok"] is True and "remembered" not in report["restored"] and "remembered" not in report["not_restored"]

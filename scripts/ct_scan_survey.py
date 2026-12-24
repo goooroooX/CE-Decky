@@ -22,6 +22,7 @@ the check the panel runs and prints what it found, with what it cost.
     python3 scripts/ct_scan_survey.py --tables <dir> --startup-plans --baseline HEAD
     python3 scripts/ct_scan_survey.py --tables <dir> --dropdowns --include-installed
     python3 scripts/ct_scan_survey.py --tables <dir> --dropdowns --baseline HEAD
+    python3 scripts/ct_scan_survey.py --tables <dir> --inspection --baseline HEAD
 
 It reads and nothing else: no table is stored, no game is started, and the
 executable is opened through the same bounded reader the product uses. The
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+from dataclasses import asdict
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -587,6 +589,39 @@ def dropdowns_corpus(roots: list[Path]) -> dict[str, object]:
     return answer
 
 
+def inspection_one(table: Path) -> dict[str, object]:
+    """Everything the production inspector says about one table, as a digest per field.
+
+    The other modes each read one side of an inspection, so a change to the
+    parser that moved something none of them counts passed them all. Here every
+    field is in the answer, a record's own as `control.<field>`, and a digest is
+    enough because the question is whether it moved, not what it says.
+    """
+    data = table.read_bytes()
+    if len(data) > MAX_TABLE_BYTES:
+        raise ValueError("that table is larger than one this reads")
+    found = asdict(inspect_table(table, sha256(data).hexdigest()))
+
+    def digest(value: object) -> str:
+        # A set has no order of its own, and two processes print one differently.
+        text = json.dumps(value, sort_keys=True, default=lambda item: sorted(map(repr, item)) if isinstance(
+            item, (set, frozenset)) else repr(item))
+        return sha256(text.encode()).hexdigest()[:16]
+
+    controls = found.pop("controls")
+    row: dict[str, object] = {"table": table.name, "sha256": found.pop("sha256"), "controls": len(controls)}
+    row.update({field: digest(value) for field, value in found.items()})
+    for field in sorted({field for control in controls for field in control}):
+        row[f"control.{field}"] = digest([control.get(field) for control in controls])
+    return row
+
+
+def inspection_corpus(roots: list[Path]) -> dict[str, object]:
+    answer = _corpus(roots, inspection_one)
+    answer["method"] = "static_inspection_no_execution"
+    return answer
+
+
 def parameters_corpus(roots: list[Path]) -> dict[str, object]:
     answer = _corpus(roots, parameters_one)
     tables = answer["results"]
@@ -813,10 +848,14 @@ def compare_answers(baseline: dict[str, object], candidate: dict[str, object]) -
         before, after = rows(baseline["results"]), rows(candidate["results"])
         both = sorted(before.keys() & after.keys())
         moved = [digest for digest in both if before[digest] != after[digest]]
+        # Which fields moved and in how many tables, which is where to look.
+        fields = collections.Counter(
+            field for digest in moved for field in before[digest].keys() | after[digest].keys()
+            if before[digest].get(field) != after[digest].get(field))
         only_baseline = sorted(digest[:8] for digest in before.keys() - after.keys())
         only_candidate = sorted(digest[:8] for digest in after.keys() - before.keys())
         answer["tables"] = {"same": len(both) - len(moved), "moved": len(moved),
-                            "examples": [digest[:8] for digest in moved[:3]],
+                            "fields": dict(sorted(fields.items())), "examples": [digest[:8] for digest in moved[:3]],
                             "only_baseline": only_baseline, "only_candidate": only_candidate}
         answer["same"] = bool(answer["same"]) and not moved and not only_baseline and not only_candidate
     return answer
@@ -826,6 +865,8 @@ def _corpus_question(args, roots: list[Path]) -> tuple[list[str], str, object]:
     """The corpus mode these arguments name: its flag, its answer's key, and how to ask it here."""
     if args.dropdowns:
         return ["--dropdowns"], "dropdowns_corpus", lambda: dropdowns_corpus(roots)
+    if args.inspection:
+        return ["--inspection"], "inspection_corpus", lambda: inspection_corpus(roots)
     if args.parameters:
         return ["--parameters"], "parameters_corpus", lambda: parameters_corpus(roots)
     if args.flags:
@@ -1128,13 +1169,18 @@ def main() -> int:
              "borrowed, or also take a typed value, and how many records are left a bare field",
     )
     parser.add_argument(
+        "--inspection", action="store_true",
+        help="everything the inspector says about each table, as a digest per field; with --baseline, "
+             "whether a parser change moved anything at all, and which fields in how many tables",
+    )
+    parser.add_argument(
         "--baseline", metavar="REV",
         help="compare this tree's answer to a corpus mode with that of REV, from a temporary worktree; "
              "--startup-plans is compared shape by shape",
     )
     parser.add_argument(
         "--include-installed", action="store_true",
-        help="with --parameters, --startup-plans or --dropdowns: also read tables under user_home from the install authority, deduplicated by SHA",
+        help="with --parameters, --startup-plans, --dropdowns or --inspection: also read tables under user_home from the install authority, deduplicated by SHA",
     )
     parser.add_argument("--json", action="store_true", help="the same answer, for a report")
     args = parser.parse_args()
@@ -1147,8 +1193,11 @@ def main() -> int:
         except (OSError, RuntimeError, ValueError) as exc:
             print(f"ct scan survey: {exc}", file=sys.stderr)
             return 1
-    if args.include_installed and not (args.parameters or args.startup_plans or args.dropdowns):
-        parser.error("--include-installed needs --parameters, --startup-plans or --dropdowns")
+    if args.include_installed and not (args.parameters or args.startup_plans or args.dropdowns or args.inspection):
+        parser.error("--include-installed needs --parameters, --startup-plans, --dropdowns or --inspection")
+    if args.inspection and (args.dropdowns or args.parameters or args.startup_plans or args.scripts or args.flags
+                            or args.repair or args.repair_coverage or args.executable or args.table is not None):
+        parser.error("--inspection is a corpus mode of its own")
     if args.dropdowns and (args.parameters or args.startup_plans or args.scripts or args.flags
                            or args.repair or args.repair_coverage or args.executable):
         parser.error("--dropdowns is a separate read-only survey mode")
@@ -1173,10 +1222,12 @@ def main() -> int:
                 args.baseline, flags, key, run_here, tables=args.tables, include_installed=args.include_installed,
             )
             answer["baseline_diff"] = {"baseline": resolved, "question": key, **compare_answers(baseline, candidate)}
-        elif (args.parameters or args.startup_plans or args.dropdowns) and (args.tables is not None or args.include_installed):
+        elif (args.parameters or args.startup_plans or args.dropdowns or args.inspection) and (args.tables is not None or args.include_installed):
             roots = _roots(args)
             if args.dropdowns:
                 answer["dropdowns_corpus"] = dropdowns_corpus(roots)
+            elif args.inspection:
+                answer["inspection_corpus"] = inspection_corpus(roots)
             elif args.startup_plans and args.baseline:
                 answer["startup_plans_diff"] = startup_plans_against(
                     args.baseline, roots, tables=args.tables, include_installed=args.include_installed,
@@ -1221,7 +1272,7 @@ def main() -> int:
     if isinstance(answer.get("baseline_diff"), dict):
         print(json.dumps(answer["baseline_diff"], indent=2, sort_keys=True))
     parameters = (answer.get("parameters_corpus") or answer.get("parameters") or answer.get("startup_plans_corpus")
-                  or answer.get("dropdowns_corpus") or answer.get("dropdowns"))
+                  or answer.get("inspection_corpus") or answer.get("dropdowns_corpus") or answer.get("dropdowns"))
     if isinstance(parameters, dict):
         print(json.dumps({key: value for key, value in parameters.items() if key not in {"results", "unlinked"}}, indent=2, sort_keys=True))
     coverage = answer.get("repair_coverage")

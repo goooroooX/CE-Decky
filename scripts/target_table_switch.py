@@ -43,8 +43,10 @@ since a table imported for the game joins its library at once and a snapshot
 taken after that counts it as the game's own. `--restore <snapshot>` puts the
 game back the way it records: it stops this game's Cheat Engine with the same
 proof as a switch and retires the test's session, withdraws the test's consent,
-and selects the table the snapshot had with its consent and Auto-load. It
-deletes only the tables named with `--test-table <sha>` as the test's own, and
+and selects the table the snapshot had with its consent, its remembered cheats,
+the values configured for them and Auto-load, which stays off if those cheats
+could not be put back. A snapshot from before cheats were recorded in one leaves
+them alone. It deletes only the tables named with `--test-table <sha>` as the test's own, and
 only those the store did not hold before, no profile selects and no other
 game's library holds; every other table new since the snapshot is named in the
 report and left. What the backend offers no call to put back, the table a game
@@ -135,9 +137,21 @@ def _held_tables(rpc):
 
 
 #: What a snapshot keeps of a profile, and what of it `restore` can put back.
-RESTORED_FIELDS = ("table_sha256", "execution_consent_sha256", "autoload_enabled")
+RESTORED_FIELDS = ("table_sha256", "execution_consent_sha256", "remembered", "configured_values", "autoload_enabled")
+#: What the selected table's cheats were left as, and the call that sets each.
+CHEAT_STATE = {"remembered": "set_remembered_cheats", "configured_values": "set_configured_values"}
 #: Recorded too, and compared afterwards, because no backend call sets them.
-COMPARED_FIELDS = ("previous_table_sha256", "table_library", "table_history")
+COMPARED_FIELDS = ("startup", "pinned", "previous_table_sha256", "table_library", "table_history")
+
+
+def _recorded_fields(profile):
+    """A profile in the shape a snapshot keeps it, so one side is read as the other."""
+    kept = {field: profile.get(field) for field in ("table_sha256", "execution_consent_sha256", "autoload_enabled",
+                                                    "previous_table_sha256")}
+    for field in ("remembered", "configured_values", "startup", "pinned", "table_library"):
+        kept[field] = list(profile.get(field) or [])
+    kept["table_history"] = sorted(profile.get("table_history") or {})
+    return kept
 
 
 def snapshot(app_id, rpc):
@@ -145,10 +159,8 @@ def snapshot(app_id, rpc):
     if type(app_id) is not int or not 0 < app_id <= 0xFFFFFFFF:
         raise SwitchRefused("give the exact AppID")
     profile = _profile(rpc, app_id)
-    kept = {field: profile.get(field) for field in ("name", "is_shortcut", "target_process") + RESTORED_FIELDS}
-    kept["previous_table_sha256"] = profile.get("previous_table_sha256")
-    kept["table_library"] = list(profile.get("table_library") or [])
-    kept["table_history"] = sorted(profile.get("table_history") or {})
+    kept = {field: profile.get(field) for field in ("name", "is_shortcut", "target_process")}
+    kept.update(_recorded_fields(profile))
     return {"schema": 1, "app_id": app_id, "profile": kept, "tables_held": _held_tables(rpc)}
 
 
@@ -192,11 +204,30 @@ def restore(app_id, recorded, rpc, *, test_tables=(), steps=None):
         # table it was for, which is the only one it can be for.
         rpc("set_execution_consent", [app_id, wanted_consent, True])
         steps.append({"step": "consent", "table_sha256": wanted_consent})
+    # Before Auto-load, so a panel that starts the table finds these in place.
+    refused = {}
+    now = _recorded_fields(profile)
+    for field, method in CHEAT_STATE.items():
+        if not before.get("table_sha256") or field not in before or before[field] == now[field]:
+            continue
+        try:
+            rpc(method, [app_id, before["table_sha256"], before[field]])
+        except target_plugin_rpc.DeckyWebSocketClosed:
+            raise
+        except RuntimeError as exc:
+            # The rest of the game is still worth putting back, and this one is
+            # named under `not_restored` and keeps the report from saying `ok`.
+            refused[field] = str(exc)
+        steps.append({"step": field.replace("_", " "), "records": len(before[field]), "error": refused.get(field)})
     deferred = {}
     wanted_autoload = bool(before.get("autoload_enabled"))
     if before.get("table_sha256") and bool(profile.get("autoload_enabled")) != wanted_autoload:
         holds = (rpc("get_ce_launch_capability", [app_id]) or {}).get("run_holds")
-        if wanted_autoload and (not isinstance(holds, dict) or holds.get("unreadable")
+        if wanted_autoload and refused:
+            # An open panel would start the table with the check's cheats.
+            deferred["autoload_enabled"] = "the cheats it would start with were not put back"
+            steps.append({"step": "autoload left off", "reason": deferred["autoload_enabled"]})
+        elif wanted_autoload and (not isinstance(holds, dict) or holds.get("unreadable")
                                 or holds.get("autoload_held") is not False):
             # Switching Auto-load on answers the stop that holds it, and the
             # backend releases that hold: an open panel would then start Cheat
@@ -234,18 +265,17 @@ def restore(app_id, recorded, rpc, *, test_tables=(), steps=None):
         steps.append({"step": "kept", "table_sha256": digest, "reason": reason})
 
     after = _profile(rpc, app_id)
-    now = {field: after.get(field) for field in RESTORED_FIELDS}
-    now["previous_table_sha256"] = after.get("previous_table_sha256")
-    now["table_library"] = list(after.get("table_library") or [])
-    now["table_history"] = sorted(after.get("table_history") or {})
-    differs = {field: {"before": before.get(field), "after": now[field]}
-               for field in RESTORED_FIELDS + COMPARED_FIELDS if before.get(field) != now[field]}
-    for field, reason in deferred.items():
+    now = _recorded_fields(after)
+    # A field an older snapshot never recorded is not one that differs.
+    recorded_fields = [field for field in RESTORED_FIELDS + COMPARED_FIELDS if field in before]
+    differs = {field: {"before": before[field], "after": now[field]}
+               for field in recorded_fields if before[field] != now[field]}
+    for field, reason in {**refused, **deferred}.items():
         if field in differs:
             differs[field]["reason"] = reason
     return {"schema": 1, "app_id": app_id,
             "ok": not any(field in differs and field not in deferred for field in RESTORED_FIELDS),
-            "restored": [field for field in RESTORED_FIELDS if field not in differs],
+            "restored": [field for field in RESTORED_FIELDS if field in before and field not in differs],
             "not_restored": differs, "steps": steps}
 
 

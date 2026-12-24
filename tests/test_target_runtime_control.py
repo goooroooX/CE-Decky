@@ -207,3 +207,19 @@ def test_cli_preflight_failure_does_not_claim_a_mutation(tmp_path, monkeypatch):
     report = json.loads(out.read_text())
     assert report["phase"] == "preflight" and report["mutation_may_have_happened"] is False
     assert backend.written == []
+
+
+def test_the_form_a_mutation_takes_is_in_the_help_and_in_the_refusal(capsys):
+    import json
+    import re
+
+    with pytest.raises(SystemExit):
+        tool.main(["--help"])
+    shown = capsys.readouterr().out
+    example = json.loads(re.search(r"--commands '(\[.*?\])'", shown, re.S).group(1))
+    # The example is one this accepts, so it cannot drift from the check.
+    tool.validate_actions(example)
+    with pytest.raises(tool.Refused, match='"kind": "set_active"'):
+        tool.validate_actions([{"record_id": 51, "action": "set_active", "value": "1"}])
+    with pytest.raises(tool.Refused, match='"1" or "0"'):
+        tool.validate_actions([{"record_id": 51, "kind": "set_active", "value": 1}])

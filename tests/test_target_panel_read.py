@@ -236,3 +236,39 @@ def test_waiting_asks_until_done_and_says_what_it_saw_when_it_never_is(monkeypat
     clock = iter(range(0, 1000, 10))
     monkeypatch.setattr(panel_read.time, "monotonic", lambda: next(clock))
     assert panel_read.wait_until(30.0, lambda: (False, "covered")) == (False, "covered")
+
+
+def test_a_press_waits_for_its_control_and_is_made_once(monkeypatch):
+    monkeypatch.setattr(panel_read.time, "sleep", lambda _seconds: None)
+    dry_answers = iter([{"pressed": False, "reason": "absent"}, {"pressed": False, "disabled": True},
+                        {"pressed": False, "ready": True}])
+    real = []
+
+    def press(pages, label, timeout, *, dry=False):
+        if dry:
+            return next(dry_answers)
+        real.append(pages)
+        # An answer lost on the way back: the press may have landed.
+        return {"pressed": False, "reason": "no page answered"}
+
+    monkeypatch.setattr(panel_read, "press", press)
+    fetched = iter([["first"], ["second"], ["third"]])
+    answer = panel_read.press_when_ready(lambda: next(fetched), "Start", 1.0)
+    assert real == [["third"]] and answer["reason"] == "no page answered"
+
+
+def test_a_press_that_never_becomes_possible_or_names_several_is_not_made(monkeypatch):
+    monkeypatch.setattr(panel_read.time, "sleep", lambda _seconds: None)
+    clock = iter(range(0, 1000, 4))
+    monkeypatch.setattr(panel_read.time, "monotonic", lambda: next(clock))
+    asked = []
+
+    def press(pages, label, timeout, *, dry=False):
+        assert dry, "a control that is not ready is never pressed"
+        asked.append(label)
+        return {"pressed": False, "matches": ["a", "b"]} if label == "Several" else {"pressed": False, "disabled": True}
+
+    monkeypatch.setattr(panel_read, "press", press)
+    assert panel_read.press_when_ready(list, "Greyed", 1.0)["disabled"] is True and len(asked) > 1
+    asked.clear()
+    assert panel_read.press_when_ready(list, "Several", 1.0)["matches"] == ["a", "b"] and asked == ["Several"]

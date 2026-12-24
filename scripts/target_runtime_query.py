@@ -27,6 +27,12 @@ What it changes: like the panel's own refresh, the queries are appended to the
 session's control log and advance its generation. A press in the panel at the
 same moment can claim the same generation, and the backend refuses whichever is
 second, so run it while nobody is pressing anything.
+
+`--startup` asks another question and sends nothing at all: how the last start
+of this game went, cheat by cheat. The bridge records each action of a start as
+a result of generation 0, and which of them was refused, and why, is what
+`Load last table & cheats` failed on. It is read from the session's last status,
+so it still answers after Cheat Engine was stopped.
 """
 
 from __future__ import annotations
@@ -108,10 +114,54 @@ def query(app_id: int, record_ids: list[int], rpc: Rpc, sleep: Callable[[float],
     raise QueryRefused(f"generations {start}-{start + len(commands) - 1} were not acknowledged in time")
 
 
+def startup(app_id: int, rpc: Rpc) -> dict[str, object]:
+    """What the start of this game's session did, one line per action it reached."""
+    envelope = rpc("get_runtime_status", [app_id]) or {}
+    status = envelope.get("status")
+    if not status or status.get("app_id") != app_id:
+        raise QueryRefused(envelope.get("session_state_reason") or "no session of this AppID has reported a status")
+    names: dict[object, str] = {}
+    names_error = None
+    try:
+        inspection = rpc("inspect_table_sha", [status.get("table_sha256"), app_id]) or {}
+        names = {control.get("id"): " \u203a ".join(control.get("path") or []) for control in inspection.get("controls") or []}
+    except DeckyWebSocketClosed:
+        raise
+    except RuntimeError as exc:
+        # The outcome is the answer; what each cheat is called only helps read it.
+        names_error = str(exc)
+    results = [
+        {"name": names.get(item.get("record_id")),
+         **{key: item.get(key) for key in ("record_id", "ok", "active", "value", "error_code", "error")}}
+        for item in status.get("results") or [] if item.get("generation") == 0
+    ]
+    return {
+        "app_id": app_id,
+        "session_id": status.get("session_id"),
+        "table_sha256": status.get("table_sha256"),
+        "connected": bool(envelope.get("connected")),
+        "attached": status.get("attached"),
+        "table_load_state": status.get("table_load_state"),
+        "table_load_error": status.get("table_load_error"),
+        "startup_state": status.get("startup_state"),
+        "startup_completed": status.get("startup_completed"),
+        "startup_total": status.get("startup_total"),
+        "refused": [item for item in results if item["ok"] is not True],
+        "results": results,
+        "names_error": names_error,
+        # The bridge keeps its newest results only, so a long start or a lot of
+        # commands after it can push the first of these out.
+        "results_may_be_missing": len(results) < (status.get("startup_completed") or 0),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--appid", type=int, required=True, help="exact AppID of the game the session is for")
-    parser.add_argument("--record", type=int, action="append", required=True, help="a MemoryRecord ID; repeat for more")
+    asked = parser.add_mutually_exclusive_group(required=True)
+    asked.add_argument("--record", type=int, action="append", help="a MemoryRecord ID; repeat for more")
+    asked.add_argument("--startup", action="store_true",
+                       help="how the last start went, cheat by cheat, and what was refused; sends nothing")
     parser.add_argument("--decky-url", default=DEFAULT_DECKY_URL)
     parser.add_argument("--timeout", type=float, default=30.0, help="per RPC, in seconds")
     parsed = parser.parse_args(argv)
@@ -128,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
         return target_plugin_rpc.call(method, args, url, parsed.timeout)
 
     try:
-        report = query(parsed.appid, parsed.record, rpc)
+        report = startup(parsed.appid, rpc) if parsed.startup else query(parsed.appid, parsed.record, rpc)
     except QueryRefused as exc:
         print(f"target runtime query: {exc}", file=sys.stderr)
         return 2

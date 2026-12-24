@@ -7,6 +7,12 @@ evaluates Lua, reads arbitrary addresses or copies profile/consent state. Every
 accepted batch is awaited before the read-only query batch is issued, and all
 results remain bound to the original session. Failed or partial operations are
 reported, never automatically retried or rolled back. See docs/TABLE_REPAIR.md.
+
+Every mutation is one object with exactly these three keys, its value always
+text, switches included:
+
+    --commands '[{"record_id": 51, "kind": "set_active", "value": "1"},
+                 {"record_id": 19, "kind": "set_value", "value": "999"}]'
 """
 from __future__ import annotations
 
@@ -33,14 +39,15 @@ def validate_actions(actions):
     seen = set()
     for action in actions:
         if not isinstance(action, dict) or set(action) != {"record_id", "kind", "value"}:
-            raise Refused("each mutation needs record_id, kind and value")
+            raise Refused("each mutation needs record_id, kind and value and nothing else, "
+                          'as {"record_id": 51, "kind": "set_active", "value": "1"}')
         record_id = action["record_id"]
         if type(record_id) is not int or not 0 <= record_id <= 0x7FFFFFFF or record_id in seen:
             raise Refused("record IDs must be supported and distinct")
         seen.add(record_id)
         kind, value = action["kind"], action["value"]
         if not isinstance(value, str) or not value or "\0" in value or len(value.encode("utf-8")) > 4096:
-            raise Refused("mutation values must be bounded non-empty text")
+            raise Refused('mutation values must be bounded non-empty text, so a switch is "1" or "0" and not a number')
         if kind not in ("set_active", "set_value") or kind == "set_active" and value not in ("0", "1"):
             raise Refused("only explicit set_active 0/1 and set_value mutations are supported")
 
@@ -168,10 +175,10 @@ def control(app_id, table_sha, actions, rpc, *, sleep=time.sleep, progress=None,
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--appid", type=int, required=True)
     parser.add_argument("--table-sha", required=True)
-    parser.add_argument("--commands", required=True, help="JSON array; this executes mutations in the running game")
+    parser.add_argument("--commands", required=True, help="JSON array in the form above; this executes mutations in the running game")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--ack-wait-seconds", type=float,
                         help=f"wait this long for the whole batch instead of twelve seconds, at most {MAX_ACK_WAIT_S}")
