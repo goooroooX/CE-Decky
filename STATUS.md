@@ -8,13 +8,15 @@ These are backend and package checks on Linux x86-64; the Quick Access Menu, con
 
 | CE Decky | Decky | Result | Checked | Detail | Key |
 |---|---|---|---|---|---|
-| 0.9.39 | [v4.0.0](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0) (stable) | COMPATIBLE | [2026-12-17 14:29 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/50076001717/attempts/1) | CE Decky 0.9.39 passed in Decky v4.0.0. | `github/0.9.39/5da9b4f5d87e3ffd+v4.0.0/e8f10df8b2f7e213` |
-| 0.9.39 | [v4.0.1-pre1](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.1-pre1) (prerelease) | COMPATIBLE | [2026-12-22 15:08 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/51091170679/attempts/1) | CE Decky 0.9.39 passed in Decky v4.0.1-pre1. | `github/0.9.39/5da9b4f5d87e3ffd+v4.0.1-pre1/d36fd2ba5d56ab06` |
+| 0.9.40 | [v4.0.0](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0) (stable) | PENDING | waiting since 2026-12-24 14:56 UTC | Not tested yet. | `github/0.9.40/44c27103639c2337+v4.0.0/e8f10df8b2f7e213` |
+| 0.9.40 | [v4.0.1-pre1](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.1-pre1) (prerelease) | PENDING | waiting since 2026-12-24 14:56 UTC | Not tested yet. | `github/0.9.40/44c27103639c2337+v4.0.1-pre1/d36fd2ba5d56ab06` |
 
 ## Earlier pairs
 
 | CE Decky | Decky | Result | Checked |
 |---|---|---|---|
+| 0.9.39 | v4.0.1-pre1 | COMPATIBLE | [2026-12-22 15:08 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/51091170679/attempts/1) |
+| 0.9.39 | v4.0.0 | COMPATIBLE | [2026-12-17 14:29 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/50076001717/attempts/1) |
 | 0.9.39 | v4.0.0-pre2 | COMPATIBLE | [2026-12-08 19:38 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/48144274905/attempts/1) |
 | 0.9.39 | v3.3.1 | COMPATIBLE | [2026-12-08 19:38 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/48144274905/attempts/1) |
 | 0.9.38 | v4.0.0-pre2 | COMPATIBLE | [2026-12-06 16:28 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/47673208466/attempts/1) |
