@@ -1510,6 +1510,26 @@ def _old_environment(monkeypatch, tmp_path: Path) -> Path:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the backend stages run through WSL there")
+def test_a_complete_python_is_taken_over_an_environment_short_of_the_workers(monkeypatch, tmp_path):
+    """The whole suite stayed INCOMPLETE, and `--bootstrap` found nothing to install and changed nothing."""
+    old = _old_environment(monkeypatch, tmp_path)
+    probe = qa._run_probe
+    monkeypatch.setattr(qa, "_run_probe", lambda command: probe(command) if Path(command[0]) == old else SimpleNamespace(returncode=0))
+    monkeypatch.setattr(qa.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("there is nothing to install"))
+    complete = Path(sys.executable)
+    qa._development_python.cache_clear()
+    try:
+        assert qa._development_python() == complete
+        assert qa._backend_full_stage().command[0] == str(complete)
+        assert qa._backend_focused_stage(["tests/test_paths.py"]).command[0] == str(complete)
+        assert qa._bootstrap_python() == complete
+        qa._development_python.cache_clear()
+        assert qa._development_python() == complete and qa._backend_full_stage().incomplete_reason is None
+    finally:
+        qa._development_python.cache_clear()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the backend stages run through WSL there")
 def test_an_environment_older_than_the_workers_still_runs_a_selection(monkeypatch, tmp_path, capsys):
     """The whole `.venv` was passed over for one package only the full suite uses."""
     python = _old_environment(monkeypatch, tmp_path)

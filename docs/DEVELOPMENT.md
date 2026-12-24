@@ -44,7 +44,7 @@ Use read-only discovery when diagnosing a fresh machine:
 python scripts/qa.py --check-env
 ```
 
-`python_dev` is what a `--pytest` selection needs and `full_suite` what the whole backend suite needs beside it, the workers it runs on. An environment restored before those were added runs every selection as it is and reports only the whole suite as owed a `--bootstrap`, natively and in WSL alike.
+`python_dev` is what a `--pytest` selection needs and `full_suite` what the whole backend suite needs beside it, the workers it runs on. An environment restored before those were added runs every selection as it is and reports only the whole suite as owed a `--bootstrap`, natively and in WSL alike. Where the Python that runs `qa.py` has every pin itself, it is used in place of such an environment, and there is nothing to restore.
 
 Do not update `pnpm-lock.yaml` incidentally. A dependency change must update the manifest and lockfile together, explain why the pin changed, and run the full gate.
 

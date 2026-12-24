@@ -328,13 +328,20 @@ def _store_container_engine() -> str | None:
 # probe. `main` clears it once a bootstrap has changed what the answer is.
 @lru_cache(maxsize=1)
 def _development_python() -> Path:
-    # Held to every pin but the workers': the stage that starts them asks for
-    # those itself, and without this a `.venv` older than they are was passed
-    # over for a system Python that has no pytest at all.
-    candidate = _venv_python(ROOT / ".venv")
-    if candidate.is_file() and _pinned_python_requirements_satisfied(candidate, without=PARALLEL_ONLY_PACKAGES):
+    # One with every pin first, wherever it is: that is also the one a bootstrap
+    # leaves alone, so a `.venv` short of a package was chosen again after the
+    # `--bootstrap` that was to put it right. With none, a `.venv` short of the
+    # workers alone: the stage that starts them asks for those itself, and a
+    # system Python may have no pytest at all.
+    candidate, current = _venv_python(ROOT / ".venv"), Path(sys.executable)
+    if not candidate.is_file():
+        return current
+    if _pinned_python_requirements_satisfied(candidate):
         return candidate
-    return Path(sys.executable)
+    if not _pinned_python_requirements_satisfied(current) and _pinned_python_requirements_satisfied(
+            candidate, without=PARALLEL_ONLY_PACKAGES):
+        return candidate
+    return current
 
 
 def _bootstrap_python() -> Path:
