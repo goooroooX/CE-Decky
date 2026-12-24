@@ -8,8 +8,8 @@ These are backend and package checks on Linux x86-64; the Quick Access Menu, con
 
 | CE Decky | Decky | Result | Checked | Detail | Key |
 |---|---|---|---|---|---|
-| 0.9.40 | [v4.0.0](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0) (stable) | PENDING | waiting since 2026-12-24 14:56 UTC | Not tested yet. | `github/0.9.40/44c27103639c2337+v4.0.0/e8f10df8b2f7e213` |
-| 0.9.40 | [v4.0.1-pre1](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.1-pre1) (prerelease) | PENDING | waiting since 2026-12-24 14:56 UTC | Not tested yet. | `github/0.9.40/44c27103639c2337+v4.0.1-pre1/d36fd2ba5d56ab06` |
+| 0.9.40 | [v4.0.0](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.0) (stable) | COMPATIBLE | [2026-12-24 14:57 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/51609422884/attempts/1) | CE Decky 0.9.40 passed in Decky v4.0.0. | `github/0.9.40/44c27103639c2337+v4.0.0/e8f10df8b2f7e213` |
+| 0.9.40 | [v4.0.1-pre1](https://github.com/SteamDeckHomebrew/decky-loader/releases/tag/v4.0.1-pre1) (prerelease) | COMPATIBLE | [2026-12-24 14:57 UTC](https://github.com/goooroooX/CE-Decky/actions/runs/51609422884/attempts/1) | CE Decky 0.9.40 passed in Decky v4.0.1-pre1. | `github/0.9.40/44c27103639c2337+v4.0.1-pre1/d36fd2ba5d56ab06` |
 
 ## Earlier pairs
 
