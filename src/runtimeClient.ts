@@ -92,6 +92,13 @@ export interface RuntimeDesiredState {
    * address its script no longer holds.
    */
   requires_active?: readonly number[];
+  /**
+   * For a record switched off: the scripts that hold its address, all of them,
+   * or any one where which of them does is not known. Read in that same query.
+   * With its memory gone the record is only released: what it reads is nothing
+   * or somebody else's, so nothing is written there and nothing is owed.
+   */
+  stands_on?: { scripts: readonly number[]; any: boolean };
 }
 
 export class RuntimeOperationError extends Error {
@@ -927,6 +934,8 @@ export async function applyRuntimeSelection(
    * thrown, as the table's.
    */
   refused?: RefusedActivation[];
+  /** What went off with no value written for it, so none is remembered beside it. */
+  offNotWritten?: readonly number[];
 }> {
   const byId = new Map<number, RuntimeDesiredState>();
   for (const state of desiredStates) {
@@ -995,7 +1004,10 @@ export async function applyRuntimeSelection(
   const waitsForAScriptHere = (state: RuntimeDesiredState): boolean =>
     (state.after ?? []).some((recordId) => recordId !== state.record_id && switchedOnHere.has(recordId));
 
-  const required = ordered.flatMap((state) => state.requires_active ?? []);
+  const required = ordered.flatMap((state) => [
+    ...(state.requires_active ?? []),
+    ...(state.active === false && wantedValue(state) !== null ? state.stands_on?.scripts ?? [] : []),
+  ]);
   const before = await queryRuntimeControlsPartial(appId, [...new Set([...ids, ...required])]);
   const current = new Map(before.results.map((result) => [result.record_id, result]));
   for (const desired of ordered) {
@@ -1009,6 +1021,16 @@ export async function applyRuntimeSelection(
       before.envelope,
     );
   }
+  // What goes off while the script that held its address is not running. Judged
+  // on this read rather than on the screen's: a script can stop in between.
+  const addressGone = new Set(ordered.flatMap((state) => {
+    if (state.active !== false || !state.stands_on || wantedValue(state) === null) return [];
+    const { scripts, any } = state.stands_on;
+    const runs = (recordId: number) => current.get(recordId)?.active === true;
+    return (any ? scripts.some(runs) : scripts.every((recordId) => runs(recordId) || switchedOnHere.has(recordId)))
+      ? [] : [state.record_id];
+  }));
+  const wantedOf = (state: RuntimeDesiredState) => addressGone.has(state.record_id) ? null : wantedValue(state);
   const missing = new Set(before.unavailable.flatMap((result) => result.record_id === null ? [] : [result.record_id]));
   const alreadyAbsentOff = new Set<number>();
   const deferred: RuntimeDesiredState[] = [];
@@ -1016,7 +1038,7 @@ export async function applyRuntimeSelection(
   // is released with the rest and written once that script has run.
   const releasedFirst = new Set<number>();
   for (const desired of ordered) {
-    if (waitsForAScriptHere(desired) && (desired.active !== false || wantedValue(desired) !== null)) {
+    if (waitsForAScriptHere(desired) && (desired.active !== false || wantedOf(desired) !== null)) {
       deferred.push(desired);
       if (desired.active === false) releasedFirst.add(desired.record_id);
       continue;
@@ -1041,7 +1063,7 @@ export async function applyRuntimeSelection(
   const activatedHere = new Set<number>();
   const commandsFor = (desired: RuntimeDesiredState, observed: RuntimeResult): RuntimeCommandSpec[] => {
     const specs: RuntimeCommandSpec[] = [];
-    const wanted = wantedValue(desired);
+    const wanted = wantedOf(desired);
     const setValue: RuntimeCommandSpec[] = wanted !== null && observed.value !== wanted
       ? [{ kind: "set_value", record_id: desired.record_id, value: wanted }]
       : [];
@@ -1244,12 +1266,12 @@ export async function applyRuntimeSelection(
     }
     // Against what was actually asked for, which for a switch record is the key
     // its toggle writes rather than whatever value was staged beside it.
-    const wanted = wantedValue(desired);
+    const wanted = wantedOf(desired);
     // Off with the script that allocated its address: there may be nothing
     // left to read, and the write was answered while there was.
-    const addressGone = desired.active === false && desired.before !== undefined && deliberatelyOff.has(desired.before)
+    const wentWithScript = desired.active === false && desired.before !== undefined && deliberatelyOff.has(desired.before)
       && displayableControlValue(result.value) === null;
-    if (wanted !== null && !addressGone && !holdsWritten(result.value, wanted)) {
+    if (wanted !== null && !wentWithScript && !holdsWritten(result.value, wanted)) {
       const name = desired.label ?? `MemoryRecord ${result.record_id}`;
       throw new RuntimeOperationError(
         desired.held_off
@@ -1314,9 +1336,19 @@ export async function applyRuntimeSelection(
       reason: `It needs \u201c${needed.label ?? `MemoryRecord ${needed.record_id}`}\u201d, which did not switch on.`,
     })),
   ];
+  const offNotWritten = disabling.flatMap((state) =>
+    wantedValue(state) !== null && (addressGone.has(state.record_id) || alreadyAbsentOff.has(state.record_id) || blocked.has(state.record_id))
+      ? [state.record_id] : []);
+  if (offNotWritten.length > 0) {
+    logUi("runtime.released_without_off_key", {
+      app_id: appId, count: offNotWritten.length, record_ids: offNotWritten.slice(0, 16),
+      scripts_not_running: ordered.filter((state) => addressGone.has(state.record_id)).length,
+    });
+  }
   return {
     envelope: verified.envelope ?? lastEnvelope, results: verified.results, compatibilityConfirmed, compatibilityMayHaveChanged,
     ...(refused.length > 0 ? { refused } : {}),
+    ...(offNotWritten.length > 0 ? { offNotWritten } : {}),
   };
 }
 

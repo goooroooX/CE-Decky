@@ -1771,6 +1771,79 @@ describe("a flag that waits for the script that allocates it", () => {
     ])).rejects.toThrow();
   });
 
+  // 1 allocates 2, which the table files beside it. After 1 stops, 2 reads
+  // nothing, or what is left in memory that has been given back.
+  function heldFlagBridge(running: { value: boolean }, after: string, absent: number[] = []) {
+    let generation = 1;
+    let [active, value] = [true, "1"];
+    const results: any[] = [];
+    api.getRuntimeStatus.mockImplementation(async () => envelope(generation, [...results]));
+    api.writeRuntimeCommands.mockImplementation(async (_appId: number, commands: any[]) => {
+      for (const command of commands) {
+        const mine = command.record_id === 2;
+        if (command.kind === "set_active" && mine) active = command.value === "1";
+        if (command.kind === "set_active" && !mine) running.value = command.value === "1";
+        if (command.kind === "set_value" && mine) value = command.value;
+        results.push(absent.includes(command.record_id) ? {
+          generation, record_id: command.record_id, ok: false, active: null, value: null, error: "MemoryRecord missing", error_code: "record_missing",
+        } : {
+          generation, record_id: command.record_id, ok: true, active: mine ? active : running.value,
+          value: mine ? running.value ? value : after : "", error: null,
+        });
+        generation += 1;
+      }
+      return { ok: true, count: commands.length, next_generation: generation };
+    });
+    return () => api.writeRuntimeCommands.mock.calls.flatMap((call: any[]) => call[1])
+      .filter((command: any) => command.kind !== "query").map((command: any) => [command.kind, command.record_id, command.value]);
+  }
+  const flagOff = (stands_on: { scripts: number[]; any: boolean }) => ({
+    record_id: 2, active: false, value: null, structure: ["1"], label: "Flag", switch_values: { on: "1", off: "0" }, before: 1, stands_on });
+
+  it.each([["??", false], ["1", false], ["??", true], ["1", true]])(
+    "only releases a flag whose script stopped, reading %s, with any script enough: %s", async (left, any) => {
+      const sent = heldFlagBridge({ value: false }, left);
+      const { offNotWritten } = await applyRuntimeSelection(10, [flagOff({ scripts: [1], any })]);
+      expect(sent()).toEqual([["set_active", 2, "0"]]);
+      expect(offNotWritten).toEqual([2]);
+    });
+
+  it.each([false, true])("writes the off key of a flag whose script runs, with any script enough: %s", async (any) => {
+    const sent = heldFlagBridge({ value: true }, "??");
+    const { offNotWritten } = await applyRuntimeSelection(10, [flagOff({ scripts: [1], any })]);
+    expect(sent()).toEqual([["set_active", 2, "0"], ["set_value", 2, "0"]]);
+    expect(offNotWritten).toBeUndefined();
+  });
+
+  it("writes it before a script this call stops, and after one it starts", async () => {
+    const stopping = heldFlagBridge({ value: true }, "??");
+    const stopped = await applyRuntimeSelection(10, [
+      { record_id: 1, active: false, value: null, structure: ["0"], label: "Script" }, flagOff({ scripts: [1], any: false })]);
+    expect(stopping()).toEqual([["set_active", 2, "0"], ["set_value", 2, "0"], ["set_active", 1, "0"]]);
+    expect(stopped.offNotWritten).toBeUndefined();
+    api.writeRuntimeCommands.mockClear();
+
+    const starting = heldFlagBridge({ value: false }, "??");
+    const { before: _before, ...waiting } = flagOff({ scripts: [1], any: false });
+    const started = await applyRuntimeSelection(10, [
+      { record_id: 1, active: true, value: null, structure: ["0"], label: "Script" }, { ...waiting, after: [1] }]);
+    expect(starting()).toEqual([["set_active", 2, "0"], ["set_active", 1, "1"], ["set_value", 2, "0"]]);
+    expect(started.offNotWritten).toBeUndefined();
+  });
+
+  it("needs every script a flag stands on, and one it was not told of is not running", async () => {
+    const sent = heldFlagBridge({ value: true }, "??", [3]);
+    const { offNotWritten } = await applyRuntimeSelection(10, [flagOff({ scripts: [1, 3], any: false })]);
+    expect(sent()).toEqual([["set_active", 2, "0"]]);
+    expect(offNotWritten).toEqual([2]);
+    api.writeRuntimeCommands.mockClear();
+
+    // Where which one holds it is not known, the one that runs is enough.
+    const known = heldFlagBridge({ value: true }, "??", [3]);
+    await applyRuntimeSelection(10, [flagOff({ scripts: [1, 3], any: true })]);
+    expect(known()).toEqual([["set_active", 2, "0"], ["set_value", 2, "0"]]);
+  });
+
   it("asks whether the table works about the cheat, not the script started for it", async () => {
     let generation = 1;
     const results: any[] = [];

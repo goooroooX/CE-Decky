@@ -764,6 +764,7 @@ describe("Cheat selection workflow", () => {
     it.each([
       ["under a script that runs", beside, [reads(1, false, "1"), reads(2, true), reads(3, false)]],
       ["in the game's own memory", own, [reads(1, false, "1"), reads(3, false)]],
+      ["where one script runs and nothing says whose it is", nameless, [reads(1, false, "1"), reads(2, true), reads(3, false)]],
     ])("still puts right one the game holds on %s", async (_name, controls, results) => {
       const screenOf = await open(controls, results, {
         props: { rememberedPreferences: [{ record_id: 1, active: true, value: "1" }] },
@@ -773,6 +774,95 @@ describe("Cheat selection workflow", () => {
       press(1);
       expect((await screenOf.apply()).sent).toEqual([
         expect.objectContaining({ record_id: 1, active: false, switch_values: { on: "1", off: "0" } })]);
+    });
+
+    it("sends and remembers nothing for a switch pressed on and back, so a bit of the game stays as it is", async () => {
+      // An item unlocked reads 1 and is not on. Written off under another cheat
+      // it was lost, and remembered it was Disable all's to write off later.
+      const screenOf = await open(own, [reads(1, false, "1"), reads(3, false)], { props: {} });
+      press(1);
+      press(1);
+      press(3);
+      const { sent, remembered } = await screenOf.apply();
+      expect(sent.map((one) => one.record_id)).toEqual([3]);
+      expect(remembered).toEqual([{ record_id: 3, active: true, value: null }]);
+    });
+
+    it("sends nothing for a cheat that is on pressed off and back, and the off of one left off", async () => {
+      const first = await open(own, [reads(1, true, "1"), reads(3, false)], { props: {} });
+      press(1);
+      press(1);
+      press(3);
+      expect((await first.apply()).sent.map((one) => one.record_id)).toEqual([3]);
+      cleanup();
+
+      const second = await open(own, [reads(1, true, "1"), reads(3, false)], { props: {} });
+      press(1);
+      const { sent, remembered } = await second.apply();
+      expect(sent).toEqual([expect.objectContaining({ record_id: 1, active: false, switch_values: { on: "1", off: "0" } })]);
+      expect(sent[0].stands_on).toBeUndefined();
+      expect(remembered[0]).toMatchObject({ record_id: 1, active: false });
+    });
+
+    it.each([
+      ["remembered off", { rememberedPreferences: [{ record_id: 1, active: false, value: null }] }],
+      ["set for startup", { startupPreferences: [{ record_id: 1, active: false, value: null }] }],
+      ["given a value", { configuredValues: [{ record_id: 1, value: "1" }] }],
+    ])("still applies a switch pressed on and back that was %s before", async (_name, props) => {
+      const screenOf = await open(own, [reads(1, false, "1"), reads(3, false)], { props });
+      press(1);
+      press(1);
+      press(3);
+      expect((await screenOf.apply()).sent.find((one) => one.record_id === 1)).toMatchObject({ active: false });
+    });
+
+    it("still applies a switch pressed on and back after a failed Apply nothing could be read back from", async () => {
+      const screenOf = await open(own, [reads(1, false, "1"), reads(3, false)], { props: {} });
+      const answer = runtimeClient.applyRuntimeSelection.getMockImplementation()!;
+      runtimeClient.applyRuntimeSelection.mockImplementationOnce(async () => {
+        runtimeClient.queryRuntimeControlsPartial.mockRejectedValueOnce(new Error("no answer"));
+        throw new Error("the bridge stopped answering");
+      });
+      press(1);
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      await screen.findByText(/the bridge stopped answering/);
+      runtimeClient.applyRuntimeSelection.mockImplementation(answer);
+      press(1);
+      expect((await screenOf.apply()).sent).toEqual([expect.objectContaining({ record_id: 1, active: false })]);
+    });
+
+    it("asks about no script that cannot be addressed, and switches the cheat off as it was switched on", async () => {
+      // Another record answers to its ID, so it is not among the controls and
+      // the backend refuses a call that names it.
+      const lost = (structure: string[]) => flag(1, structure, { owner_script_id: 9 });
+      for (const [controls, stands_on] of [
+        [[lost(["bGod"]), script(2, ["Outer"])], undefined], [[lost(["Outer", "bGod"]), script(2, ["Outer"])], { scripts: [2], any: false }],
+      ] as const) {
+        const screenOf = await open(controls as any, [reads(1, true, "1"), reads(2, true)], {
+          props: { rememberedPreferences: [{ record_id: 2, active: true, value: null }] }, table: { script_switch_ids: [1] } });
+        press(1);
+        const mine = (await screenOf.apply()).sent.find((one) => one.record_id === 1);
+        expect(mine).toMatchObject({ active: false, switch_values: { on: "1", off: "0" } });
+        expect(mine.stands_on).toEqual(stands_on);
+        cleanup();
+      }
+    });
+
+    it("says which scripts hold the address of what goes off, and remembers no key that was not written", async () => {
+      for (const [controls, stands_on] of [
+        [beside, { scripts: [2], any: false }], [inside, { scripts: [2], any: false }], [nameless, { scripts: [2, 3], any: true }],
+      ] as const) {
+        const screenOf = await open(controls as any[], [reads(1, true, "1"), reads(2, true), reads(3, true)], {
+          // The script was chosen by hand, so it stays on.
+          props: { rememberedPreferences: [{ record_id: 2, active: true, value: null }] }, table: { script_switch_ids: [1] } });
+        const answer = runtimeClient.applyRuntimeSelection.getMockImplementation()!;
+        runtimeClient.applyRuntimeSelection.mockImplementation(async (...args: any[]) => ({ ...await answer(...args), offNotWritten: [1] }));
+        press(1);
+        const { sent, remembered } = await screenOf.apply();
+        expect(sent.find((one) => one.record_id === 1)).toMatchObject({ active: false, stands_on });
+        expect(remembered.find((one) => one.record_id === 1)).toEqual({ record_id: 1, active: false, value: null });
+        cleanup();
+      }
     });
 
     const amount = (structure: string[], more: Record<string, unknown> = {}) => ({
@@ -1030,14 +1120,12 @@ describe("Cheat selection workflow", () => {
     // Nothing to fill in, so the press opens no editor.
     expect(screen.queryByRole("button", { name: "Less" })).toBeNull();
     expect(screen.getByTestId("cheat-row-308").textContent).toContain("= 3");
-    // Taken back, it leaves no value staged to be written on its own.
+    // Taken back, it leaves nothing staged to be written on its own.
     fireEvent.click(within(screen.getByTestId("cheat-row-308")).getByTestId("toggle"));
     expect(screen.getByTestId("cheat-row-308").textContent).toContain("= 1");
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
     await waitFor(() => expect(runtimeClient.applyRuntimeSelection).toHaveBeenCalledTimes(1));
-    expect(runtimeClient.applyRuntimeSelection.mock.calls[0][1]).toEqual([
-      expect.objectContaining({ record_id: 308, active: false, value: null }),
-    ]);
+    expect(runtimeClient.applyRuntimeSelection.mock.calls[0][1]).toEqual([]);
 
     cleanup();
     renderCheatModal({ inspection: { ...inspect, total_entries: 1, controls: [single] } as any });

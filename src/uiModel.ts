@@ -3162,12 +3162,37 @@ export function scriptsBehind(control: TableControl, controls: readonly TableCon
 }
 
 /**
- * Whether what this record reads is its own, by which scripts are running.
+ * The scripts that have to be running for this record's address to be its own,
+ * as the desired state of one going off carries them; nothing for the game's
+ * own memory.
  *
- * Every script behind its address has to be: after one stops, the record can
- * go on reading what is left in memory that has been given back. `allocated`
- * is every switch some script of the table allocates. One whose script is not
- * known, because two of them use the name, has no memory while none runs.
+ * After one stops, the record can go on reading what is left in memory that has
+ * been given back. `allocated` is every switch some script of the table
+ * allocates. One whose script is not known, because two of them use the name,
+ * has no memory while none runs, so any of them will do. Only scripts of
+ * `controls` are named: another cannot be asked about, the backend refuses the
+ * whole call for it, and a cheat that went on without it has to go off so too.
+ */
+export function standsOn(
+  control: TableControl,
+  controls: readonly TableControl[],
+  allocated: ReadonlySet<number>,
+): { stands_on?: { scripts: number[]; any: boolean } } {
+  const behind = scriptsBehind(control, controls);
+  if (behind.length > 0) {
+    const known = new Set(controls.map((script) => script.id));
+    const scripts = behind.filter((scriptId) => known.has(scriptId));
+    return scripts.length > 0 ? { stands_on: { scripts, any: false } } : {};
+  }
+  if (control.id === null || !allocated.has(control.id)) return {};
+  return { stands_on: {
+    scripts: controls.flatMap((script) => script.id !== null && createsRecords(script) ? [script.id] : []), any: true,
+  } };
+}
+
+/**
+ * Whether what this record reads is known to be its own, by which scripts are
+ * running. One behind it that cannot be asked about leaves that unknown.
  */
 export function addressStands(
   control: TableControl,
@@ -3175,10 +3200,11 @@ export function addressStands(
   allocated: ReadonlySet<number>,
   activeById: ReadonlyMap<number, boolean | null>,
 ): boolean {
+  const runs = (scriptId: number) => activeById.get(scriptId) === true;
   const behind = scriptsBehind(control, controls);
-  if (behind.length > 0) return behind.every((scriptId) => activeById.get(scriptId) === true);
-  return control.id === null || !allocated.has(control.id)
-    || controls.some((script) => script.id !== null && createsRecords(script) && activeById.get(script.id) === true);
+  if (behind.length > 0) return behind.every(runs);
+  const { stands_on } = standsOn(control, controls, allocated);
+  return !stands_on || stands_on.scripts.some(runs);
 }
 
 /**

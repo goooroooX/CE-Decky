@@ -1016,6 +1016,53 @@ def test_a_flag_behind_the_name_has_the_default_the_script_puts_there(tmp_path: 
         assert flags(data, offset)[1][3].declared_default is None, (data, offset)
 
 
+@pytest.mark.parametrize("bit", [False, True], ids=["list", "bit"])
+@pytest.mark.parametrize("detached", [False, True])
+def test_a_flag_behind_the_name_is_read_wherever_the_table_files_it(tmp_path: Path, detached: bool, bit: bool):
+    """Inside the script only the name was looked up, and a bit lost the default it had been given."""
+    running = [StartupPreference(1, True, None)]
+    for data, default in (("dd 0 1", "1"), ("dd 1 0", "0")):
+        second = _bit(3, 0, address="bFlag+4") if bit else _entry(3, "Second", address="bFlag+4", more=ON_OFF)
+        inspection = _inspect(tmp_path, _script(1, _narrow(data), "" if detached else second), *([second] if detached else []))
+        found = next(control for control in inspection.controls if control.id == 3)
+        assert (found.declared_default, found.owner_script_id, found.switch_off_is_safe) == (default, 1, False)
+        assert _left_on(inspection, running) == ((3,) if default == "1" else ())
+        assert _steps(inspection, running) == [(1, "active", "1")]
+
+
+def test_a_bit_behind_the_name_is_read_at_its_own_place(tmp_path: Path):
+    def default(address: str, bit: int, data: str = "dd 1 6"):
+        inspection = _inspect(tmp_path, _script(1, _narrow(data)), _bit(3, bit, address=address))
+        return next(control for control in inspection.controls if control.id == 3).declared_default
+    assert [default("bFlag+4", bit) for bit in range(4)] == ["0", "1", "1", "0"]
+    # A byte of the middle of a number, and one ahead of the name.
+    assert (default("bFlag+1", 0, "dd 100"), default("bFlag-4", 0)) == ("1", None)
+
+
+def test_the_nearest_script_around_a_flag_behind_the_name_answers_for_it(tmp_path: Path):
+    second = _entry(3, "Second", address="bFlag+4", more=ON_OFF)
+    inspection = _inspect(tmp_path, _script(1, _narrow("dd 0 1"), _script(2, _narrow("dd 0 0"), second)))
+    found = next(control for control in inspection.controls if control.id == 3)
+    assert (found.owner_script_id, found.declared_default) == (2, "0")
+
+
+def test_a_record_read_through_a_pointer_has_no_default_of_the_name(tmp_path: Path):
+    """What the script puts at the name is the pointer there, not the number behind it."""
+    behind = _entry(3, "Behind", address="bFlag", more=f"{ON_OFF}<Offsets><Offset>10</Offset></Offsets>")
+    inspection = _inspect(tmp_path, _script(1, _narrow("dd 1"), behind))
+    found = next(control for control in inspection.controls if control.id == 3)
+    assert (found.owner_script_id, found.declared_default, found.switch_off_is_safe) == (1, None, False)
+
+
+def test_a_flag_remembered_off_with_no_key_is_named_and_not_written(tmp_path: Path):
+    """What Disable all leaves for a flag filed beside its script and not proven safe to switch off."""
+    unsafe = _script(1, "[ENABLE]\nalloc(bFlag,4)\nregistersymbol(bFlag)\nbFlag:\ndd 1\n[DISABLE]", _entry(4, "Sibling"))
+    inspection = _inspect(tmp_path, unsafe, _entry(2, "Cheat", address="bFlag", more=ON_OFF))
+    remembered = [StartupPreference(1, True, None), StartupPreference(2, False, None), StartupPreference(4, True, None)]
+    assert next(one for one in inspection.controls if one.id == 2).switch_off_is_safe is False
+    assert (2, "value", "0") not in _steps(inspection, remembered) and _left_on(inspection, remembered) == (2,)
+
+
 def test_what_a_stop_leaves_out_is_still_read_the_wide_way(tmp_path: Path):
     """Not knowing the owner is no proof the address is the game's."""
     script = "[ENABLE]\nalloc(bFlag,4)\nbFlag:\ndd 1\n[DISABLE]"

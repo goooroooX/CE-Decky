@@ -226,6 +226,8 @@ class TableControl:
     script_owned: bool = False
     # The script whose start brings `declared_default` with it. For a record
     # inside the script that declares it, the nearest such script above it.
+    # One read through a pointer that script keeps has the script and no
+    # default: what is declared there is the pointer, not the number behind it.
     # For one filed beside its script, or inside an unrelated one, the one
     # script that allocates its address, set only on evidence: exactly one
     # script of the table whose own code allocates and registers the symbol
@@ -580,7 +582,7 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
     # Settled after the walk, because the script that allocates a symbol may
     # come after the record that reads it.
     controls = [
-        _with_detached_owner(replace(control, script_owned=True), facts.place, script_facts)
+        _with_owner(replace(control, script_owned=True), facts.place, script_facts)
         if not owner.isdisjoint(allocated) else control
         for control, owner, facts in zip(controls, owners, records)
     ]
@@ -779,11 +781,11 @@ def _walk_entry(
     switch_off_value = _other_key(dropdown, switch_on_value)
     switch_source = None if switch_on_value is None else "list"
     offsets = _first_child(element, "Offsets")
+    base = _place_at(address)
     facts = RecordFacts(
         name=_plain_name(_child_text(element, "Description")),
         linked_to=_plain_name(_child_text(element, "DropDownListLink")) or None,
-        symbol=symbol_at(address) if offsets is None or not len(offsets) else None,
-        place=_place_at(address) if offsets is None or not len(offsets) else None,
+        place=base if offsets is None or not len(offsets) else None,
         bits=_bits_of(element, variable_type),
     )
     if records is not None:
@@ -800,11 +802,12 @@ def _walk_entry(
     # rather than from this record's own.
     # Casefolded on both sides, because Cheat Engine resolves `bEnableFlag` and
     # `benableflag` to the same symbol; so are the script's answers below.
-    symbol = address.strip().casefold()
+    symbol = facts.symbol
     declared_default = (declared or {}).get(symbol) if symbol else None
+    named = base[0] if base is not None and base[1] == 0 else None
     # And which script that was, which is the script whose start brings this
     # default with it: the nearest declaring one, as for the value itself.
-    declaring_script = (declarers or {}).get(symbol) if declared_default is not None else None
+    declaring_script = (declarers or {}).get(named) if named in (declared or {}) else None
     # Whether this record's own flag was read and found safe to write off, asked
     # of the enclosing script for the same reason `declared_default` is: the
     # address is a symbol that script allocates and the code that reads it is
@@ -995,7 +998,8 @@ class ScriptFacts:
     provides: frozenset[str] = frozenset()
 
     @cached_property
-    def _laid_out(self) -> dict[str, list[tuple[int, str]]]:
+    def laid_out(self) -> dict[str, list[tuple[int, str]]]:
+        """Everything this script puts at each of its names when it is switched on."""
         return declared_values(_without_disable(self.text))
 
     def declared_at(self, symbol: str, offset: int) -> str | None:
@@ -1003,7 +1007,7 @@ class ScriptFacts:
         if offset == 0:
             return self.declares.get(symbol)
         at = 0
-        for size, text in self._laid_out.get(symbol, ()):
+        for size, text in self.laid_out.get(symbol, ()):
             if at >= offset:
                 break
             at += size
@@ -1012,8 +1016,8 @@ class ScriptFacts:
         return text if at == offset else None
 
 
-def _with_detached_owner(control: TableControl, place: tuple[str, int] | None, scripts: list[ScriptFacts]) -> TableControl:
-    """The record with the script that allocates it, where it sits outside that script.
+def _with_owner(control: TableControl, place: tuple[str, int] | None, scripts: list[ScriptFacts]) -> TableControl:
+    """The record with the script that allocates it, where that was not handed down to it.
 
     A record under its script already has that script's declaration and its
     answer about safety handed down to it. One filed beside the script had
@@ -1030,11 +1034,19 @@ def _with_detached_owner(control: TableControl, place: tuple[str, int] | None, s
     What the script declares and how it was read are about the name itself. A
     record some bytes behind it is another number, with the default the script
     puts at exactly that place where it puts one, and nothing read of its off.
+    That holds inside the script as well, where only the name is handed down:
+    there it is the nearest script declaring the name, as for the name itself.
     """
     if place is None or control.owner_script_id is not None:
         # Handed down already, nearest script first.
         return control
     symbol, offset = place
+    around = [
+        script for script in scripts if symbol in script.declares
+        and len(script.structure) < len(control.structure) and control.structure[:len(script.structure)] == script.structure]
+    if around:
+        nearest = max(around, key=lambda script: len(script.structure))
+        return replace(control, owner_script_id=nearest.record_id, declared_default=nearest.declared_at(symbol, offset))
     defining = [script for script in scripts if symbol in script.provides]
     if len(defining) != 1 or defining[0].record_id is None:
         return control
@@ -1222,14 +1234,17 @@ class RecordFacts:
 
     name: str
     linked_to: str | None
-    # The one symbol this record's address is, where it is nothing more.
-    symbol: str | None
     # The symbol its address is counted from and how many bytes behind it, where
     # it is that and constants, and not read through a pointer.
     place: tuple[str, int] | None = None
     # The first bit from its address this record is, and how many, or `None`
     # where its type does not say.
     bits: tuple[int, int] | None = None
+
+    @property
+    def symbol(self) -> str | None:
+        """The one symbol this record's address is, where it is nothing more."""
+        return self.place[0] if self.place is not None and self.place[1] == 0 else None
 
     @property
     def reaches(self) -> int | None:
@@ -1258,12 +1273,6 @@ def _plain_name(text: str | None) -> str:
     """A record's name as one record names another: its quotes off, nothing else."""
     name = text or ""
     return name[1:-1] if len(name) > 1 and name[0] == name[-1] == '"' else name
-
-
-def symbol_at(address: str) -> str | None:
-    """The symbol this address is, casefolded, or `None` where it is more than one name."""
-    name = address.strip().strip('"').strip()
-    return name.casefold() if re.fullmatch(r"[A-Za-z_]\w*", name) else None
 
 
 def _place_at(address: str) -> tuple[str, int] | None:
@@ -1433,6 +1442,8 @@ def _one_digit(text: str | None) -> str | None:
 
 def _declared_bit(values: list[tuple[int, str]], bit: int) -> str | None:
     """This bit of what a script declares at one symbol, or `None` where that is not to be read."""
+    if bit < 0:
+        return None
     for size, text in values:
         if bit < size * 8:
             whole = written_number(text)
@@ -1454,21 +1465,19 @@ def _with_defaults_as_their_keys(
     whatever base either side is in, and a floating-point record is left alone,
     because `dd 1` is not the number 1 there. A record of one bit is read out of
     everything the script declares there, whichever way it came to be a switch:
-    `dd 3` is on for bit 0, and for bit 1 of `dd 1` it is off.
+    `dd 3` is on for bit 0, and for bit 1 of `dd 1` it is off. So is one some
+    bytes behind the name, wherever in a number its own bit falls.
     """
     answer = []
     # Which script a record's default came from, by its ID and that name: the
     # ID alone may stand on more than one script of a table.
     owners = {(script.record_id, name): index for index, script in reversed(list(enumerate(scripts))) for name in script.declares}
-    values: dict[int, dict[str, list[tuple[int, str]]]] = {}
     for control, facts in zip(controls, records):
-        if facts.bit is not None and control.declared_default is not None:
-            owner, bit = owners.get((control.owner_script_id, facts.symbol)), None
-            if owner is not None:
-                if owner not in values:
-                    values[owner] = declared_values(scripts[owner].text)
-                bit = _declared_bit(values[owner].get(facts.symbol, []), facts.bit)
-            control = replace(control, declared_default=bit)
+        if facts.bit is not None and (control.declared_default is not None or control.owner_script_id is not None):
+            symbol, offset = facts.place or (None, 0)
+            owner = owners.get((control.owner_script_id, symbol))
+            control = replace(control, declared_default=None if owner is None else _declared_bit(
+                scripts[owner].laid_out.get(symbol, []), offset * 8 + facts.bit))
         declared, kind = _one_digit(control.declared_default), (control.variable_type or "").casefold()
         if control.switch_on_value is not None and declared is not None and kind not in {"float", "double"}:
             for key in (control.switch_on_value, control.switch_off_value):

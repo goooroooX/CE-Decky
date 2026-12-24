@@ -824,6 +824,48 @@ describe("Pinned live controls", () => {
     ]));
   });
 
+  it("says which script holds the address of a pinned switch going off, with what is under it, and keeps no unwritten key", async () => {
+    const flag = (id: number, structure: string[], more: Record<string, unknown> = {}) => ({
+      id, description: structure.at(-1), path: structure, structure, variable_type: "4 Bytes", kind: "dropdown",
+      group_header: false, has_assembler_script: false,
+      dropdown_values: [["0", "Disabled"], ["1", "Enabled"]], dropdown_read_only: false, switch_on_value: "1", ...more,
+    });
+    const script = (id: number, name: string) => ({
+      ...flag(id, [name]), variable_type: "Auto Assembler Script", kind: "script", has_assembler_script: true, dropdown_values: [], switch_on_value: null });
+    const controls = [script(400, "Allocate"), script(401, "Pinned"), flag(402, ["bGod"], { owner_script_id: 400 }),
+      flag(403, ["Pinned", "bFly"], { owner_script_id: 400 })];
+    const read = (active: boolean) => controls.map(({ id }) =>
+      ({ generation: 1, record_id: id, ok: true, active: id === 400 ? false : active, value: id < 402 ? null : "1", error: null }));
+    for (const [pinned, off] of [[402, [402]], [401, [403, 401]]] as [number, number[]][]) {
+      const live = liveRuntime();
+      live.status.results = read(true);
+      api.getRuntimeStatus.mockResolvedValue(live);
+      api.setRememberedCheats.mockClear();
+      api.setRememberedCheats.mockResolvedValue({});
+      runtimeClient.queryRuntimeControls.mockResolvedValue({ envelope: live, results: read(true) });
+      runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: read(true), unavailable: [] });
+      runtimeClient.applyRuntimeSelection.mockImplementation(async () => {
+        runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: read(false), unavailable: [] });
+        return { envelope: live, results: read(false), offNotWritten: off.filter((id) => id > 401) };
+      });
+      const snapshot = status(true);
+      snapshot.profiles[0].pinned = [pinned];
+      api.getStatus.mockResolvedValue(snapshot);
+      api.inspectTableSha.mockResolvedValue({ ...inspect, total_entries: 4, controls, script_switch_ids: [402, 403] });
+      renderContent();
+
+      fireEvent.click(within(await screen.findByTestId(`pinned-cheat-${pinned}`)).getByTestId("toggle"));
+
+      await waitFor(() => expect(api.setRememberedCheats).toHaveBeenCalled());
+      const sent: any[] = runtimeClient.applyRuntimeSelection.mock.calls.at(-1)![1];
+      const flagSent = sent.find((state) => state.record_id === off[0]);
+      expect(flagSent).toMatchObject({ active: false, stands_on: { scripts: off[0] === 403 ? [401, 400] : [400], any: false } });
+      expect(api.setRememberedCheats.mock.calls.at(-1)![2].find((item: any) => item.record_id === off[0])).toEqual(
+        { record_id: off[0], active: false, value: null });
+      cleanup();
+    }
+  });
+
   it("refuses to control a record this exact table did not pin", async () => {
     api.getStatus.mockResolvedValue(status(true));
     renderContent();
@@ -1641,6 +1683,45 @@ describe("Pinned live controls", () => {
     // The snapshot is skipped outright rather than attempted and failed.
     expect(runtimeClient.queryRuntimeControlsPartial).not.toHaveBeenCalled();
     expect((screen.getByRole("button", { name: "Disable all" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("remembers no off key for a switch Disable all did not read at it", async () => {
+    // 41 is allocated by 40 from elsewhere in the table and is not proven safe
+    // to switch off, so it was only released: remembered with an off key, the
+    // next Auto-load that ran 40 for another cheat made that very write.
+    const flag = (id: number, name: string) => ({
+      id, description: name, path: [name], structure: [name], variable_type: "Byte", kind: "dropdown", group_header: false,
+      has_assembler_script: false, dropdown_values: [["0", "Off"], ["1", "On"]], dropdown_read_only: false, switch_on_value: "1",
+    });
+    api.inspectTableSha.mockResolvedValue({
+      ...inspect, total_entries: 5, script_switch_ids: [41, 42], switch_off_values: [[42, "0"], [43, "0"], [44, "0"]],
+      controls: [
+        { ...flag(40, "Allocate"), variable_type: "Auto Assembler Script", kind: "script", has_assembler_script: true, dropdown_values: [], switch_on_value: null },
+        { ...flag(41, "bUnsafe"), owner_script_id: 40 }, { ...flag(42, "bSafe"), owner_script_id: 40 }, flag(43, "Own"), flag(44, "Unread"),
+      ],
+    });
+    const live = liveRuntime();
+    const reads = (values: (string | null)[], active: boolean) => [40, 41, 42, 43, 44].map((record_id, at) =>
+      ({ generation: 1, record_id, ok: true, active, value: values[at], error: null }));
+    live.status.results = reads([null, "1", "1", "1", "1"], true);
+    api.getRuntimeStatus.mockResolvedValue(live);
+    runtimeClient.queryRuntimeControlsPartial
+      .mockResolvedValueOnce({ envelope: live, results: live.status.results, unavailable: [] })
+      // 42 still reads what was left in memory its script gave back.
+      .mockResolvedValue({ envelope: live, results: reads([null, "??", "0", "0", "??"], false), unavailable: [] });
+    runtimeClient.deactivateAllActiveControls.mockResolvedValue({
+      queried: 5, active: 5, deactivated: 5, deactivatedIds: [41, 42, 43, 44, 40], corrected: 0, correctedIds: [], envelope: live,
+    });
+    api.setRememberedCheats.mockClear();
+    api.setRememberedCheats.mockResolvedValue({});
+    renderContent();
+
+    await screen.findByText(/^\d+ active/);
+    fireEvent.click(await screen.findByRole("button", { name: "Disable all" }));
+
+    await waitFor(() => expect(api.setRememberedCheats).toHaveBeenCalled());
+    const kept = new Map(api.setRememberedCheats.mock.calls.at(-1)![2].map((item: any) => [item.record_id, [item.active, item.value]]));
+    expect([41, 42, 43, 44].map((id) => kept.get(id))).toEqual([[false, null], [false, null], [false, "0"], [false, null]]);
   });
 
   it("remembers what Disable all switched off although one cheat did not take its off key", async () => {

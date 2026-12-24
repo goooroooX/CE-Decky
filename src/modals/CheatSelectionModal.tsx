@@ -62,6 +62,7 @@ import {
   offWithoutSwitchKeys,
   absentUnderStoppedScripts,
   addressStands,
+  standsOn,
   activeCountLabel,
   pinnedControlValue,
   enclosingScripts,
@@ -276,6 +277,8 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
   // Engine never writes instead of the attribute it does.
   const [typedValue, setTypedValue] = useState<number | null>(null);
   const [lastConfirmed, setLastConfirmed] = useState<Record<number, StagedState>>({});
+  /** Set while a failed Apply left the game in a state `lastConfirmed` may no longer describe. */
+  const liveStateUnknownRef = useRef(false);
   const [confirmingClose, setConfirmingClose] = useState(false);
   const [staged, setStaged] = useState<Record<number, StagedState>>({});
   const [touchedValues, setTouchedValues] = useState<Set<number>>(new Set<number>());
@@ -643,6 +646,15 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     }
   };
 
+  /**
+   * Whether this table's saved choices, or the offer made from them, say
+   * anything about this record. Pressed on and back, one of those is an answer:
+   * the choice turned down. Any other is where it was before it was touched.
+   */
+  const hasSavedChoice = (recordId: number): boolean => offeredIds.includes(recordId)
+    || configuredByIdRef.current.has(recordId)
+    || [...startupPreferences, ...rememberedPreferences].some((item) => item.record_id === recordId);
+
   const touchActive = (recordId: number, active: boolean) => {
     if (applyingRef.current || pinningRef.current) return;
     // The two edits that can make a refusal false outright: it very often names
@@ -650,11 +662,23 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     // reader doing what it asked.
     clearError();
     const control = controlById.get(recordId);
+    // A switch pressed and pressed back is no edit, as the count of unapplied
+    // changes already says. Kept as one it was applied: a bit of the game's own
+    // memory, an item unlocked or a quest done, was written off under a cheat
+    // nobody had switched on. Unless a failed Apply could not be read back,
+    // which leaves nothing to say where the switch was.
+    const pressedBack = active === lastConfirmed[recordId]?.active && !hasSavedChoice(recordId) && !liveStateUnknownRef.current;
     // A list with one entry leaves nothing to choose: the press is the answer,
     // and taken back it leaves the row at what the game holds.
     const only = onlyValueOf(recordId);
-    update(recordId, only === null ? { active } : { active, value: active ? only : lastConfirmed[recordId]?.value ?? null });
-    setTouchedActive((current) => new Set(current).add(recordId));
+    update(recordId, only === null ? { active }
+      : { active, value: active && !pressedBack ? only : lastConfirmed[recordId]?.value ?? null });
+    setTouchedActive((current) => {
+      const next = new Set(current);
+      if (pressedBack) next.delete(recordId);
+      else next.add(recordId);
+      return next;
+    });
     setOffered((current) => {
       if (!current.has(recordId)) return current;
       const next = new Set(current);
@@ -699,9 +723,11 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       // a report most needs a record of: the game may hold something the form
       // no longer describes.
       logUiFailure("cheats.reconcile_failed", cause, { appId });
+      liveStateUnknownRef.current = true;
       notePartialCommit({ runtimeChanged: true });
       return true;
     }
+    liveStateUnknownRef.current = false;
     setUnavailableRecords(new Set(
       observed.unavailable.flatMap((result) => result.record_id === null ? [] : [result.record_id]),
     ));
@@ -1087,6 +1113,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
           structure: control.structure,
           label: controlRowLabel(control),
           ...(requiresActive.length > 0 ? { requires_active: requiresActive } : {}),
+          ...(active === false ? standsOn(control, safeControls, allocated) : {}),
           ...(active === false && waits.after === undefined ? scriptToGoOffBefore(control, safeControls) : waits),
         }];
       });
@@ -1206,7 +1233,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       });
       const remembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(
         safeControls, rememberedStates, rememberedPreferences, effectiveTouchedActive, writtenValues, pluginManaged,
-      ), offWithNoKey, safeControls));
+      ), new Set([...offWithNoKey, ...confirmed.offNotWritten ?? []]), safeControls));
       const finalBudgetError = rememberedSelectionBudgetError(startupPreferences, remembered);
       if (finalBudgetError) {
         throw new Error(leadWithCause(finalBudgetError, "The runtime changes were confirmed, but the remembered-state safety budget changed before they could be saved."));
@@ -1242,6 +1269,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       await onApplied(remembered, finalState.envelope ?? confirmed.envelope, leftOnRef.current, desired.length === 0, refused);
       noteCurrentValues(finalState.results);
       setLastConfirmed(confirmedState);
+      liveStateUnknownRef.current = false;
       setTouchedActive(new Set<number>());
       setOffered(new Set<number>());
       setTouchedValues(new Set<number>());

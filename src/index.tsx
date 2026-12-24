@@ -90,7 +90,7 @@ import { canAutoImportLocalMember, forgetAllRejectedArtifacts } from "./tableImp
 import { isDeckyFilePickerCancellation } from "./deckyFilePicker";
 import { DIFFERENT_BUILD_EXPLANATION, type RefusedActivation, EVERY_PATTERN_FOUND, NO_PATTERNS_SCANNED, MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControlsPartial, sendRuntimeCommandAndWait } from "./runtimeClient";
 import { aggregateTableHolders, tableHolderIds, tableOwnerNames } from "./tableHolders";
-import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, scriptsBehind, scriptsToWaitFor, scriptToGoOffBefore, heldByAnother, sameWrittenValue, soleListedValue, switchDisagreement, switchesStillTyped, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
+import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValueFor, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, scriptsBehind, standsOn, scriptsToWaitFor, scriptToGoOffBefore, heldByAnother, sameWrittenValue, soleListedValue, switchDisagreement, switchesStillTyped, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
 import { HomePanel } from "./components/HomePanel";
 import { PLUGIN_DIALOG_CLASS, focusFirstEnabled } from "./components/PanelDensity";
 import { showActionFailure, showCheatsNotSwitchedOn } from "./modals/ActionFailureModal";
@@ -3424,6 +3424,7 @@ function Content() {
     // only released, and what it reads then is the other's on key.
     const releasedOnly = new Set((active ? [] : [control, ...under.map(({ control: child }) => child)])
       .flatMap((off) => off.id !== null && heldByAnother(off, controls, projected) ? [off.id] : []));
+    const allocated = new Set(currentInspection.script_switch_ids ?? []);
     const desired = active
       ? [
           ...ancestors.flatMap((ancestor) => ancestor.id === null ? [] : [{
@@ -3483,6 +3484,7 @@ function Content() {
             structure: control.structure,
             label: controlRowLabel(control),
             ...scriptToGoOffBefore(control, controls),
+            ...standsOn(control, controls, allocated),
           },
           ...under.map(({ control: child, keepsOnKey }) => ({
             record_id: child.id,
@@ -3492,6 +3494,7 @@ function Content() {
             structure: child.structure,
             label: controlRowLabel(child),
             ...scriptToGoOffBefore(child, controls),
+            ...standsOn(child, controls, allocated),
           })),
           ...releasedRows,
         ];
@@ -3546,7 +3549,7 @@ function Content() {
         for (const ancestor of ancestors) if (ancestor.id !== null) managedScripts.add(ancestor.id);
         const remembered = offWithoutSwitchKeys(
           rememberedSelection(controls, finalState.results, current.remembered, touched, new Set(active && only !== null ? [recordId] : []), managedScripts),
-          new Set([...under.map(({ control: child }) => child.id), ...releasedOnly]),
+          new Set([...under.map(({ control: child }) => child.id), ...releasedOnly, ...confirmed.offNotWritten ?? []]),
           controls,
         );
         // Cheat Engine already holds this change, so Home must show it whether
@@ -3716,10 +3719,16 @@ function Content() {
       // off by hand: the key read back can be its on key, and remembered beside
       // "off" it is replayed under a running script as the cheat on. Values
       // are kept; Auto-load writes none for a record whose script stays off.
-      // Nor does one that did not take its off key keep what it read instead.
-      const wentOffWithScript = new Set(controls.flatMap((control) =>
-        control.id !== null && touched.has(control.id) && sitsInsideScript(control, controls) ? [control.id] : []));
-      const offWithNoKey = new Set([...wentOffWithScript, ...result.notPutBack?.recordIds ?? []]);
+      // So is one a script allocates from elsewhere in the table, and any other
+      // the game does not read at its off key now: a key nothing was seen to
+      // hold is one the next Auto-load would write for the first time, and for
+      // a flag not proven safe that is the write this call left out.
+      const readsOff = new Set(finalState.results.flatMap((state) => {
+        const off = state.record_id === null ? null : switchValueFor(controlById.get(state.record_id)!, false);
+        return off !== null && state.ok && state.value !== null && sameWrittenValue(state.value, off) ? [state.record_id!] : [];
+      }));
+      const offWithNoKey = new Set([...touched].filter((recordId) => !readsOff.has(recordId) || allocated.has(recordId)
+        || sitsInsideScript(controlById.get(recordId)!, controls)));
       // The scripts that hold records are dropped from what is remembered,
       // since nothing under them is on. A value with values under it is a cheat
       // and is remembered off like one, with the value it held kept.
