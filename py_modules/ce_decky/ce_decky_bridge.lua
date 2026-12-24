@@ -1139,6 +1139,29 @@ local function movingRecords()
   return moving, unreadable
 end
 
+-- Whether what was read back is the value that was written.
+--
+-- Cheat Engine answers in the record's own notation, so the `1` written to a
+-- record shown as hex reads back `00000001`, and one written to a float may
+-- read back `1.0`. Two decimal numbers are compared digit by digit with the
+-- padding dropped, as the panel and the backend compare them, and never
+-- through a number, which would call two different 64-bit values the same.
+-- Anything else is text, and only the same text is the same value.
+local function sameValue(written, readBack)
+  if written == readBack then return true end
+  local function plain(value)
+    local sign, whole, fraction = tostring(value):match("^%s*(%-?)(%d+)%.?(%d*)%s*$")
+    if not whole then return nil end
+    whole = whole:gsub("^0+", "")
+    fraction = fraction:gsub("0+$", "")
+    if whole == "" then whole = "0" end
+    local number = fraction == "" and whole or (whole .. "." .. fraction)
+    return number == "0" and number or (sign .. number)
+  end
+  local a, b = plain(written), plain(readBack)
+  return a ~= nil and a == b
+end
+
 -- Rollback is driven by the same timer and held to the same standard as the
 -- forward path. Assigning the recorded value back and hoping used to be enough
 -- to report an undifferentiated "failed" while an Auto Assembler script from an
@@ -1385,10 +1408,11 @@ local function applyStartup()
     if action.kind == "value" then
       local ok, message = pcall(function() record.Value = action.value end)
       local readActive, readValue, valueErr = recordSnapshot(record)
-      -- Read-back equality, the same rule live Apply uses. Recording success
+      -- Read-back equality, the same rule live Apply uses, in whichever
+      -- notation the record answers. Recording success
       -- from a read that merely succeeded let a table clamp, coerce or reject a
       -- saved value while auto-load still reported the cheats were restored.
-      if ok and not valueErr and readValue == action.value then
+      if ok and not valueErr and sameValue(action.value, readValue) then
         result(0, action.record_id, true, readActive, readValue, nil)
       else
         beginRollback(index)
@@ -1549,18 +1573,6 @@ local function switchOffValue(id)
   local values = state.descriptor.switch_off
   if not values then return nil end
   return values[id]
-end
-
--- Whether what was read back is the value that was written.
---
--- Compared as numbers where both are numbers: Cheat Engine returns a record's
--- value formatted for the record's own type, so the key `00000000` written to a
--- record shown as hex reads back as `0`, and comparing the two as text would
--- report a cheat that was switched off perfectly well as one still running.
-local function sameValue(written, readBack)
-  if written == readBack then return true end
-  local a, b = tonumber(written), tonumber(readBack)
-  return a ~= nil and b ~= nil and a == b
 end
 
 -- Count one record as down, leaving it at its off key where it has one.

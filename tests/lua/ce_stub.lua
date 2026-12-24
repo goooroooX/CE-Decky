@@ -249,7 +249,9 @@ local function record_proxy(definition)
           if tonumber(value) == nil then error("not a value: " .. tostring(value), 0) end
         end
         -- A table that clamps or coerces what was written is a real outcome.
-        backing.Value = tostring(definition.clamp_value or value)
+        -- And one answered in the record's own notation, hexadecimal or a float,
+        -- is the same value written differently.
+        backing.Value = tostring(definition.clamp_value or (definition.reads_back or {})[value] or value)
         return
       end
       backing[key] = value

@@ -227,10 +227,12 @@ class TableControl:
     # inside the script that declares it, the nearest such script above it.
     # For one filed beside its script, or inside an unrelated one, the one
     # script that allocates its address, set only on evidence: exactly one
-    # script of the table defining one of the names the address is computed
-    # from, and then `declared_default` and `switch_off_is_safe` are read from
-    # that script's code, because the hand-down only ever reaches what a
-    # script holds. Two scripts defining the name, or none, leave it unset, and
+    # script of the table whose own code allocates and registers the symbol
+    # the address is counted from, and then `declared_default` and
+    # `switch_off_is_safe` are read from that script's code, because the
+    # hand-down only ever reaches what a script holds. It is stricter than
+    # `script_owned` on purpose: this one switches a script on. Two scripts
+    # giving the name an address, or none, leave it unset, and
     # an answer this cannot attribute decides nothing. The panel reads it too,
     # for the presses that start a script, so it travels in `as_dict`.
     owner_script_id: int | None = None
@@ -577,9 +579,9 @@ def inspect_table(path: Path, sha256: str) -> TableInspection:
     # Settled after the walk, because the script that allocates a symbol may
     # come after the record that reads it.
     controls = [
-        _with_detached_owner(replace(control, script_owned=True), owner, script_facts)
+        _with_detached_owner(replace(control, script_owned=True), facts.counted_from, script_facts)
         if not owner.isdisjoint(allocated) else control
-        for control, owner in zip(controls, owners)
+        for control, owner, facts in zip(controls, owners, records)
     ]
     controls, linked_lists, unresolved_links = _with_linked_lists(controls, records, unrecognised)
     lua_texts = [element.text or "" for element in root.iter() if local_tag(element.tag) == "LuaScript"]
@@ -749,7 +751,7 @@ def _walk_entry(
         if script_facts is not None:
             script_facts.append(ScriptFacts(
                 record_id, structure, frozenset(names), _declared_defaults(assembler_text),
-                own_safe, assembler_text,
+                own_safe, assembler_text, _provided_symbols(assembler_text),
             ))
     for candidate in _process_candidates(address, "CT Address"):
         processes.add(candidate)
@@ -782,6 +784,7 @@ def _walk_entry(
         symbol=symbol_at(address) if offsets is None or not len(offsets) else None,
         place=_place_at(address) if offsets is None or not len(offsets) else None,
         bits=_bits_of(element, variable_type),
+        counted_from=_counted_from(address) if offsets is None or not len(offsets) else None,
     )
     if records is not None:
         records.append(facts)
@@ -939,7 +942,23 @@ _DECLARATION_RE = re.compile(
 )
 _ALLOCATION_RE = re.compile(r"(?mi)^[\t ]*(?:alloc|globalalloc|label)[\t ]*\([\t ]*([A-Za-z_]\w*)")
 _PLACEMENT_RE = re.compile(r"(?m)^[\t ]*([A-Za-z_]\w*)[\t ]*:")
+# What a script makes visible outside itself: a name it registers, and one it
+# allocates globally, which Cheat Engine registers on its own.
+_REGISTRATION_RE = re.compile(r"(?mi)^[\t ]*registersymbol[\t ]*\(([^)\n]*)\)")
+_GLOBAL_ALLOCATION_RE = re.compile(r"(?mi)^[\t ]*globalalloc[\t ]*\([\t ]*([A-Za-z_]\w*)")
+_OWN_ALLOCATION_RE = re.compile(r"(?mi)^[\t ]*alloc(?:nx|xo)?[\t ]*\([\t ]*([A-Za-z_]\w*)")
+# A name that stands for an address found or written elsewhere, not for memory
+# of the script's own.
+_ELSEWHERE_RE = re.compile(r"(?mi)^[\t ]*(?:aobscan\w*|define)[\t ]*\([\t ]*([A-Za-z_]\w*)")
+# Where a script goes over to Lua or C, and back.
+_LANGUAGE_RE = re.compile(r"(?i)\{\$(lua|luacode|c|ccode|asm)\b[^}]*\}")
 _BRACKETED_RE = re.compile(r"\[[^\[\]]*\]")
+# A module, quoted or not, with everything before its extension: none of the
+# words in `"game.exe"+10` is a symbol, whatever a script calls its own.
+_MODULE_RE = re.compile(r'"[^"]*\.[^"]*"|[^"\[\]+*]*\.[A-Za-z]\w*')
+# One symbol and constants beside it, quoted or not.
+_SYMBOL_AND_OFFSETS_RE = re.compile(
+    r'"?\s*([A-Za-z_]\w*)\s*"?(?:\s*[+-]\s*(?:0x|\$)?[0-9A-Fa-f]{1,8})*\s*"?')
 _ADDRESS_WORD_RE = re.compile(r"\b[A-Za-z_]\w*")
 # What one script's declarations may cost to read. The largest real script here
 # declares 48; a file that declares more than this is not what this sentence is
@@ -969,40 +988,83 @@ class ScriptFacts:
     declares: dict[str, str]
     safe: frozenset[str]
     text: str = field(default="", repr=False)
+    # The names switching this script on is known to give an address, which is
+    # what starting it for a record outside it is decided on. `allocates` is
+    # read more widely than is, because what it decides is a write left out.
+    provides: frozenset[str] = frozenset()
 
 
-def _with_detached_owner(
-    control: TableControl, symbols: frozenset[str], scripts: list[ScriptFacts],
-) -> TableControl:
+def _with_detached_owner(control: TableControl, symbol: str | None, scripts: list[ScriptFacts]) -> TableControl:
     """The record with the script that allocates it, where it sits outside that script.
 
     A record under its script already has that script's declaration and its
     answer about safety handed down to it. One filed beside the script had
     neither, so the flag the script switches on by itself was neither held off
-    when the script started nor named among the cheats left on. Exactly one
-    script defining one of the names its address is computed from is the
-    evidence; two are a question this cannot answer, and an ID the table uses
-    for more than one script names none of them.
+    when the script started nor named among the cheats left on.
+
+    Switching such a record on starts its script, so this is decided on
+    evidence and never on a likeness: the address is one symbol and constants
+    beside it, and exactly one script of the table gives that symbol an
+    address when it is switched on (`_provided_symbols`). Two are a question
+    this cannot answer, and an ID the table uses for more than one script
+    names none of them.
     """
-    if not symbols:
+    if symbol is None or control.owner_script_id is not None:
+        # Handed down already, nearest script first.
         return control
-    defining = [script for script in scripts if not symbols.isdisjoint(script.allocates)]
-    ids = {script.record_id for script in defining}
-    if len(defining) != 1 or None in ids:
+    defining = [script for script in scripts if symbol in script.provides]
+    if len(defining) != 1 or defining[0].record_id is None:
         return control
     owner = defining[0]
     if sum(1 for script in scripts if script.record_id == owner.record_id) != 1:
         return control
     if control.structure[:len(owner.structure)] == owner.structure:
-        # Inside it: the hand-down already answered, nearest script first.
         return control
-    symbol = next(iter(sorted(symbols & owner.allocates)))
     return replace(
         control,
         owner_script_id=owner.record_id,
         declared_default=owner.declares.get(symbol),
         switch_off_is_safe=symbol in owner.safe,
     )
+
+
+def _without_disable(script: str) -> str:
+    """This script without what it runs when it is switched off."""
+    kept: list[str] = []
+    disabling = False
+    for line in script.splitlines():
+        marker = line.strip().casefold()
+        if marker in {"[enable]", "[disable]"}:
+            disabling = marker == "[disable]"
+        elif not disabling:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _switched_on_code(script: str) -> str:
+    """The Auto Assembler this script itself runs when it is switched on, without its comments.
+
+    Not what a Lua or C block holds: a line there that reads like a declaration
+    may be one in text the block assembles, or never does.
+    """
+    parts = _LANGUAGE_RE.split(_without_disable(script))
+    languages = ["asm", *(part.casefold() for part in parts[1::2])]
+    return "\n".join(without_comments(part) for language, part in zip(languages, parts[::2]) if language == "asm")
+
+
+def _provided_symbols(script: str) -> frozenset[str]:
+    """The names of this script's own memory that a record outside it can stand at once it runs.
+
+    Cheat Engine keeps a script's allocations and labels to that script; a
+    record reads only what the script registers, or allocates globally. A name
+    found by a scan or defined as an address is the game's memory.
+    """
+    code = _switched_on_code(script)
+    registered = {
+        name.casefold() for names in _REGISTRATION_RE.findall(code) for name in _ADDRESS_WORD_RE.findall(names)}
+    own = {name.casefold() for name in (*_OWN_ALLOCATION_RE.findall(code), *_PLACEMENT_RE.findall(code))}
+    everywhere = {name.casefold() for name in _GLOBAL_ALLOCATION_RE.findall(code)}
+    return frozenset((own & registered | everywhere) - {name.casefold() for name in _ELSEWHERE_RE.findall(code)})
 
 
 def _allocated_symbols(script: str) -> set[str]:
@@ -1031,7 +1093,9 @@ def _address_symbols(address: str, element: ET.Element) -> frozenset[str]:
     Casefolded, because Cheat Engine resolves `bEnableFlag` and `benableflag`
     to the same symbol. What a bracket holds is a pointer read out of memory,
     and what it points at is the game's; a record carrying `<Offsets>` is the
-    same, its address being only where the pointer chain starts. Anything else
+    same, its address being only where the pointer chain starts. Nor is any
+    part of a module's name one, or `"game.exe"+10` would be a script's
+    memory wherever a script's header says `Game : game.exe`. Anything else
     that names a script's symbol, quoted or with a constant beside it, is that
     script's memory, which is the side this may err on.
     """
@@ -1046,15 +1110,15 @@ def _address_symbols(address: str, element: ET.Element) -> frozenset[str]:
         if stripped == outside:
             break
         outside = stripped
-    return frozenset(word.casefold() for word in _ADDRESS_WORD_RE.findall(outside))
+    return frozenset(word.casefold() for word in _ADDRESS_WORD_RE.findall(_MODULE_RE.sub(" ", outside)))
 
 
 def _declared_defaults(script: str | None) -> dict[str, str]:
-    """Each symbol this script allocates, casefolded, and the value it gives it."""
+    """Each symbol this script gives a value when it is switched on, casefolded, and that value."""
     if not script:
         return {}
     declared: dict[str, str] = {}
-    for symbol, value in _DECLARATION_RE.findall(without_comments(script)):
+    for symbol, value in _DECLARATION_RE.findall(without_comments(_without_disable(script))):
         if len(declared) >= MAX_DECLARATIONS:
             break
         # First declaration wins, which is the one that runs, whatever the
@@ -1143,6 +1207,9 @@ class RecordFacts:
     # The first bit from its address this record is, and how many, or `None`
     # where its type does not say.
     bits: tuple[int, int] | None = None
+    # The symbol its address is counted from, with constants and nothing else
+    # beside it, where it is not read through a pointer.
+    counted_from: str | None = None
 
     @property
     def reaches(self) -> int | None:
@@ -1183,6 +1250,12 @@ def _place_at(address: str) -> tuple[str, int] | None:
     """The symbol this address starts at, casefolded, and how many bytes behind it, or `None` for any other."""
     found = re.fullmatch(r'"?\s*([A-Za-z_]\w*)\s*"?\s*(?:\+\s*([0-9A-Fa-f]{1,8})\s*"?)?', address.strip())
     return (found.group(1).casefold(), int(found.group(2) or "0", 16)) if found else None
+
+
+def _counted_from(address: str) -> str | None:
+    """The one symbol this address is computed from, casefolded, or `None` for any other expression."""
+    found = _SYMBOL_AND_OFFSETS_RE.fullmatch(address.strip())
+    return found.group(1).casefold() if found else None
 
 
 def _with_shared_storage(controls: list[TableControl], records: list[RecordFacts]) -> list[TableControl]:
@@ -1230,6 +1303,11 @@ def _with_linked_lists(
     one name are used here only where those with a list agree, because which
     of them it keeps is the order it loaded them in. A record that names one
     that itself names another is followed; a circle has no list.
+
+    A read-only list with nothing in it is a list all the same, whether its
+    author left it empty, wrote only a caption, or wrote more than this
+    carries: what names it takes no value, where a name nothing answers to
+    leaves the record as it was.
     """
     by_name: dict[str, list[int]] = {}
     for index, facts in enumerate(records):
@@ -1246,6 +1324,9 @@ def _with_linked_lists(
             chain.append(key)
             own = [controls[index] for index in by_name.get(key, ()) if records[index].linked_to is None
                    and controls[index].dropdown_values]
+            if not own:
+                own = [controls[index] for index in by_name.get(key, ()) if records[index].linked_to is None
+                       and controls[index].dropdown_read_only]
             if own:
                 first = own[0]
                 if all((other.dropdown_values, other.dropdown_read_only) == (first.dropdown_values, first.dropdown_read_only)

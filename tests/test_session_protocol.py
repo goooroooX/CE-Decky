@@ -1229,6 +1229,35 @@ def test_a_startup_plan_never_replays_the_tables_own_attach_record():
     assert [(item.record_id, item.kind) for item in actions] == [(2, "active")]
 
 
+def test_nothing_starts_the_tables_own_attach_record_for_what_is_inside_it():
+    """The cheats a table files under its attach record are switched on without it.
+
+    Expanding them put the record back that the plan had just left out, and it
+    opens a process by name: with two of that name, not the exact one attached.
+    """
+    from types import SimpleNamespace
+    from ce_decky.profiles import StartupPreference
+    from ce_decky.session_protocol import _startup_actions
+
+    inspection = SimpleNamespace(controls=[
+        _plan_control(1, ["Attach"], "script", attach_only=True),
+        _plan_control(2, ["Attach", "Enable"], "script"),
+        _plan_control(3, ["Attach", "Enable", "Ammo"], "value"),
+        _plan_control(4, ["Attach", "Gold"], "value"),
+    ])
+    planned = lambda *remembered: [
+        (item.record_id, item.kind, item.value)
+        for item in _startup_actions(list(remembered), inspection)]  # type: ignore[arg-type]
+    assert planned(StartupPreference(3, True, None)) == [(2, "active", "1"), (3, "active", "1")]
+    assert planned(StartupPreference(1, True, None), StartupPreference(4, True, None)) == [(4, "active", "1")]
+    # Left off directly under it, nothing has to run first for it to be there.
+    assert planned(StartupPreference(4, False, None)) == [(4, "active", "0")]
+
+    # Two records answering to the attach record's ID hold up nothing either.
+    inspection.controls.append(_plan_control(1, ["Elsewhere"], "value"))
+    assert planned(StartupPreference(4, True, None)) == [(4, "active", "1")]
+
+
 def _session_store(tmp_path: Path):
     """A store with one consented profile, ready to prepare sessions repeatedly."""
     source = tmp_path / "game.CT"

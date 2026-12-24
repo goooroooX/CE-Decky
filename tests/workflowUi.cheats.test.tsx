@@ -613,6 +613,60 @@ describe("Cheat selection workflow", () => {
       expect(byId.get(404)).toMatchObject({ active: null, value: "0", held_off: true });
     });
 
+  it.each([
+    ["the first to the second, turned off first", 402, 403, "off first"], ["the first to the second, turned on first", 402, 403, "on first"],
+    ["the second to the first, turned off first", 403, 402, "off first"], ["the second to the first, turned on first", 403, 402, "on first"],
+  ])("hands one flag over from %s, with no off key written over it", async (_name, from, to, order) => {
+    // Both rows are one flag. The one going off wrote `0` and then failed to
+    // read it back, because the one chosen holds the flag at `1`.
+    const script = {
+      id: 400, description: "Enable", path: ["Enable"], structure: ["Enable"], variable_type: "Auto Assembler Script",
+      kind: "script", group_header: false, has_assembler_script: true,
+      dropdown_values: [], dropdown_read_only: false, switch_on_value: null,
+    };
+    const flag = (id: number, storage: [string, number, number]) => ({
+      id, description: `Flag ${id}`, path: ["Enable", `Flag ${id}`], structure: ["Enable", `Flag ${id}`], variable_type: "4 Bytes",
+      kind: "dropdown", group_header: false, has_assembler_script: false,
+      dropdown_values: [["0", "Disabled"], ["1", "Enabled"]], dropdown_read_only: false,
+      switch_on_value: "1", declared_default: "1", switch_off_is_safe: true, storage,
+    });
+    const controls = [script, flag(402, ["bgod", 0, 31]), flag(403, ["bgod", 0, 31]), flag(404, ["bgod", 32, 63])];
+    // 404 is the bytes beside it, on as well and switched off in the same press.
+    const results = [400, 402, 403, 404].map((record_id) => ({
+      generation: 1, record_id, ok: true, active: record_id !== to, value: record_id === 400 ? null : "1", error: null }));
+    const live = liveRuntime();
+    live.status.results = results;
+    api.getRuntimeStatus.mockResolvedValue(live);
+    const after = results.map((result) => ({ ...result, active: result.record_id === to || result.record_id === 400,
+      value: result.record_id === 404 ? "0" : result.value }));
+    runtimeClient.applyRuntimeSelection.mockImplementation(async () => {
+      runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: after, unavailable: [] });
+      return { envelope: live, results: after };
+    });
+    runtimeClient.queryRuntimeControls.mockResolvedValue({ envelope: live, results });
+    runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results, unavailable: [] });
+    const onApplied = vi.fn(async (..._args: any[]) => undefined);
+    renderCheatModal({ inspection: { ...inspect, total_entries: 4, controls } as any, onApplied });
+
+    for (const id of [...(order === "off first" ? [from, to] : [to, from]), 404]) {
+      fireEvent.click(within(await screen.findByTestId(`cheat-row-${id}`)).getByTestId("toggle"));
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+
+    await waitFor(() => expect(onApplied).toHaveBeenCalled());
+    const byId = new Map(runtimeClient.applyRuntimeSelection.mock.calls.at(-1)![1].map((state: any) => [state.record_id, state]));
+    expect(byId.get(to)).toMatchObject({ active: true, switch_values: { on: "1", off: "0" } });
+    expect(byId.get(from)).toMatchObject({ active: false });
+    expect((byId.get(from) as any).switch_values).toBeUndefined();
+    expect((byId.get(from) as any).value ?? null).toBeNull();
+    // A flag of its own beside them keeps its off key.
+    expect(byId.get(404)).toMatchObject({ active: false, switch_values: { on: "1", off: "0" } });
+    const remembered = onApplied.mock.calls.at(-1)![0];
+    expect(remembered.find((item: any) => item.record_id === to)).toMatchObject({ active: true });
+    // Remembered off, and never at the key the other one holds.
+    expect(remembered.find((item: any) => item.record_id === from)?.value ?? null).toBeNull();
+  });
+
   it("starts the script that allocates a cheat filed outside it, chosen by itself", async () => {
     // Chosen alone, the cheat went on at an address nothing had allocated yet.
     const script = (id: number, structure: string[]) => ({

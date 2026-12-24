@@ -183,6 +183,49 @@ describe("Pinned live controls", () => {
     expect(byId.has(402)).toBe(false);
   });
 
+  it.each([[true, undefined], [false, { on: "1", off: "0" }]])(
+    "switches a pinned cheat off without its off key only while another record of the flag is on: %s", async (otherOn, keys) => {
+      const flag = (id: number) => ({
+        id, description: `Flag ${id}`, path: [`Flag ${id}`], structure: [`Flag ${id}`], variable_type: "4 Bytes",
+        kind: "dropdown", group_header: false, has_assembler_script: false,
+        dropdown_values: [["0", "Disabled"], ["1", "Enabled"]], dropdown_read_only: false,
+        switch_on_value: "1", declared_default: "1", switch_off_is_safe: true, storage: ["bgod", 0, 31],
+      });
+      const read = (active: boolean) => [
+        { generation: 1, record_id: 402, ok: true, active: otherOn, value: "1", error: null },
+        { generation: 1, record_id: 403, ok: true, active, value: "1", error: null },
+      ];
+      const live = liveRuntime();
+      live.status.results = read(true);
+      api.getRuntimeStatus.mockResolvedValue(live);
+      api.setRememberedCheats.mockResolvedValue({});
+      runtimeClient.queryRuntimeControls.mockResolvedValue({ envelope: live, results: read(true) });
+      runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: read(true), unavailable: [] });
+      runtimeClient.applyRuntimeSelection.mockImplementation(async () => {
+        const results = read(false);
+        runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results, unavailable: [] });
+        return { envelope: live, results };
+      });
+      const snapshot = status(true);
+      snapshot.profiles[0].pinned = [403];
+      snapshot.profiles[0].remembered = [{ record_id: 402, active: otherOn, value: "1" }, { record_id: 403, active: true, value: "1" }];
+      api.getStatus.mockResolvedValue(snapshot);
+      api.inspectTableSha.mockResolvedValue({ ...inspect, total_entries: 2, controls: [flag(402), flag(403)] });
+      renderContent();
+
+      fireEvent.click(within(await screen.findByTestId("pinned-cheat-403")).getByTestId("toggle"));
+
+      await waitFor(() => expect(api.setRememberedCheats).toHaveBeenCalled());
+      const sent = runtimeClient.applyRuntimeSelection.mock.calls.at(-1)![1];
+      expect(sent.map((state: any) => [state.record_id, state.active])).toEqual([[403, false]]);
+      expect(sent[0].switch_values).toEqual(keys);
+      // The on key it reads is the other record's, so none is remembered for it.
+      if (otherOn) {
+        expect(api.setRememberedCheats.mock.calls.at(-1)![2].find((item: any) => item.record_id === 403)).toEqual(
+          { record_id: 403, active: false, value: null });
+      }
+    });
+
   it("starts the script that allocates a pinned cheat filed outside it", async () => {
     const script = {
       id: 500, description: "Allocate", path: ["Allocate"], structure: ["Allocate"], variable_type: "Auto Assembler Script",
@@ -1114,7 +1157,8 @@ describe("Pinned live controls", () => {
     const disable = await screen.findByRole("button", { name: "Disable all" });
     fireEvent.click(disable);
 
-    await waitFor(() => expect(runtimeClient.deactivateAllActiveControls).toHaveBeenCalledWith(10, [21, 20], new Map(), new Map()));
+    await waitFor(() => expect(runtimeClient.deactivateAllActiveControls).toHaveBeenCalledWith(
+      10, [21, 20], new Map(), new Map(), { scripts: new Set([20]), behind: new Map() }));
   });
 
   it("remembers only the cheats Disable all actually switched off", async () => {
@@ -1374,6 +1418,8 @@ describe("Pinned live controls", () => {
       10, expect.any(Array),
       new Map([[26, "0"], [28, "0"], [29, "0"], [30, "0"], [31, "0"]]),
       new Map([[29, "1"], [30, "1"], [31, "1"]]),
+      // The one flag a script allocates, and no script here is known to be it.
+      { scripts: new Set([20]), behind: new Map([[29, []]]) },
     );
     const [, , remembered] = api.setRememberedCheats.mock.calls[0];
     expect(remembered.find((item: any) => item.record_id === 23)).toEqual({ record_id: 23, active: false, value: "500" });

@@ -1053,7 +1053,8 @@ export async function applyRuntimeSelection(
   // thrown so the rest of the call goes on; every other failure still ends it.
   const refusals = new Map<number, RuntimeResult>();
   // What waited for one of those to create or allocate it, and so never came.
-  const blocked = new Map<number, RuntimeDesiredState>();
+  // Kept with the refusal behind it, which is what the reader is told.
+  const blocked = new Map<number, { state: RuntimeDesiredState; refused: RuntimeDesiredState }>();
   const settle = (batch: RuntimeBatchResult) => {
     for (const result of batch.results) {
       if (result.ok) continue;
@@ -1073,9 +1074,19 @@ export async function applyRuntimeSelection(
       );
     }
   };
-  const refusedOwner = (state: RuntimeDesiredState): RuntimeDesiredState | undefined => ordered.find((other) =>
-    other !== state && refusals.has(other.record_id)
-    && (isAncestorOf(other, state) || (state.after ?? []).includes(other.record_id)));
+  // The refusal this record cannot come on past, however many scripts stand
+  // between the two: one that was itself blocked never ran either, so what
+  // waits for it would be written into memory nothing allocated.
+  const refusalBehind = (state: RuntimeDesiredState): RuntimeDesiredState | undefined => {
+    for (const other of ordered) {
+      if (other === state || other.active !== true
+        || !(isAncestorOf(other, state) || (state.after ?? []).includes(other.record_id))) continue;
+      if (refusals.has(other.record_id)) return other;
+      const behind = blocked.get(other.record_id);
+      if (behind) return behind.refused;
+    }
+    return undefined;
+  };
 
   const mutations: RuntimeCommandSpec[] = [];
   const deferredIds = new Set(deferred.map((state) => state.record_id));
@@ -1116,12 +1127,18 @@ export async function applyRuntimeSelection(
     // A record whose script went straight back off is never going to appear,
     // and one that waits for it would be written into memory nothing allocated.
     // Asked again before every attempt, since a script refused in the previous
-    // attempt is the owner of what this one is waiting for.
+    // attempt is the owner of what this one is waiting for, and until nothing
+    // more is dropped, since each one dropped can be what another waits for.
     const dropBlocked = () => {
-      for (const [recordId, state] of stillMissing) {
-        if (!refusedOwner(state)) continue;
-        blocked.set(recordId, state);
-        stillMissing.delete(recordId);
+      for (let dropped = true; dropped;) {
+        dropped = false;
+        for (const [recordId, state] of stillMissing) {
+          const refused = refusalBehind(state);
+          if (!refused) continue;
+          blocked.set(recordId, { state, refused });
+          stillMissing.delete(recordId);
+          dropped = true;
+        }
       }
     };
     // A script that waits here itself goes first, and what waits for it is
@@ -1277,19 +1294,22 @@ export async function applyRuntimeSelection(
     }),
     // Only what was asked to come on: a flag CE Decky would have written down
     // under a refused script, or a setting for one, is nobody's cheat.
-    ...[...blocked.values()].filter((desired) => desired.active === true).map((desired) => {
-      const owner = refusedOwner(desired);
-      return {
-        record_id: desired.record_id,
-        label: desired.label ?? `MemoryRecord ${desired.record_id}`,
-        reason: `It needs \u201c${owner?.label ?? `MemoryRecord ${owner?.record_id}`}\u201d, which did not switch on.`,
-      };
-    }),
+    ...[...blocked.values()].filter(({ state }) => state.active === true).map(({ state, refused: needed }) => ({
+      record_id: state.record_id,
+      label: state.label ?? `MemoryRecord ${state.record_id}`,
+      reason: `It needs \u201c${needed.label ?? `MemoryRecord ${needed.record_id}`}\u201d, which did not switch on.`,
+    })),
   ];
   return {
     envelope: verified.envelope ?? lastEnvelope, results: verified.results, compatibilityConfirmed, compatibilityMayHaveChanged,
     ...(refused.length > 0 ? { refused } : {}),
   };
+}
+
+/** Every script of a table, and for each switch standing in a script's memory the ones that have to run for it to be there. */
+export interface ScriptMemory {
+  scripts: ReadonlySet<number>;
+  behind: ReadonlyMap<number, readonly number[]>;
 }
 
 /**
@@ -1300,12 +1320,21 @@ export async function applyRuntimeSelection(
  * `0:Disabled/1:Enabled` flags would report nothing active while every flag in
  * the game stayed at 1. A comment inside the parameter list would land in the
  * committed bundle as trailing whitespace, which is why this is here.
+ *
+ * `memory` says which of those records stand in memory a script of the table
+ * allocates, and which scripts have to be running for that memory to be there.
+ * Such a flag is put back between the other records going off and the scripts
+ * going off, while its address is still its own: after its script the record
+ * can answer with nothing, or with what is left in memory given back to the
+ * game, and a write there either fails for nothing or lands on it. Where one of
+ * those scripts is not running there is nothing to put back at all.
  */
 export async function deactivateAllActiveControls(
   appId: number,
   recordIds: readonly number[],
   offValues: ReadonlyMap<number, string> = new Map(),
   onValues: ReadonlyMap<number, string> = new Map(),
+  memory: ScriptMemory = { scripts: new Set(), behind: new Map() },
 ): Promise<DeactivateAllResult> {
   const unique = [...new Set(recordIds)];
   if (unique.length > MAX_LIVE_CONTROLS) {
@@ -1369,23 +1398,41 @@ export async function deactivateAllActiveControls(
     const on = onValues.get(result.record_id);
     return offValues.has(result.record_id) && on !== undefined && holdsWritten(result.value, on);
   };
-  const staleOff = queried.results.flatMap((result) => holdsOnKey(result) ? [result.record_id as number] : []);
-  if (activeIds.length === 0 && staleOff.length === 0) {
+  const running = new Set(activeIds);
+  // Whether this flag's memory is a script's, and whether that script holds it now.
+  const allocated = (recordId: number): boolean => memory.behind.has(recordId);
+  const anyScriptRuns = activeIds.some((recordId) => memory.scripts.has(recordId));
+  const addressIsLive = (recordId: number): boolean => {
+    const behind = memory.behind.get(recordId) ?? [];
+    // Two scripts of one name, or a declaration nothing here attributes: which
+    // script holds it is not known, and with none running at all none does.
+    return behind.length > 0 ? behind.every((scriptId) => running.has(scriptId)) : anyScriptRuns;
+  };
+  const holdingOn = queried.results.flatMap((result) => holdsOnKey(result) ? [result.record_id as number] : []);
+  const staleAllocated = holdingOn.filter((recordId) => allocated(recordId) && addressIsLive(recordId));
+  const staleOff = holdingOn.filter((recordId) => !allocated(recordId));
+  const correctedIds: number[] = [];
+  // Said once everything is off: what one flag refused is no reason to leave
+  // the scripts running.
+  let notPutBack: RuntimeOperationError | null = null;
+  if (activeIds.length === 0 && staleOff.length === 0 && staleAllocated.length === 0) {
     return { queried: unique.length, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], envelope: queried.envelope };
   }
 
   let verified: Awaited<ReturnType<typeof runForRecordChunks>> = queried;
-  if (activeIds.length > 0) {
-    let deactivatedBeforeFailure = 0;
+  let deactivatedBeforeFailure = 0;
+  const release = async (recordIds: readonly number[]): Promise<RuntimeResult[]> => {
+    if (recordIds.length === 0) return [];
+    const before = deactivatedBeforeFailure;
     try {
-      await runForRecordChunks(
+      const released = await runForRecordChunks(
         appId,
-        activeIds,
+        recordIds,
         (recordId) => ({ kind: "set_active", record_id: recordId, value: "0" }),
         (results, completedBefore, envelope) => {
           const failures = results.filter((result) => !result.ok || result.active !== false);
           const successful = results.length - failures.length;
-          deactivatedBeforeFailure = completedBefore + successful;
+          deactivatedBeforeFailure = before + completedBefore + successful;
           if (failures.length === 0) return;
           const first = failures[0];
           throw new RuntimeOperationError(
@@ -1395,6 +1442,7 @@ export async function deactivateAllActiveControls(
         },
         queried.envelope,
       );
+      return released.results;
     } catch (cause) {
       if (cause instanceof RuntimeOperationError) {
         const prefix = deactivatedBeforeFailure > 0 && !cause.message.startsWith("Bulk deactivation incomplete:")
@@ -1404,7 +1452,34 @@ export async function deactivateAllActiveControls(
       }
       throw cause;
     }
+  };
+  const released = await release(activeIds.filter((recordId) => !memory.scripts.has(recordId)));
+  // Each flag a script allocates, while that script still runs. One that reads
+  // nothing has no address, so there is nothing there to put back.
+  const puttingBack = [
+    ...released.flatMap((result) => result.record_id !== null && allocated(result.record_id) && addressIsLive(result.record_id)
+      && offValues.has(result.record_id) && !readsNothing(result) ? [result.record_id] : []),
+    ...staleAllocated,
+  ];
+  if (puttingBack.length > 0) {
+    await runForRecordChunks(
+      appId,
+      puttingBack,
+      (recordId) => ({ kind: "set_value", record_id: recordId, value: offValues.get(recordId)! }),
+      (results, _completedBefore, batchEnvelope) => {
+        for (const result of results) {
+          if (result.record_id === null) continue;
+          const stale = !running.has(result.record_id);
+          if (!putBack(result, onValues)) notPutBack ??= notPutBackError(result, stale, batchEnvelope);
+          else if (stale) correctedIds.push(result.record_id);
+        }
+      },
+      queried.envelope,
+    );
+  }
+  await release(activeIds.filter((recordId) => memory.scripts.has(recordId)));
 
+  if (activeIds.length > 0) {
     let verifiedBeforeFailure = 0;
     try {
       verified = await runForRecordChunks(
@@ -1449,6 +1524,7 @@ export async function deactivateAllActiveControls(
   // it, after the release rather than before it, so the value the game keeps is
   // the one written last. A record that ceased to exist with its own script is
   // skipped: it has no address to write to and its absence is the desired end.
+  // So is one in a script's memory, which was put back before that script went.
   let envelope = verified.envelope;
   // The freshest answer per record, not the first: a record can be read several
   // times in one verification and only the last one says whether it is still
@@ -1460,7 +1536,8 @@ export async function deactivateAllActiveControls(
   const restored = new Map<number, string>();
   for (const recordId of activeIds) {
     const value = offValues.get(recordId);
-    if (value !== undefined && latest.get(recordId)?.ok) restored.set(recordId, value);
+    const answer = latest.get(recordId);
+    if (value !== undefined && !allocated(recordId) && answer?.ok && !readsNothing(answer)) restored.set(recordId, value);
   }
   if (restored.size > 0) {
     const written = await runForRecordChunks(
@@ -1468,15 +1545,8 @@ export async function deactivateAllActiveControls(
       [...restored.keys()],
       (recordId) => ({ kind: "set_value", record_id: recordId, value: restored.get(recordId)! }),
       (results, _completedBefore, batchEnvelope) => {
-        const failed = results.find((result) => !result.ok);
-        if (!failed) return;
-        throw new RuntimeOperationError(
-          leadWithCause(
-            failed.error ?? `MemoryRecord ${failed.record_id ?? "unknown"} refused the write`,
-            "Every cheat was switched off, but one could not be put back to its off value, so that cheat may still be running in the game.",
-          ),
-          batchEnvelope,
-        );
+        const failed = results.find((result) => !putBack(result, onValues));
+        if (failed) throw notPutBackError(failed, false, batchEnvelope);
       },
       verified.envelope,
     );
@@ -1487,7 +1557,6 @@ export async function deactivateAllActiveControls(
   // its script's own disable is what put it back. Each write is then read back,
   // because a flag the game holds at its on key under a switch that says off is
   // the thing this is here to stop.
-  const correctedIds: number[] = [];
   if (staleOff.length > 0) {
     const reread = await queryRuntimeControlsPartial(appId, staleOff, envelope);
     envelope = reread.envelope;
@@ -1498,17 +1567,8 @@ export async function deactivateAllActiveControls(
         correcting,
         (recordId) => ({ kind: "set_value", record_id: recordId, value: offValues.get(recordId)! }),
         (results, _completedBefore, batchEnvelope) => {
-          // Still at its on key is the failure; another spelling of off is not.
-          const failed = results.find((result) => !result.ok
-            || (result.record_id !== null && holdsWritten(result.value, onValues.get(result.record_id)!)));
-          if (!failed) return;
-          throw new RuntimeOperationError(
-            leadWithCause(
-              failed.error ?? `MemoryRecord ${failed.record_id ?? "unknown"} read back ${describeReadBack(failed.value)}`,
-              "A cheat that was already switched off still held its on value and could not be put back to off, so it may still be running in the game.",
-            ),
-            batchEnvelope,
-          );
+          const failed = results.find((result) => !putBack(result, onValues));
+          if (failed) throw notPutBackError(failed, true, batchEnvelope);
         },
         envelope,
       );
@@ -1516,6 +1576,7 @@ export async function deactivateAllActiveControls(
       correctedIds.push(...correcting);
     }
   }
+  if (notPutBack) throw notPutBack;
   return {
     queried: unique.length,
     active: activeIds.length,
@@ -1525,6 +1586,36 @@ export async function deactivateAllActiveControls(
     correctedIds,
     envelope,
   };
+}
+
+/** Whether Cheat Engine answered that this record stands at nothing it can read. */
+function readsNothing(result: RuntimeResult): boolean {
+  return result.value?.trim() === "??";
+}
+
+/**
+ * Whether a switch was put back to off, by what it read after the write.
+ *
+ * Still at its on key is the failure, whatever the bridge acknowledged; another
+ * spelling of off is not. One with no on key to compare with, which is the
+ * game's own memory, is answered by the write alone.
+ */
+function putBack(result: RuntimeResult, onValues: ReadonlyMap<number, string>): boolean {
+  const on = result.record_id === null ? undefined : onValues.get(result.record_id);
+  return result.ok && !(on !== undefined && holdsWritten(result.value, on));
+}
+
+/** `wasOff` is a switch that was off already and still held its on key. */
+function notPutBackError(result: RuntimeResult, wasOff: boolean, envelope: RuntimeEnvelope): RuntimeOperationError {
+  return new RuntimeOperationError(
+    leadWithCause(
+      result.error ?? `MemoryRecord ${result.record_id ?? "unknown"} read back ${describeReadBack(result.value)}`,
+      wasOff
+        ? "A cheat that was already switched off still held its on value and could not be put back to off, so it may still be running in the game."
+        : "Every cheat was switched off, but one could not be put back to its off value, so that cheat may still be running in the game.",
+    ),
+    envelope,
+  );
 }
 
 /** Whether a record still reads the value written to it, in any spelling of it. */

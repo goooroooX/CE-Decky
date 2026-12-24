@@ -11,9 +11,11 @@ import pytest
 from ce_decky import session_protocol
 from ce_decky.ct_flags import two_valued_flags
 from ce_decky.ct_hooks import bytes_held, flags_safe_to_switch_off
-from ce_decky.ct_inspector import inspect_table
+from ce_decky.ct_inspector import MAX_DROPDOWN_BYTES, inspect_table
 from ce_decky.profiles import ConfiguredValue, GameProfile, StartupPreference
-from ce_decky.session_protocol import effective_startup_plan, script_switch_ids, startup_left_on, switch_off_values
+from ce_decky.session_protocol import (
+    effective_startup_plan, outside_read_only_list, script_switch_ids, startup_left_on, switch_off_values,
+)
 
 ON_OFF = "<DropDownList>0:Disabled\n1:Enabled</DropDownList>"
 
@@ -414,6 +416,7 @@ label(_Hook)
 label(_Exit)
 label(_Back)
 label(iEnable)
+registersymbol(iEnable)
 code:
 _Hook:
 cmp dword ptr [iEnable],0
@@ -605,7 +608,7 @@ def test_two_hooks_that_disagree_prove_neither_side(tmp_path: Path):
 
 def _narrow(data: str) -> str:
     return (
-        "[ENABLE]\nalloc(bFlag,16)\nhook:\ncmp byte ptr [bFlag],1\njne out\nmov [rcx],5\nout:\nmov [rcx+8],edx\njmp hookRet\n"
+        "[ENABLE]\nalloc(bFlag,16)\nregistersymbol(bFlag)\nhook:\ncmp byte ptr [bFlag],1\njne out\nmov [rcx],5\nout:\nmov [rcx+8],edx\njmp hookRet\n"
         f"bFlag:\n{data}\ndb 7\n[DISABLE]")
 
 
@@ -666,7 +669,7 @@ def test_only_the_flags_own_bytes_count_as_its_place(tmp_path: Path, compared: s
 
 def test_a_flag_compared_in_another_script_is_as_wide_as_it_is_there(tmp_path: Path):
     declares = "[ENABLE]\nalloc(bFlag,16)\nregistersymbol(bFlag)\nbFlag:\ndd 00000101\n[DISABLE]"
-    hook = _narrow("db 1").replace("alloc(bFlag,16)\n", "").replace("bFlag:\ndb 1\ndb 7\n", "")
+    hook = _narrow("db 1").replace("alloc(bFlag,16)\nregistersymbol(bFlag)\n", "").replace("bFlag:\ndb 1\ndb 7\n", "")
     assert bytes_held([declares]) == {"bflag": 4} and bytes_held([declares, hook]) == {"bflag": 1}
 
 
@@ -926,3 +929,119 @@ def test_a_typed_value_that_is_never_written_does_not_stop_a_default_being_held_
     beside = _inspect(tmp_path, _script(1, script), _entry(2, "Cheat (1 = On, 0 = Off)", address="bFlag"))
     for typed in ("0", "1"):
         assert _plan(beside, [running], [ConfiguredValue(2, typed)]) == [(2, "value", "0")]
+
+
+# Whose memory a record outside a script stands in, which is what starts one.
+
+def _owner(tmp_path: Path, script: str, address: str, *more: str):
+    inspection = _inspect(tmp_path, _entry(2, "Cheat", address=address, more=ON_OFF), _script(1, script), *more)
+    return next(one for one in inspection.controls if one.id == 2).owner_script_id
+
+
+@pytest.mark.parametrize("script", [
+    "[ENABLE]\n{ Game : game.exe\n  Author : someone }\nalloc(code,64)\n[DISABLE]",
+    "Game : game.exe\nVersion: 1\n[ENABLE]\nalloc(code,64)\nregistersymbol(game)\n[DISABLE]",
+], ids=["comment", "bare header"])
+@pytest.mark.parametrize("address", ["game.exe+10", '"game.exe"+10', '"my game.exe"+10', "[game.exe+10]+4"])
+def test_a_script_that_names_the_game_owns_none_of_its_memory(tmp_path: Path, script: str, address: str):
+    """`Game : game.exe` reads like a label, and the word in `game.exe+10` like its use."""
+    assert _owner(tmp_path, script, address) is None
+    inspection = _inspect(tmp_path, _entry(2, "Cheat", address=address, more=ON_OFF), _script(1, script))
+    # The game's memory, so a stop writes its off key without any script's say.
+    assert switch_off_values(inspection) == ((2, "0"),)
+    assert _steps(inspection, [StartupPreference(2, True, "1")]) == [(2, "value", "1"), (2, "active", "1")]
+
+
+@pytest.mark.parametrize("script", [
+    "[ENABLE]\nnop\n[DISABLE]\nregistersymbol(bFlag)\nbFlag:\ndd 0",
+    "[ENABLE]\n// registersymbol(bFlag)\nbFlag:\ndd 1\n[DISABLE]",
+    "[ENABLE]\nregistersymbol(bFlag)\n// bFlag:\n{ alloc(bFlag,4) }\n[DISABLE]",
+    "[ENABLE]\nalloc(bFlag,4)\nbFlag:\ndd 1\n[DISABLE]",
+    "[ENABLE]\naobscanmodule(bFlag,game.exe,8B 01)\nregistersymbol(bFlag)\nbFlag:\ndb 90 90\n[DISABLE]",
+    "[ENABLE]\ndefine(bFlag,game.exe+10)\nregistersymbol(bFlag)\nbFlag:\ndd 1\n[DISABLE]",
+    "[ENABLE]\n{$lua}\nlocal text = [[\nregistersymbol(bFlag)\nbFlag:\ndd 1\n]]\n{$asm}\n[DISABLE]",
+    "[ENABLE]\n{$luacode hp=RAX}\nregistersymbol(bFlag)\nbFlag:\n{$asm}\nnop\n[DISABLE]",
+], ids=["switched off", "commented registration", "commented definition", "kept to itself", "scanned for", "defined as an address",
+        "text of a Lua block", "Lua called with registers"])
+def test_a_name_a_script_does_not_give_an_address_starts_no_script(tmp_path: Path, script: str):
+    assert _owner(tmp_path, script, "bFlag") is None
+
+
+@pytest.mark.parametrize("script", [
+    "[ENABLE]\nalloc(bFlag,16)\nregistersymbol(bFlag)\nbFlag:\ndd 1\n[DISABLE]\ndealloc(bFlag)",
+    "[ENABLE]\nalloc(code,64)\nlabel(bFlag)\nregistersymbol(code bFlag)\ncode:\nnop\nbFlag:\ndd 1\n[DISABLE]",
+    "[enable]\nglobalalloc(BFLAG,16)\n[disable]",
+], ids=["allocated", "labelled", "global"])
+def test_a_registered_symbol_and_an_offset_from_it_are_its_scripts(tmp_path: Path, script: str):
+    for address in ("bFlag", "bflag", '"bFlag"', "bFlag+8", "bFlag + 0x8", "bFlag-4", "bFlag+8+4"):
+        assert _owner(tmp_path, script, address) == 1, address
+    # What is read through it is the game's, and so is anything not counted from it alone.
+    for address in ("[bFlag]+8", "bFlag*4", "bFlag+other", "bFlagged"):
+        assert _owner(tmp_path, script, address) is None, address
+    assert _owner(tmp_path, script, "bFlag", _script(3, script)) is None
+
+
+def test_what_a_stop_leaves_out_is_still_read_the_wide_way(tmp_path: Path):
+    """Not knowing the owner is no proof the address is the game's."""
+    script = "[ENABLE]\nalloc(bFlag,4)\nbFlag:\ndd 1\n[DISABLE]"
+    inspection = _inspect(tmp_path, _entry(2, "Cheat", address="bFlag", more=ON_OFF), _script(1, script))
+    control = next(one for one in inspection.controls if one.id == 2)
+    assert (control.script_owned, control.owner_script_id, control.switch_off_is_safe) == (True, None, False)
+    assert switch_off_values(inspection) == ()
+
+
+def test_a_value_waits_for_every_script_its_record_stands_on(tmp_path: Path):
+    """A number typed for a record inside one script whose memory another allocates."""
+    amount = _entry(2, "Amount", address="bFlag")
+    allocator = "[ENABLE]\nalloc(bFlag,4)\nregistersymbol(bFlag)\nbFlag:\ndd 0\n[DISABLE]"
+    inspection = _inspect(tmp_path, _script(8, "[ENABLE]\nnop\n[DISABLE]", amount), _script(1, allocator))
+    typed = [ConfiguredValue(2, "50")]
+    outer, owner = StartupPreference(8, True, None), StartupPreference(1, True, None)
+    assert _plan(inspection, [outer], typed) == [] and _plan(inspection, [owner], typed) == []
+    # And nothing is started for the sake of the number.
+    assert _steps(inspection, [outer], typed) == [(8, "active", "1")]
+    both = _steps(inspection, [outer, owner], typed)
+    assert both[-1] == (2, "value", "50") and sorted(both[:-1]) == [(1, "active", "1"), (8, "active", "1")]
+    # An off key remembered for a flag there is written under the same rule.
+    flag = _inspect(tmp_path, _script(8, "[ENABLE]\nnop\n[DISABLE]", _entry(2, "Cheat", address="bFlag", more=ON_OFF)), _script(1, allocator))
+    off = StartupPreference(2, False, "0")
+    assert (2, "value", "0") not in _steps(flag, [outer, off])
+    assert _steps(flag, [outer, owner, off]).count((2, "value", "0")) == 1
+
+
+EMPTY_LISTS = {
+    "empty": '<DropDownList ReadOnly="1"></DropDownList>',
+    "caption only": '<DropDownList ReadOnly="1" DescriptionOnly="1" DisplayValueAsItem="1">*:Anything else</DropDownList>',
+    "oversized": f'<DropDownList ReadOnly="1">1:{"x" * MAX_DROPDOWN_BYTES}</DropDownList>',
+}
+
+
+@pytest.mark.parametrize("source", list(EMPTY_LISTS))
+@pytest.mark.parametrize("chained", [False, True])
+def test_a_borrowed_read_only_list_with_nothing_in_it_still_takes_nothing(tmp_path: Path, source: str, chained: bool):
+    """The borrower had stayed an ordinary field, and wrote whatever was typed into it."""
+    entries = [_entry(9, "List", more=EMPTY_LISTS[source])]
+    if chained:
+        entries.append(_link(8, "Middle", "List"))
+    own = "<DropDownList>1:Mine\n2:Also mine</DropDownList>"
+    entries += [_link(2, "Borrower", "Middle" if chained else "List"), _link(3, "With a list", "Middle" if chained else "List", own)]
+    inspection = _inspect(tmp_path, *entries)
+    by_id = {one.id: one for one in inspection.controls}
+    assert by_id[9].dropdown_read_only and by_id[9].dropdown_values == ()
+    for record_id in (2, 3):
+        control = by_id[record_id]
+        assert (control.kind, control.dropdown_values, control.dropdown_read_only) == ("dropdown", (), True)
+        assert outside_read_only_list(control, "1")
+    # A number typed while it was a field is not written, on or off.
+    assert _plan(inspection, [StartupPreference(2, True, "7")], [ConfiguredValue(2, "7")]) == [(2, "active", "1")]
+
+
+def test_a_link_to_nothing_leaves_the_record_what_it_was(tmp_path: Path):
+    own = "<DropDownList>1:Mine\n2:Also mine</DropDownList>"
+    plain, listed = _link(2, "Borrower", "Nowhere"), _link(3, "With a list", "Nowhere", own)
+    by_id = {one.id: one for one in _inspect(tmp_path, plain, listed, _entry(9, "Bare")).controls}
+    assert (by_id[2].kind, by_id[2].dropdown_read_only) == ("value", False)
+    assert by_id[3].dropdown_values == (("1", "Mine"), ("2", "Also mine")) and not by_id[3].dropdown_read_only
+    # An empty list anybody may type into restricts nothing.
+    by_id = {one.id: one for one in _inspect(tmp_path, _entry(9, "List", more="<DropDownList></DropDownList>"), _link(2, "Borrower", "List")).controls}
+    assert (by_id[2].kind, by_id[2].dropdown_read_only) == ("value", False)

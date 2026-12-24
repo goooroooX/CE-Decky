@@ -1501,6 +1501,70 @@ describe("Disable all and switches already off", () => {
 
     await expect(deactivateAllActiveControls(10, [1], new Map([[1, "0"]]), new Map([[1, "1"]]))).rejects.toThrow(/could not be put back to off/);
   });
+
+  describe("a flag in memory a script allocates", () => {
+    // 9 allocates the memory of 1, which the table files beside it.
+    const memory = { scripts: new Set([9]), behind: new Map([[1, [9]]]) };
+    const [off, on] = [new Map([[1, "0"], [2, "0"]]), new Map([[1, "1"], [2, "1"]])];
+    const held = (active: boolean, value: string, script = true) => new Map<number, Held>([
+      [1, { active, value, exists: true }], [2, { active: true, value: "1", exists: true }], [9, { active: script, value: "", exists: true }],
+    ]);
+
+    it("is put back while that script still runs, whatever the record reads afterwards", async () => {
+      for (const afterwards of ["??", "1", "gone"]) {
+        for (const active of [true, false]) {
+          api.writeRuntimeCommands.mockReset();
+          const state = held(active, "1");
+          const sent = fakeBridge(state, (recordId, nowActive) => {
+            if (recordId !== 9 || nowActive) return;
+            // What the script gave back holds nothing, or whatever comes next.
+            expect(state.get(1)!.value).toBe("0");
+            if (afterwards === "gone") state.get(1)!.exists = false;
+            else state.get(1)!.value = afterwards;
+          });
+
+          const result = await deactivateAllActiveControls(10, [1, 2, 9], off, on, memory);
+
+          expect(sent(), `${afterwards} ${active}`).toEqual([
+            ...(active ? [["set_active", 1, "0"]] : []), ["set_active", 2, "0"], ["set_value", 1, "0"], ["set_active", 9, "0"],
+            ["set_value", 2, "0"],
+          ]);
+          expect(result.correctedIds).toEqual(active ? [] : [1]);
+          expect(result.deactivatedIds).toEqual(active ? [1, 2, 9] : [2, 9]);
+        }
+      }
+    });
+
+    it("is not written where its script is not running, or nothing says one is", async () => {
+      for (const [state, behind] of [
+        [held(true, "1", false), memory.behind], [held(false, "1", false), memory.behind], [held(false, "1", false), new Map([[1, []]])],
+        // Its script runs and it stands at nothing all the same.
+        [held(true, "??"), memory.behind],
+      ] as const) {
+        api.writeRuntimeCommands.mockReset();
+        const sent = fakeBridge(state);
+
+        await deactivateAllActiveControls(10, [1, 2, 9], off, on, { ...memory, behind });
+
+        expect(sent().filter(([kind, recordId]) => kind === "set_value" && recordId === 1)).toEqual([]);
+        expect(state.get(1)!.active).toBe(false);
+        expect(state.get(2)!.value).toBe("0");
+      }
+    });
+
+    it("switches the rest off before it says one could not be put back", async () => {
+      for (const active of [true, false]) {
+        api.writeRuntimeCommands.mockReset();
+        const state = held(active, "1");
+        fakeBridge(state, undefined, new Set([1]));
+
+        await expect(deactivateAllActiveControls(10, [1, 2, 9], off, on, memory)).rejects.toThrow(/could not be put back to/);
+
+        expect([...state.values()].map((record) => record.active)).toEqual([false, false, false]);
+        expect(state.get(2)!.value).toBe("0");
+      }
+    });
+  });
 });
 
 describe("ambiguous runtime outcomes", () => {
@@ -1896,6 +1960,36 @@ describe("one refused cheat among several", () => {
       .filter((command: any) => command.kind === "set_value").map((command: any) => command.record_id);
     expect(written).not.toContain(20);
   });
+
+  it.each([["allocator first", false], ["allocator last", true]])(
+    "leaves alone what stands behind a script that was itself waiting for the refused one, %s", async (_name, reversed) => {
+      // 10 refuses, so 11 never appears and never runs; 12 is filed outside
+      // both, is always readable, and stands in memory 11 would have allocated.
+      const active = bridge([1, 10, 11, 12, 13], [10], { 11: 10 });
+      const chosen = [
+        { record_id: 1, active: true, value: null, label: "Health", structure: ["Health"] },
+        { record_id: 10, active: true, value: null, label: "Setup", structure: ["Setup"] },
+        { record_id: 11, active: true, value: null, label: "Allocate", structure: ["Setup", "Allocate"] },
+        { record_id: 12, active: true, value: "1", label: "God mode", structure: ["God mode"], after: [11] },
+        { record_id: 13, active: null, value: "0", label: "Beside it", structure: ["Beside it"], after: [11, 12] },
+      ];
+
+      const outcome = await applyRuntimeSelection(10, reversed ? [...chosen].reverse() : chosen);
+
+      const touched = api.writeRuntimeCommands.mock.calls.flatMap((call: any[]) => call[1])
+        .filter((command: any) => command.kind !== "query").map((command: any) => command.record_id);
+      expect([...touched].sort((a: number, b: number) => a - b)).toEqual([1, 10]);
+      expect(active.get(1)).toBe(true);
+      // Each names the script that refused, not the one between.
+      expect(outcome.refused).toHaveLength(3);
+      expect(outcome.refused).toEqual(expect.arrayContaining([
+        { record_id: 10, label: "Setup", reason: "Cheat Engine ran it and it went straight back off." },
+        { record_id: 11, label: "Allocate", reason: "It needs “Setup”, which did not switch on." },
+        { record_id: 12, label: "God mode", reason: "It needs “Setup”, which did not switch on." },
+      ]));
+      // And only what came on proves the table.
+      expect(api.confirmTableWorking.mock.calls).toEqual([[10, "b".repeat(64), "session", 1]]);
+    });
 
   it("still puts the question about the table when only scripts for the refused cheat came on", async () => {
     bridge([10, 11], [11]);

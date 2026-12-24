@@ -25,6 +25,8 @@ FLAG_TABLE = """<?xml version="1.0" encoding="utf-8"?>
     <CheatEntry>
       <ID>1</ID><Description>Enable</Description><VariableType>Auto Assembler Script</VariableType>
       <AssemblerScript>[ENABLE]
+registersymbol(bEnableGodMode)
+registersymbol(bEnableOneHitKill)
 lblGodMode:
 cmp dword ptr [bEnableGodMode],1
 jne short lblGodModeSkip
@@ -577,6 +579,9 @@ SIBLING_FLAG_TABLE = """<?xml version="1.0" encoding="utf-8"?>
     <CheatEntry>
       <ID>1</ID><Description>Enable</Description><VariableType>Auto Assembler Script</VariableType>
       <AssemblerScript>[ENABLE]
+registersymbol(bEnableSafe)
+registersymbol(bEnableUnsafe)
+registersymbol(bShared)
 lblSafe:
 cmp dword ptr [bEnableSafe],1
 jne short lblSafeSkip
@@ -618,6 +623,7 @@ bShared:
     <CheatEntry>
       <ID>5</ID><Description>Other</Description><VariableType>Auto Assembler Script</VariableType>
       <AssemblerScript>[ENABLE]
+registersymbol(bShared)
 bShared:
   dd 1</AssemblerScript>
     </CheatEntry>

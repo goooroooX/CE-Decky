@@ -849,6 +849,19 @@ function sameRecordPlace(left: readonly string[], right: readonly string[]): boo
   return left.length === right.length && left.every((token, index) => right[index] === token);
 }
 
+/**
+ * Whether switching this record on is what the records inside it wait for.
+ *
+ * Only a script creates what is inside it, and one that only attaches Cheat
+ * Engine to the game creates nothing: it opens a process by name, which can be
+ * another than the exact one CE Decky attached to. So no press starts one for
+ * a cheat inside it, and nothing there waits for it. Pressed by itself it is
+ * the user's, as it always was.
+ */
+function createsRecords(control: TableControl): boolean {
+  return control.kind === "script" && control.attach_only !== true;
+}
+
 function hasUnaddressableEnclosingScript(
   control: TableControl,
   controls: readonly TableControl[],
@@ -865,7 +878,8 @@ function hasUnaddressableEnclosingScript(
     );
     // Only a script is a dependency: a value with records under it creates
     // none of them, so its being unaddressable leaves them reachable.
-    if (ancestor && ancestor.id !== null && ancestor.kind === "script" && ambiguous.has(ancestor.id)) return true;
+    // Nor is one that only attaches Cheat Engine, which nothing here starts.
+    if (ancestor && ancestor.id !== null && createsRecords(ancestor) && ambiguous.has(ancestor.id)) return true;
   }
   // The script that allocates its address is another matter where two records
   // answer to that script's ID: it cannot be switched on, and the record is
@@ -2121,7 +2135,7 @@ function materializes(
 ): boolean {
   return !running || controls.every((candidate) =>
     candidate.id === null
-    || candidate.kind !== "script"
+    || !createsRecords(candidate)
     || !encloses(candidate.structure, control.structure)
     || running.get(candidate.id) === true);
 }
@@ -3089,8 +3103,9 @@ export function activeCheatsUnder(
   activeById: ReadonlyMap<number, boolean | null>,
 ): { control: TableControl & { id: number }; keepsOnKey: boolean }[] {
   // A value with records under it creates none of them, so switching it off
-  // leaves them where they are: they are cheats of their own.
-  if (script.kind !== "script") return [];
+  // leaves them where they are: they are cheats of their own. So does a script
+  // that only attaches Cheat Engine.
+  if (!createsRecords(script)) return [];
   const scripts = scriptsById(controls);
   return controls.flatMap((control) => {
     if (control.id === null || activeById.get(control.id) !== true) return [];
@@ -3105,15 +3120,16 @@ export function activeCheatsUnder(
 /** Whether a script encloses this record, which is what can destroy it. */
 export function sitsInsideScript(control: TableControl, controls: readonly TableControl[]): boolean {
   return controls.some((candidate) =>
-    candidate.id !== null && candidate.kind === "script" && encloses(candidate.structure, control.structure));
+    candidate.id !== null && createsRecords(candidate) && encloses(candidate.structure, control.structure));
 }
 
 /**
  * The scripts this record sits inside, outermost first, found exactly as the
  * startup plan finds them (`_enclosing_script_ids` in `session_protocol.py`):
  * the first record at each place above it, groups skipped, counted only when
- * it is a script. The live screens and Auto-load decide whether a value is a
- * script's setting from this one answer, so they cannot disagree about it.
+ * it is a script that creates what is inside it. The live screens and
+ * Auto-load decide whether a value is a script's setting from this one answer,
+ * so they cannot disagree about it.
  */
 export function enclosingScripts(control: TableControl, controls: readonly TableControl[]): TableControl[] {
   const found: TableControl[] = [];
@@ -3121,16 +3137,54 @@ export function enclosingScripts(control: TableControl, controls: readonly Table
     const prefix = control.structure.slice(0, depth);
     const candidate = controls.find((other) => other.id !== null && other.id !== control.id
       && other.kind !== "group" && !other.group_header && sameRecordPlace(other.structure, prefix));
-    if (candidate?.kind === "script") found.push(candidate);
+    if (candidate && createsRecords(candidate)) found.push(candidate);
   }
   return found;
+}
+
+/**
+ * The IDs of every script that has to be running for this record to stand at an
+ * address: the ones around it, and the one that allocates its address with the
+ * ones around that, wherever the table files it.
+ *
+ * What a value written to a record that stays off waits for
+ * (`_scripts_behind_a_setting`): under the scripts around it alone the record
+ * is there and stands at nothing, or at what its script's last run left. An
+ * owner that is not among `controls` is still named, because it cannot be
+ * switched on by ID and so is never known to be running.
+ */
+export function scriptsBehind(control: TableControl, controls: readonly TableControl[]): number[] {
+  const around = enclosingScripts(control, controls).map((script) => script.id!);
+  const ownerId = control.owner_script_id ?? null;
+  if (ownerId === null || ownerId === control.id || around.includes(ownerId)) return around;
+  const owner = controls.find((candidate) => candidate.id === ownerId);
+  return [...new Set([...around, ...(owner ? enclosingScripts(owner, controls).map((script) => script.id!) : []), ownerId])];
+}
+
+/**
+ * Whether another record that is on once the press is done holds some of the
+ * same memory this one does.
+ *
+ * A table lists one flag twice. Switched off at the first and on at the second
+ * the flag is on, so the first is only released: its off key would be written
+ * over the cheat just chosen, and could not be read back while that one holds
+ * it. Auto-load leaves out the same write (`_without_writes_under_what_is_on`).
+ */
+export function heldByAnother(
+  control: TableControl,
+  controls: readonly TableControl[],
+  activeById: ReadonlyMap<number, boolean | null>,
+): boolean {
+  return control.storage != null && controls.some((other) => other.id !== null && other.id !== control.id
+    && activeById.get(other.id) === true && sharesStorage(control, other));
 }
 
 /**
  * Whether a value typed for this record is a setting its running scripts read.
  *
  * True only inside at least one script, every one of which is on in
- * `activeById`. That is where Auto-load writes a typed value for a record it
+ * `activeById`, and with them the one that allocates its address where the
+ * table files that elsewhere. That is where Auto-load writes a typed value for a record it
  * leaves off, once and unfrozen, and where a live session does the same: the
  * script reads it whether or not the record itself is frozen. A record no
  * script encloses is a cheat of its own, and its value waits for it to be
@@ -3149,8 +3203,8 @@ function everyScriptAroundRuns(
   controls: readonly TableControl[],
   activeById: ReadonlyMap<number, boolean | null>,
 ): boolean {
-  const scripts = enclosingScripts(control, controls);
-  return scripts.length > 0 && scripts.every((script) => activeById.get(script.id!) === true);
+  return enclosingScripts(control, controls).length > 0
+    && scriptsBehind(control, controls).every((scriptId) => activeById.get(scriptId) === true);
 }
 
 /**
@@ -3179,15 +3233,17 @@ export function settingsForStartedScripts(
     const value = configured.get(control.id);
     if (value == null || displayableControlValue(declaredValue(control, value)) === null
       || !(controlNeedsValueInput(control) && soleListedValue(control) === null || stillTyped.has(control.id))) return [];
-    const scripts = enclosingScripts(control, controls);
-    if (!scripts.some((script) => startedIds.has(script.id!))) return [];
+    // Whichever of them starts last is the press that writes it: a script the
+    // record sits inside, or the one that allocates its address.
+    const scripts = scriptsBehind(control, controls);
+    if (!scripts.some((scriptId) => startedIds.has(scriptId))) return [];
     if (!everyScriptAroundRuns(control, controls, activeById)) return [];
     return [{
       control: control as TableControl & { id: number },
       value,
       // The scripts that were running before the press, which have to be
       // running still when the value is written.
-      running: scripts.flatMap((script) => startedIds.has(script.id!) ? [] : [script.id!]),
+      running: scripts.filter((scriptId) => !startedIds.has(scriptId)),
     }];
   });
 }
@@ -3320,10 +3376,11 @@ export function unusedActiveScripts(
   }
   // A script proved inert by itself is never residue: it changes nothing in
   // the game, and releasing it is what took **Current** away from every value
-  // inside it the moment the last cheat there went off.
+  // inside it the moment the last cheat there went off. Nor is one that only
+  // attaches Cheat Engine, which no cheat ever started.
   const scripts = controls
     .filter((control): control is TableControl & { id: number } =>
-      control.id !== null && control.kind === "script" && control.inert_alone !== true)
+      control.id !== null && createsRecords(control) && control.inert_alone !== true)
     .filter((script) => offOwners.has(script.id) || offPlaces.some((place) => encloses(script.structure, place)))
     .sort((left, right) => right.structure.length - left.structure.length);
   const active = new Map(activeById);
@@ -3405,7 +3462,7 @@ function inactiveScriptsAround(
     // Only a script: it creates what is inside it. A value with records under
     // it creates none of them, and switching it on would freeze it for a cheat
     // that never needed it.
-    if (ancestor && ancestor.id !== null && ancestor.kind === "script" && activeById.get(ancestor.id) === false) {
+    if (ancestor && ancestor.id !== null && createsRecords(ancestor) && activeById.get(ancestor.id) === false) {
       chain.push(ancestor);
     }
   }

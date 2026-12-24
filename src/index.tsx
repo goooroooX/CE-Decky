@@ -90,7 +90,7 @@ import { canAutoImportLocalMember, forgetAllRejectedArtifacts } from "./tableImp
 import { isDeckyFilePickerCancellation } from "./deckyFilePicker";
 import { DIFFERENT_BUILD_EXPLANATION, type RefusedActivation, EVERY_PATTERN_FOUND, NO_PATTERNS_SCANNED, MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControlsPartial, sendRuntimeCommandAndWait } from "./runtimeClient";
 import { aggregateTableHolders, tableHolderIds, tableOwnerNames } from "./tableHolders";
-import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, scriptsToWaitFor, scriptToGoOffBefore, sameWrittenValue, soleListedValue, switchDisagreement, switchesStillTyped, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
+import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, scriptsBehind, scriptsToWaitFor, scriptToGoOffBefore, heldByAnother, sameWrittenValue, soleListedValue, switchDisagreement, switchesStillTyped, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
 import { HomePanel } from "./components/HomePanel";
 import { PLUGIN_DIALOG_CLASS, focusFirstEnabled } from "./components/PanelDensity";
 import { showActionFailure, showCheatsNotSwitchedOn } from "./modals/ActionFailureModal";
@@ -3420,6 +3420,10 @@ function Content() {
       const after = scriptsToWaitFor(waiting, controls, startedHere);
       return after.length > 0 ? { after } : {};
     };
+    // One flag listed twice, off at this record and on at another: this one is
+    // only released, and what it reads then is the other's on key.
+    const releasedOnly = new Set((active ? [] : [control, ...under.map(({ control: child }) => child)])
+      .flatMap((off) => off.id !== null && heldByAnother(off, controls, projected) ? [off.id] : []));
     const desired = active
       ? [
           ...ancestors.flatMap((ancestor) => ancestor.id === null ? [] : [{
@@ -3475,7 +3479,7 @@ function Content() {
             // panel and went on running in the game. Configure cheats has
             // carried both keys all along, and a switch may not mean two
             // different things depending on which screen it was pressed from.
-            switch_values: switchValuesFor(control),
+            switch_values: releasedOnly.has(recordId) ? undefined : switchValuesFor(control),
             structure: control.structure,
             label: controlRowLabel(control),
             ...scriptToGoOffBefore(control, controls),
@@ -3484,7 +3488,7 @@ function Content() {
             record_id: child.id,
             active: false,
             value: null,
-            switch_values: keepsOnKey ? undefined : switchValuesFor(child),
+            switch_values: keepsOnKey || releasedOnly.has(child.id) ? undefined : switchValuesFor(child),
             structure: child.structure,
             label: controlRowLabel(child),
             ...scriptToGoOffBefore(child, controls),
@@ -3542,7 +3546,7 @@ function Content() {
         for (const ancestor of ancestors) if (ancestor.id !== null) managedScripts.add(ancestor.id);
         const remembered = offWithoutSwitchKeys(
           rememberedSelection(controls, finalState.results, current.remembered, touched, new Set(active && only !== null ? [recordId] : []), managedScripts),
-          new Set(under.map(({ control: child }) => child.id)),
+          new Set([...under.map(({ control: child }) => child.id), ...releasedOnly]),
           controls,
         );
         // Cheat Engine already holds this change, so Home must show it whether
@@ -3643,7 +3647,15 @@ function Content() {
           ? switchValuesFor(control) : undefined;
         return keys ? [[control.id as number, keys.on] as const] : [];
       }));
-      const result = await deactivateAllActiveControls(game.appId, recordIds, offValues, onValues);
+      // A flag a script allocates is put back while that script still runs, and
+      // only then: afterwards its address is nobody's.
+      const allocated = new Set(currentInspection.script_switch_ids ?? []);
+      const known = new Set(recordIds);
+      const result = await deactivateAllActiveControls(game.appId, recordIds, offValues, onValues, {
+        scripts: new Set(controls.flatMap((control) => control.id !== null && control.kind === "script" ? [control.id] : [])),
+        behind: new Map(controls.flatMap((control) => control.id !== null && allocated.has(control.id)
+          ? [[control.id, scriptsBehind(control, controls).filter((scriptId) => known.has(scriptId))] as const] : [])),
+      });
       // A child destroyed by a parent this call switched off is the intended
       // outcome; the helper already accepted it and the caller must not undo
       // that by demanding the record still answer.

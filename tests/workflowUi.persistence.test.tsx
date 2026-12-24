@@ -852,6 +852,29 @@ describe("Selection and staged-change persistence", () => {
       : []);
   });
 
+  it.each([true, false])("writes a setting another script allocates only while that one runs too: %s", async (allocated) => {
+    // 21 sits inside 20 and stands in memory 22 allocates, elsewhere in the table.
+    const allocator = { ...nestedInspection.controls[0], id: 22, description: "Allocate", path: ["Allocate"], structure: ["Allocate"] };
+    const controls = [...nestedInspection.controls.map((control: any) => control.id === 21 ? { ...control, owner_script_id: 22 } : control), allocator];
+    const results = [
+      { generation: 1, record_id: 20, ok: true, active: true, value: null, error: null },
+      { generation: 1, record_id: 21, ok: true, active: false, value: "2", error: null },
+      { generation: 1, record_id: 22, ok: true, active: allocated, value: null, error: null },
+    ];
+    const onApplied = vi.fn().mockResolvedValue(undefined);
+    renderConfigured({
+      inspection: { ...nestedInspection, total_entries: 3, controls }, configuredValues: [{ record_id: 21, value: "7" }], onApplied,
+    }, results);
+    const row = await screen.findByTestId("cheat-row-21");
+    await revealDetails(within(row));
+    fireEvent.change(within(row).getByLabelText("Value"), { target: { value: "8" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(onApplied).toHaveBeenCalledOnce());
+    expect(runtimeClient.applyRuntimeSelection.mock.calls[0][1]).toEqual(allocated
+      ? [expect.objectContaining({ record_id: 21, active: null, value: "8", requires_active: [20, 22] })]
+      : []);
+  });
+
   it("gives a script switched on here the settings saved for it, without freezing them", async () => {
     const results = [
       { generation: 1, record_id: 20, ok: true, active: false, value: null, error: null },

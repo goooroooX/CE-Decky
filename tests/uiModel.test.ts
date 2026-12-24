@@ -4,6 +4,9 @@ import {
   sourceErrorsHelp,
   enclosingScripts,
   readByRunningScripts,
+  sitsInsideScript,
+  scriptsBehind,
+  heldByAnother,
   settingsForStartedScripts,
   sameWrittenValue,
   soleListedValue,
@@ -1323,6 +1326,15 @@ describe("compact cheat rows", () => {
       expect(ids(switchesToHoldOff([script], [...bits, at(6, ["bflag", 0, 31])], new Set([2])))).toEqual([3, 4, 5]);
     });
 
+    it("is held by another of them only while that one is on", () => {
+      const [first, second, apart, bare] = [at(2, ["bflag", 0, 31]), at(3, ["bflag", 0, 31]), at(4, ["bflag", 32, 63]), at(5, null)];
+      const controls = [script, first, second, apart, bare];
+      expect(heldByAnother(first, controls, new Map([[3, true]]))).toBe(true);
+      expect(heldByAnother(first, controls, new Map([[3, false], [4, true], [5, true]]))).toBe(false);
+      expect(heldByAnother(first, controls, new Map([[2, true], [3, null]]))).toBe(false);
+      expect(heldByAnother(bare, controls, new Map([[2, true], [3, true]]))).toBe(false);
+    });
+
     it("gives nothing saved to one of them while another is on", () => {
       const controls = [script, at(2, ["bflag", 0, 31]), at(3, ["bflag", 0, 31])];
       const after = new Map<number, boolean | null>([[1, true], [2, true], [3, false]]);
@@ -1372,6 +1384,29 @@ describe("compact cheat rows", () => {
       // Another cheat of that script's, filed elsewhere and on, still needs it.
       const two = [...controls, flag(5, 2, "Other")];
       expect(released({ off: [4] }, new Map([...state(1, 2, 3), [5, true]]), two)).toEqual([3]);
+    });
+
+    it("takes a typed number once every one of those scripts runs, whichever starts last", () => {
+      const amount = { ...flag(4, 2, "Display", "Amount"), switch_on_value: null, switch_off_value: null };
+      const listed = [...controls.slice(0, 3), amount];
+      expect(scriptsBehind(amount, listed)).toEqual([3, 1, 2]);
+      const given = (started: number[], ...on: number[]) => settingsForStartedScripts(
+        listed.filter((control) => started.includes(control.id)), listed, state(...on), new Map([[4, "50"]]), new Set());
+      // Under one of the two alone it stands at nothing, or at what was left there.
+      expect(given([3], 3)).toEqual([]);
+      expect(given([1, 2], 1, 2)).toEqual([]);
+      expect(readByRunningScripts(amount, listed, state(3))).toBe(false);
+      expect(readByRunningScripts(amount, listed, state(1, 2, 3))).toBe(true);
+      expect(given([3], 1, 2, 3)).toEqual([{ control: amount, value: "50", running: [1, 2] }]);
+      expect(given([2], 1, 2, 3)).toEqual([{ control: amount, value: "50", running: [3, 1] }]);
+      expect(given([1, 2, 3], 1, 2, 3)).toEqual([{ control: amount, value: "50", running: [] }]);
+      // A script that already ran before the press is no new start of anything.
+      expect(given([], 1, 2, 3)).toEqual([]);
+      // Filed at the top, no script encloses it: a cheat of its own.
+      const top = { ...amount, structure: ["Amount"], path: ["Amount"] };
+      expect(readByRunningScripts(top, [...controls.slice(0, 3), top], state(1, 2, 3))).toBe(false);
+      // Its script cannot be reached by ID, so it is never known to run.
+      expect(readByRunningScripts(amount, listed.filter((control) => control.id !== 2), state(1, 2, 3).set(2, null))).toBe(false);
     });
 
     it("is offered without that script where two records answer to the script's ID", () => {
@@ -2024,6 +2059,25 @@ describe("Executable-content review", () => {
 
     expect([...scriptListedControlIds(withAttach)].sort((a, b) => a - b)).toEqual([1, 9]);
     expect([...enclosingControlIds(withAttach)].sort((a, b) => a - b)).toEqual([1, 2]);
+  });
+
+  it("starts no attach-only record for a cheat the table files inside it", () => {
+    // It opens the process by name again, and of two by that name not always
+    // the exact one CE Decky attached to.
+    const attach: TableControl = { ...script(9, ["Attach"]), attach_only: true };
+    const inside = [attach, script(1, ["Attach", "Enable"]), leaf(2, ["Attach", "Enable", "Ammo"]), leaf(3, ["Attach", "Gold"])];
+    const off = new Map<number, boolean | null>([[9, false], [1, false], [2, false], [3, false]]);
+    expect(inactiveAncestorControls(inside[2], inside, off).map((control) => control.id)).toEqual([1]);
+    expect(inactiveAncestorControls(inside[3], inside, off)).toEqual([]);
+    expect(enclosingScripts(inside[2], inside).map((control) => control.id)).toEqual([1]);
+    expect(sitsInsideScript(inside[3], inside)).toBe(false);
+    // Switched off or on by hand it takes nothing with it, and no cheat going
+    // off retires it.
+    const on = new Map<number, boolean | null>([[9, true], [1, true], [2, false], [3, true]]);
+    expect(activeCheatsUnder(attach, inside, on)).toEqual([]);
+    expect(unusedActiveScripts(inside, on, { chosen: new Set(), switchedOff: new Set([2, 3]) })).toEqual([1]);
+    // Two records answering to its ID leave what is inside it on the screen.
+    expect(safeActionableControls(inspection(inside, [9])).map((control) => control.id)).toEqual([1, 2, 3]);
   });
 
   it("lists only a script holding another script with the machinery", () => {

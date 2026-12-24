@@ -64,6 +64,8 @@ import {
   activeCountLabel,
   pinnedControlValue,
   enclosingScripts,
+  heldByAnother,
+  scriptsBehind,
   readByRunningScripts,
   settingsForStartedScripts,
   sameWrittenValue,
@@ -853,6 +855,16 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         if (!touchedActive.has(scriptId)) pluginManaged.add(scriptId);
         activeById.set(scriptId, false);
       }
+      // One flag a table lists twice, switched off at one record and on at the
+      // other, in this Apply or before it: the flag is on, so the one going off
+      // is only released. Its off key would be written over the cheat that was
+      // chosen, and what it reads afterwards is that cheat's, not its own.
+      const releasedForAnother = new Set([...effectiveTouchedActive].filter((recordId) => {
+        const control = controlById.get(recordId);
+        return control !== undefined && effective[recordId]?.active === false && heldByAnother(control, safeControls, activeById);
+      }));
+      for (const recordId of releasedForAnother) releasedWithOnKey.add(recordId);
+      const offWithNoKey = new Set([...wentOffWithScript, ...releasedForAnother]);
       // A script this Apply did not touch keeps what is remembered for it:
       // nothing is remembered for one CE Decky switched on by itself, so what
       // is there is a choice the user made in an earlier press. Clearing every
@@ -902,7 +914,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       ]);
       const prospectiveRemembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(
         safeControls, stagedStates, rememberedPreferences, effectiveTouchedActive, writtenValues, pluginManaged,
-      ), wentOffWithScript, safeControls));
+      ), offWithNoKey, safeControls));
       const budgetError = rememberedSelectionBudgetError(startupPreferences, prospectiveRemembered);
       if (budgetError) throw new Error(budgetError);
 
@@ -1021,8 +1033,10 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         const valueOnEnable = active === true && controlNeedsValueInput(control)
           && (declaredValue(control, configuredByIdRef.current.get(control.id) ?? null) !== null
             || presentableControlValue(currentValuesRef.current.get(control.id)) === null);
+        // Nor is one written whose memory a record that is on holds: Cheat
+        // Engine keeps that one's value there.
         const setting = state.active !== true && touchedValues.has(control.id)
-          && readByRunningScripts(control, safeControls, activeById);
+          && readByRunningScripts(control, safeControls, activeById) && !heldByAnother(control, safeControls, activeById);
         const brought = active === true ? onlyValueOf(control.id) : null;
         const value = brought ?? (!deferredValues.has(control.id)
           && (state.active === true && (touchedValues.has(control.id) || valueOnEnable) || setting)
@@ -1034,8 +1048,8 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         const requiresActive = active === null && value !== null
           ? [
             ...(state.active === true ? [control.id] : []),
-            ...enclosingScripts(control, safeControls).flatMap((script) =>
-              script.id !== null && !effectiveTouchedActive.has(script.id) ? [script.id] : []),
+            ...(setting ? scriptsBehind(control, safeControls) : enclosingScripts(control, safeControls).map((script) => script.id!))
+              .filter((scriptId) => !effectiveTouchedActive.has(scriptId)),
           ]
           : [];
         return [{
@@ -1165,7 +1179,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       });
       const remembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(
         safeControls, rememberedStates, rememberedPreferences, effectiveTouchedActive, writtenValues, pluginManaged,
-      ), wentOffWithScript, safeControls));
+      ), offWithNoKey, safeControls));
       const finalBudgetError = rememberedSelectionBudgetError(startupPreferences, remembered);
       if (finalBudgetError) {
         throw new Error(leadWithCause(finalBudgetError, "The runtime changes were confirmed, but the remembered-state safety budget changed before they could be saved."));

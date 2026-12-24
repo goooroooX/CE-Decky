@@ -2840,6 +2840,39 @@ def test_bridge_startup_value_must_read_back_as_written(tmp_path: Path):
     assert "read back" in (failures[0].error or "")
 
 
+@pytest.mark.parametrize("written, answered, same", [
+    ("1", "00000001", True), ("0", "00000000", True), ("5", "5.0", True), ("-5", "-0005.00", True), ("1.50", "1.5", True),
+    ("9223372036854775807", "09223372036854775807", True), ("on", "on", True),
+    ("9223372036854775807", "9223372036854775806", False), ("9007199254740993", "9007199254740992", False),
+    ("10", "1", False), ("5", "-5", False), ("1.5", "1.05", False), ("1", "0x1", False), ("1", "??", False), ("on", "ON", False),
+])
+def test_startup_takes_its_value_back_in_the_records_own_notation(tmp_path: Path, written: str, answered: str, same: bool):
+    """The same number written differently is the value it wrote, and no other number is.
+
+    Compared as text a record shown as hexadecimal answered `00000001` to the
+    `1` Auto-load wrote, and the whole startup was rolled back over it. Compared
+    as numbers two 64-bit values that differ by one are the same float.
+    """
+    status = _run(
+        tmp_path,
+        descriptor=_descriptor(startup=(
+            StartupAction(record_id=1, kind="active", value="1", path=()),
+            StartupAction(record_id=2, kind="value", value=written, path=()),
+            StartupAction(record_id=2, kind="active", value="1", path=()),
+        )),
+        scenario={
+            "target_process": "game.exe",
+            "target_pid": 4321,
+            "records": {1: {"active": False}, 2: {"value": "7", "active": False, "reads_back": {written: answered}}},
+            "steps": [{"ticks": 5}],
+        },
+    ).status()
+    assert status.startup_state == ("applied" if same else "failed_rolled_back")
+    wrote = next(result for result in status.results if result.generation == 0 and result.record_id == 2)
+    assert (wrote.ok, wrote.value) == ((True, answered) if same else (False, wrote.value))
+    assert same or "read back" in (wrote.error or "")
+
+
 def test_bridge_reports_an_unattached_target_without_failing(tmp_path: Path):
     run = _run(
         tmp_path,

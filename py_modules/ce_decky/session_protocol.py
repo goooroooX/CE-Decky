@@ -1691,6 +1691,10 @@ def _enclosing_script_ids(control, controls: dict[int, object]) -> list[int]:
     Found by where they sit rather than by what they are called: two sibling
     scripts may both be called `Enable`, and the child of the second is not
     created by the first.
+
+    A script that only attaches Cheat Engine to the game is not one of them:
+    it creates nothing, so nothing inside it needs it, and starting it for one
+    opens a process by name that can be another than the exact one attached.
     """
     found: list[int] = []
     structure = tuple(control.structure)
@@ -1704,7 +1708,7 @@ def _enclosing_script_ids(control, controls: dict[int, object]) -> list[int]:
             # Only a script creates what is inside it. A value with records
             # under it creates none of them, and switching it on to reach one
             # froze a cheat nobody asked for.
-            if candidate.kind == "script":
+            if candidate.kind == "script" and not getattr(candidate, "attach_only", False):
                 found.append(candidate_id)
             break
     return found
@@ -1734,6 +1738,24 @@ def _needed_script_ids(control: object, controls: dict[int, object], ambiguous: 
     owner_id = _detached_owner_id(control, controls)
     owner = [] if owner_id is None or owner_id in ambiguous else [*_enclosing_script_ids(controls[owner_id], controls), owner_id]
     return list(dict.fromkeys([*owner, *_enclosing_script_ids(control, controls)]))
+
+
+def _scripts_behind_a_setting(control: object, controls: dict[int, object]) -> list[int]:
+    """Every script that has to be running for a value to be written to this record while it is off.
+
+    The scripts around it, whose setting it is, and the one that allocates its
+    address wherever that sits: under the first alone the record is there and
+    stands at nothing, or at what the allocating script's last run left behind.
+    None is ever started for such a write. An owner that cannot be switched on
+    by ID is still named, so the write is left out rather than sent on a guess.
+    Empty for a record no script encloses, which is a cheat of its own.
+    """
+    enclosing = _enclosing_script_ids(control, controls)
+    owner_id = getattr(control, "owner_script_id", None)
+    if not enclosing or owner_id is None or owner_id in enclosing:
+        return enclosing
+    around = _enclosing_script_ids(controls[owner_id], controls) if owner_id in controls else []
+    return list(dict.fromkeys([*enclosing, *around, owner_id]))
 
 
 def _with_needed_scripts(
@@ -2274,7 +2296,8 @@ def _without_values_nothing_reads(
 
     A value is written at startup for two reasons and no others: the record is
     switched on, so the value is what it holds; or the user typed it, and every
-    script the record sits inside is switched on by this same startup, so the
+    script the record sits inside, and the one that allocates its address
+    where the table files it elsewhere, is switched on by this same startup, so the
     value is that script's setting, which the script reads whether or not the
     record itself is frozen. Anything else wrote game memory for a cheat that
     stays off: a value typed for later, or one left beside an off record, became
@@ -2325,7 +2348,8 @@ def _without_values_nothing_reads(
             kept.append(preference)
             continue
         enclosing = _enclosing_script_ids(control, controls)
-        running = bool(enclosing) and all(script_id in on for script_id in enclosing)
+        behind = _scripts_behind_a_setting(control, controls)
+        running = bool(behind) and all(script_id in on for script_id in behind)
         off = _switch_off_key(control)
         off_key = (
             preference.value is not None and off is not None and same_written_value(preference.value, off)
