@@ -1497,6 +1497,8 @@ def test_the_stop_is_given_no_key_for_a_flag_its_own_script_has_to_put_back(tmp_
 
     descriptor = parse_descriptor(Path(prepared.descriptor_path).read_bytes())
     assert descriptor.switch_off == ((2, "0"), (4, "0"))
+    # With the script whose memory the first is in, and none for the game's own.
+    assert descriptor.switch_off_owners == ((2, 1),)
 
 
 def test_a_descriptor_states_one_off_value_per_record(tmp_path: Path):
@@ -1517,6 +1519,23 @@ def test_a_descriptor_states_one_off_value_per_record(tmp_path: Path):
     # And a session prepared before this existed still parses, with none stated.
     legacy = b"".join(line + b"\n" for line in rendered.split(b"\n") if line and not line.startswith(b"S\t"))
     assert parse_descriptor(legacy).switch_off == ()
+
+
+def test_a_descriptor_states_the_script_a_flag_stands_in(tmp_path: Path):
+    def rendered(owners: tuple[tuple[int, int], ...]) -> bytes:
+        return render_descriptor(SessionDescriptor(
+            str(uuid.uuid4()), 42, CE_SHA, "b" * 64, "Z:\\s\\table.ct", "game.exe",
+            "Z:\\s\\control.txt", "Z:\\s\\status.txt", (), False, False, ((2, "0"), (3, "10")), owners,
+        ))
+    data = rendered(((3, 0),))
+    assert b"S\t2\t0\n" in data and b"S\t3\t10\t0\n" in data
+    parsed = parse_descriptor(data)
+    assert (parsed.switch_off, parsed.switch_off_owners) == (((2, "0"), (3, "10")), ((3, 0),))
+    for wrong in (((9, 1),), ((2, 1), (2, 3)), ((2, -1),)):
+        with pytest.raises(ValueError):
+            rendered(wrong)
+    with pytest.raises(ValueError):
+        parse_descriptor(data + b"S\t7\t0\tx\n")
 
 
 def _stop_keys(tmp_path: Path, table: bytes) -> tuple[tuple[int, str], ...]:

@@ -6239,6 +6239,24 @@ function offWithoutSwitchKeys(remembered, wentOff, controls) {
     return remembered.map((item) => wentOff.has(item.record_id) && item.active === false && switches.has(item.record_id) ? { ...item, value: null } : item);
 }
 /**
+ * Of the switches that went off (`wentOff`), those whose off key was not seen
+ * to hold where it can be trusted: read back as anything else, unreadable or
+ * gone, or standing in a script's memory. A key nothing was seen to hold is one
+ * the next Auto-load would write for the first time, and for a flag not proven
+ * safe to switch off that is the write that was left out.
+ */
+function offKeysNotHeld(wentOff, states, controls, allocated) {
+    const stateById = new Map(states.map((state) => [state.record_id, state]));
+    return new Set(controls.flatMap((control) => {
+        if (control.id === null || !wentOff.has(control.id))
+            return [];
+        const off = switchValueFor(control, false);
+        const value = stateById.get(control.id)?.value ?? null;
+        const held = off !== null && value !== null && sameWrittenValue(value, off);
+        return held && !allocated.has(control.id) && !sitsInsideScript(control, controls) ? [] : [control.id];
+    }));
+}
+/**
  * Enclosing scripts this change leaves on with nothing under them on, deepest
  * first.
  *
@@ -9790,7 +9808,18 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
         return (any ? scripts.some(runs) : scripts.every((recordId) => runs(recordId) || switchedOnHere.has(recordId)))
             ? [] : [state.record_id];
     }));
-    const wantedOf = (state) => addressGone.has(state.record_id) ? null : wantedValue(state);
+    // And what goes off while Cheat Engine reads nothing at it: there is no
+    // address to write the off key to. Only the key of a switch, which is the
+    // table's; a value the user typed is still owed an answer. Found on the read
+    // each write is sent from, so for one that waits for a script, after it.
+    const readsNoAddress = new Set();
+    const noteUnreadable = (state, result) => {
+        if (!state || !result || state.active !== false || !state.switch_values || wantedOf(state) === null || !readsNothing(result))
+            return false;
+        readsNoAddress.add(state.record_id);
+        return true;
+    };
+    const wantedOf = (state) => addressGone.has(state.record_id) || readsNoAddress.has(state.record_id) ? null : wantedValue(state);
     const missing = new Set(before.unavailable.flatMap((result) => result.record_id === null ? [] : [result.record_id]));
     const alreadyAbsentOff = new Set();
     const deferred = [];
@@ -9798,6 +9827,8 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
     // is released with the rest and written once that script has run.
     const releasedFirst = new Set();
     for (const desired of ordered) {
+        if (!waitsForAScriptHere(desired))
+            noteUnreadable(desired, current.get(desired.record_id));
         if (waitsForAScriptHere(desired) && (desired.active !== false || wantedOf(desired) !== null)) {
             deferred.push(desired);
             if (desired.active === false)
@@ -9849,6 +9880,9 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
     const settle = (batch) => {
         for (const result of batch.results) {
             if (result.ok)
+                continue;
+            // The address went between the read and the write: off, and no key.
+            if (result.active === false && noteUnreadable(byId.get(result.record_id ?? -1), result))
                 continue;
             // A switch-on whose address resolved to nothing is the same kind of
             // answer: about this one cheat, so the rest of the call goes on as it
@@ -9954,6 +9988,7 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
                 const desired = stillMissing.get(result.record_id);
                 if (!desired)
                     continue;
+                noteUnreadable(desired, result);
                 pending.push(...commandsFor(desired, result));
                 stillMissing.delete(result.record_id);
             }
@@ -10022,7 +10057,7 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
         // left to read, and the write was answered while there was.
         const wentWithScript = desired.active === false && desired.before !== undefined && deliberatelyOff.has(desired.before)
             && displayableControlValue(result.value) === null;
-        if (wanted !== null && !wentWithScript && !holdsWritten(result.value, wanted)) {
+        if (wanted !== null && !wentWithScript && !noteUnreadable(desired, result) && !holdsWritten(result.value, wanted)) {
             const name = desired.label ?? `MemoryRecord ${result.record_id}`;
             throw new RuntimeOperationError(desired.held_off
                 // Whose ask it was, first. This record is not one the reader chose:
@@ -10083,12 +10118,12 @@ async function applyRuntimeSelection(appId, desiredStates, onProgress) {
             reason: `It needs \u201c${needed.label ?? `MemoryRecord ${needed.record_id}`}\u201d, which did not switch on.`,
         })),
     ];
-    const offNotWritten = disabling.flatMap((state) => wantedValue(state) !== null && (addressGone.has(state.record_id) || alreadyAbsentOff.has(state.record_id) || blocked.has(state.record_id))
+    const offNotWritten = disabling.flatMap((state) => wantedValue(state) !== null && (wantedOf(state) === null || alreadyAbsentOff.has(state.record_id) || blocked.has(state.record_id))
         ? [state.record_id] : []);
     if (offNotWritten.length > 0) {
         logUi("runtime.released_without_off_key", {
             app_id: appId, count: offNotWritten.length, record_ids: offNotWritten.slice(0, 16),
-            scripts_not_running: ordered.filter((state) => addressGone.has(state.record_id)).length,
+            scripts_not_running: addressGone.size, reads_nothing: readsNoAddress.size,
         });
     }
     return {
@@ -10121,7 +10156,7 @@ async function deactivateAllActiveControls(appId, recordIds, offValues = new Map
     }
     if (unique.length === 0) {
         const empty = await queryRuntimeControls(appId, []);
-        return { queried: 0, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], envelope: empty.envelope };
+        return { queried: 0, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: empty.envelope };
     }
     let queried;
     let queriedBeforeFailure = 0;
@@ -10180,11 +10215,12 @@ async function deactivateAllActiveControls(appId, recordIds, offValues = new Map
     const staleAllocated = holdingOn.filter((recordId) => allocated(recordId) && addressIsLive(recordId));
     const staleOff = holdingOn.filter((recordId) => !allocated(recordId));
     const correctedIds = [];
+    const writtenOffIds = [];
     // Said once everything else is done: what one flag refused is no reason to
     // leave the scripts running or another flag at its on value.
     const notPutBack = [];
     if (activeIds.length === 0 && staleOff.length === 0 && staleAllocated.length === 0) {
-        return { queried: unique.length, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], envelope: queried.envelope };
+        return { queried: unique.length, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: queried.envelope };
     }
     let verified = queried;
     let deactivatedBeforeFailure = 0;
@@ -10234,8 +10270,10 @@ async function deactivateAllActiveControls(appId, recordIds, offValues = new Map
                 // that the assignment was made, whatever the game holds after it.
                 if (!result.ok || !holdsWritten(result.value, offValues.get(result.record_id))) {
                     notPutBack.push({ recordId: result.record_id, error: notPutBackError(result, stale, batchEnvelope) });
+                    continue;
                 }
-                else if (stale)
+                writtenOffIds.push(result.record_id);
+                if (stale)
                     correctedIds.push(result.record_id);
             }
         }, from);
@@ -10309,6 +10347,7 @@ async function deactivateAllActiveControls(appId, recordIds, offValues = new Map
         deactivatedIds: activeIds,
         corrected: correctedIds.length,
         correctedIds,
+        writtenOffIds,
         ...(notPutBack.length > 0 ? { notPutBack: { recordIds: notPutBack.map((item) => item.recordId), error: notPutBack[0].error } } : {}),
         envelope,
     };
@@ -12822,6 +12861,10 @@ const MIN_CHEAT_ROWS = 3;
  * after this is the one a reader starts to take for stuck.
  */
 const APPLY_STATUS_AFTER_MS = 10000;
+/** Of the cheats an earlier Apply left on, once each, those the game still reads on. */
+function stillLeftOn(left, results) {
+    return [...new Map(left.map((control) => [control.id, control])).values()].filter((control) => sameWrittenValue(results.get(control.id)?.value ?? "", control.switch_on_value ?? ""));
+}
 function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = null, autoloadEnabled, pinned, startupPreferences, rememberedPreferences, configuredValues, onApplied, onCompatibilityConfirmed, onTogglePin, onSaveConfiguredValues, onTableRefused, onValidateStartupPlan, onSnapshot, onSnapshotInvalidated, onCancel }) {
     useUiSurface("CheatSelectionModal", inspection.sha256);
     // Every path that reads or writes the running session asks this, never `live`
@@ -12887,6 +12930,17 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
      * about a configured value that survives into the next Auto-load.
      */
     const [partialCommit, setPartialCommit] = SP_REACT.useState(null);
+    /**
+     * What an Apply left in the game and could not save for this table.
+     *
+     * Reading the game back clears the edits that are in it by then, so what they
+     * were was lost: the next Apply had nothing touched, reported success and
+     * saved the selection from before both. Until one is saved, this stands for
+     * the saved choices everywhere this screen reads them, and what else that
+     * Apply had to say is said by the one that saves it.
+     */
+    const [unsaved, setUnsaved] = SP_REACT.useState(null);
+    const savedChoices = unsaved?.remembered ?? rememberedPreferences;
     const notePartialCommit = (next) => setPartialCommit((current) => ({
         runtimeChanged: false, durableChanged: false, durableUnknown: false, ...current, ...next,
     }));
@@ -12951,7 +13005,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
     // A saved value its read-only list does not declare is never written, so it
     // never stands for the row's value either: the row falls through to what the
     // game holds, and the open row says the saved one is not used.
-    const resolvedValue = (recordId, live, remembered = rememberedPreferences) => {
+    const resolvedValue = (recordId, live, remembered = savedChoices) => {
         const control = controlById.get(recordId);
         const saved = (value) => control ? declaredValue(control, value ?? null) : value;
         return pinnedControlValue(live, saved(remembered.find((item) => item.record_id === recordId)?.value), saved(configuredByIdRef.current.get(recordId)));
@@ -12972,7 +13026,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
     // and so an inner script in that state is one Apply switches on on the way
     // to a cheat inside it. Left without a state it had no switch at all, and a
     // cheat a script creates could not be switched on here.
-    const withWaitingRecords = (states, results, unavailable, remembered = rememberedPreferences) => {
+    const withWaitingRecords = (states, results, unavailable, remembered = savedChoices) => {
         for (const recordId of absentUnderStoppedScripts(safeControls, results, unavailable)) {
             if (recordId in states)
                 continue;
@@ -13264,7 +13318,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
      */
     const hasSavedChoice = (recordId) => offeredIds.includes(recordId)
         || configuredByIdRef.current.has(recordId)
-        || [...startupPreferences, ...rememberedPreferences].some((item) => item.record_id === recordId);
+        || [...startupPreferences, ...savedChoices].some((item) => item.record_id === recordId);
     const touchActive = (recordId, active) => {
         if (applyingRef.current || pinningRef.current)
             return;
@@ -13319,7 +13373,8 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
      * A failure before any command took effect is the ordinary transient case, so
      * the staged edits survive it and Apply can simply be pressed again. Only a
      * confirmed difference from the last confirmed state adopts the live answer
-     * and labels the outcome partial.
+     * and labels the outcome partial. That answer is returned, and nothing where
+     * there is none or it differs in nothing.
      */
     const reconcileLiveState = async () => {
         const previousValues = currentValuesRef.current;
@@ -13336,7 +13391,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             logUiFailure("cheats.reconcile_failed", cause, { appId });
             liveStateUnknownRef.current = true;
             notePartialCommit({ runtimeChanged: true });
-            return true;
+            return null;
         }
         liveStateUnknownRef.current = false;
         setUnavailableRecords(new Set(observed.unavailable.flatMap((result) => result.record_id === null ? [] : [result.record_id])));
@@ -13358,7 +13413,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         onSnapshot?.([...observed.results, ...observed.unavailable], observed.envelope);
         setLastConfirmed(reconciled);
         if (!changed)
-            return false;
+            return null;
         setStaged(reconciled);
         setTouchedActive(new Set());
         // The form now shows what the game holds rather than the offer, so the row
@@ -13367,7 +13422,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         setOfferedIds([]);
         setTouchedValues(new Set());
         notePartialCommit({ runtimeChanged: true });
-        return true;
+        return observed.results;
     };
     const apply = async () => {
         if (applyingRef.current || pinningRef.current || loading)
@@ -13383,6 +13438,10 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         // close prompt used to offer to "discard".
         let committedDurable = false;
         let mutatedRuntime = false;
+        // The selection the game was confirmed to hold, once there is one, and
+        // before that how to read it out of what the game is found holding.
+        let confirmedChoices = null;
+        let choicesIn = null;
         const operation = startUiOperation("cheats.apply", { app_id: appId, table_sha: inspection.sha256, active_changes: touchedActive.size, value_changes: touchedValues.size });
         // Started where the `finally` below is certain to clear it: one left running
         // would mark the next Apply as long before it had begun.
@@ -13484,7 +13543,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             // user's for the same reason, unless this Apply switches it off.
             const chosen = new Set([
                 ...[...touchedActive].filter((recordId) => effective[recordId]?.active === true),
-                ...[...rememberedScriptChoices(safeControls, rememberedPreferences)]
+                ...[...rememberedScriptChoices(safeControls, savedChoices)]
                     .filter((recordId) => effective[recordId]?.active !== false),
             ]);
             // Off now and on before, read from what is running rather than from what
@@ -13604,7 +13663,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                 ...touchedValues,
                 ...[...effectiveTouchedActive].filter((recordId) => effective[recordId]?.active === true && onlyValueOf(recordId) !== null),
             ]);
-            const prospectiveRemembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(safeControls, stagedStates, rememberedPreferences, effectiveTouchedActive, writtenValues, pluginManaged), offWithNoKey, safeControls));
+            const prospectiveRemembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(safeControls, stagedStates, savedChoices, effectiveTouchedActive, writtenValues, pluginManaged), offWithNoKey, safeControls));
             const budgetError = rememberedSelectionBudgetError(startupPreferences, prospectiveRemembered);
             if (budgetError)
                 throw new Error(budgetError);
@@ -13654,7 +13713,8 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                 // returned made a failed write look saved: Back then closed without the
                 // unsaved-change confirmation and the choices were lost.
                 setStaged(effective);
-                await onApplied(prospectiveRemembered, null, undefined, effectiveTouchedActive.size === 0);
+                await onApplied(prospectiveRemembered, null, undefined, effectiveTouchedActive.size === 0 && unsaved === null);
+                setUnsaved(null);
                 setLastConfirmed(effective);
                 setTouchedActive(new Set());
                 setTouchedValues(new Set());
@@ -13790,6 +13850,19 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                 onSnapshotInvalidated?.();
                 mutatedRuntime = true;
             }
+            // Of what this press asked for, only what the game was then found to
+            // hold: the rest did not happen, and stays as it was saved. A record that
+            // is not there was asked off and is.
+            const configurationOnly = desired.length === 0 && (unsaved?.configurationOnly ?? true);
+            choicesIn = (results) => {
+                const now = new Map(results.map((result) => [result.record_id, result]));
+                const took = new Set([...effectiveTouchedActive].filter((recordId) => (now.get(recordId)?.active ?? false) === effective[recordId]?.active));
+                return {
+                    remembered: withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(safeControls, results, savedChoices, took, new Set(), pluginManaged), offKeysNotHeld(new Set([...took].filter((recordId) => effective[recordId]?.active === false)), results, safeControls, allocated), safeControls)),
+                    leftOn: stillLeftOn([...leftOnRef.current, ...unsaved?.leftOn ?? []], now),
+                    refused: unsaved?.refused ?? [], configurationOnly: false,
+                };
+            };
             const confirmed = await applyRuntimeSelection(appId, desired, (answered, total) => setApplyProgress({ answered, total }));
             setApplyProgress(null);
             const refused = confirmed.refused ?? [];
@@ -13837,7 +13910,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                 const typed = staged[result.record_id]?.value ?? null;
                 return displayableControlValue(result.value) === null && typed !== null ? { ...result, value: typed } : result;
             });
-            const remembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(safeControls, rememberedStates, rememberedPreferences, effectiveTouchedActive, writtenValues, pluginManaged), new Set([...offWithNoKey, ...confirmed.offNotWritten ?? []]), safeControls));
+            const remembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(safeControls, rememberedStates, savedChoices, effectiveTouchedActive, writtenValues, pluginManaged), new Set([...offWithNoKey, ...confirmed.offNotWritten ?? []]), safeControls));
             const finalBudgetError = rememberedSelectionBudgetError(startupPreferences, remembered);
             if (finalBudgetError) {
                 throw new Error(leadWithCause(finalBudgetError, "The runtime changes were confirmed, but the remembered-state safety budget changed before they could be saved."));
@@ -13872,7 +13945,15 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             // reconciliation, and a save failure must still show the latest readback.
             if (!mutatedRuntime)
                 noteCurrentValues(finalState.results);
-            await onApplied(remembered, finalState.envelope ?? confirmed.envelope, leftOnRef.current, desired.length === 0, refused);
+            const finallyById = new Map(finalState.results.map((result) => [result.record_id, result]));
+            confirmedChoices = {
+                remembered, configurationOnly,
+                // Of an Apply that was not saved, only what is still so.
+                leftOn: [...leftOnRef.current, ...stillLeftOn(unsaved?.leftOn ?? [], finallyById).filter((control) => !leftOnRef.current.some((other) => other.id === control.id) && !touchedIds.has(control.id))],
+                refused: [...refused, ...(unsaved?.refused ?? []).filter((item) => !touchedIds.has(item.record_id) && finallyById.get(item.record_id)?.active !== true)],
+            };
+            await onApplied(remembered, finalState.envelope ?? confirmed.envelope, confirmedChoices.leftOn, configurationOnly, confirmedChoices.refused);
+            setUnsaved(null);
             noteCurrentValues(finalState.results);
             setLastConfirmed(confirmedState);
             liveStateUnknownRef.current = false;
@@ -13915,8 +13996,11 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
             // Reconciliation reports the runtime half; the durable half is known here
             // and stands on its own. Both are recorded, because one Apply can leave
             // both behind and a single answer described only the live game.
-            if (mutatedRuntime)
-                await reconcileLiveState();
+            const found = mutatedRuntime ? await reconcileLiveState() : null;
+            if (confirmedChoices)
+                setUnsaved(confirmedChoices);
+            else if (found && choicesIn)
+                setUnsaved(choicesIn(found));
             // The durable half is more than this modal's own configured-value write:
             // the parent commits the remembered selection and Auto-load as separate
             // mutations, so a failure of the later one arrives carrying the fact that
@@ -13970,7 +14054,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
         // decline what they never chose.
         const pendingOffer = [...offered].filter((recordId) => !touchedValues.has(recordId)
             && staged[recordId]?.active === true && lastConfirmed[recordId]?.active !== true).length;
-        if (unsavedCount - pendingOffer > 0 || partialCommit) {
+        if (unsavedCount - pendingOffer > 0 || partialCommit || unsaved) {
             setConfirmingClose(true);
             return;
         }
@@ -13978,16 +14062,17 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
     };
     return (SP_JSX.jsx(DFL.ModalRoot, { onCancel: traceUiAction("cheat_selection_modal.request_close", requestClose), children: SP_JSX.jsxs(DFL.Focusable, { ref: setWindowNode, style: { minWidth: 420, maxWidth: 620 }, children: [SP_JSX.jsx(DensePanel, { children: SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(SectionHeading, { children: "Configure cheats" }), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { bottomSeparator: "thick", label: (SP_JSX.jsxs("div", { style: headerRowStyle, children: [SP_JSX.jsxs("div", { style: headerTextStyle, "data-testid": "cheats-summary", children: [SP_JSX.jsxs("div", { style: headerLabelStyle, children: [applying && applyRunningLong && applyProgress
                                                                 ? `${activeLabel} \u00b7 applying ${applyProgress.answered} of ${applyProgress.total}`
-                                                                : `${activeLabel}${unsavedCount > 0 ? ` \u00b7 ${unsavedCount} unapplied` : ""}`, tight ? SP_JSX.jsx("span", { style: headerInlineCountStyle, children: ` \u00b7 ${countsLine}` }) : null] }), tight ? null : SP_JSX.jsx("div", { style: headerDescriptionStyle, children: countsLine })] }), loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-loading", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), applying && applyRunningLong && !loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-applying", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), SP_JSX.jsxs("div", { style: headerToggleStyle, "data-testid": "show-scripts", children: [SP_JSX.jsx("span", { style: headerToggleLabelStyle, children: "Scripts" }), SP_JSX.jsx("div", { style: toggleBoxStyle, children: SP_JSX.jsx(SwitchBox, { name: "scripts", checked: showScripts, disabled: applying, style: CONTENTS_ONLY, children: SP_JSX.jsx(DFL.Toggle, { value: showScripts, disabled: applying, onChange: traceUiAction("cheat_selection_modal.show_scripts", (checked) => { clearError(); setShowScripts(checked); setPage(0); setExpanded(null); }, (shown) => ({ shown })) }) }) })] })] })) }) }), storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, scroll: true, testId: "cheats-stored-only", label: liveUnavailableReason ? "Live control is unavailable for this table" : "Cheat Engine is not running", description: tight ? undefined : storedOnlyLine, help: tight ? `${storedOnlyLine} ${storedOnlyHelp}` : storedOnlyHelp }) })), offeredIds.length > 0 && !storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, testId: "cheats-remembered-offered", label: offeredWaiting > 0 ? `${offeredWaiting} from last time, not on yet: press Apply` : "Cheats from last time are left off", description: tight ? undefined : rememberedOfferLine, help: tight ? rememberedOfferLine : undefined }) })), partialCommit && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Partly applied", description: [
-                                        partialCommit.runtimeChanged
+                                                                : `${activeLabel}${unsavedCount > 0 ? ` \u00b7 ${unsavedCount} unapplied` : ""}`, tight ? SP_JSX.jsx("span", { style: headerInlineCountStyle, children: ` \u00b7 ${countsLine}` }) : null] }), tight ? null : SP_JSX.jsx("div", { style: headerDescriptionStyle, children: countsLine })] }), loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-loading", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), applying && applyRunningLong && !loading && (SP_JSX.jsx("div", { style: headerSpinnerStyle, "data-testid": "cheats-applying", children: SP_JSX.jsx(DFL.Spinner, { style: { width: 16, height: 16 } }) })), SP_JSX.jsxs("div", { style: headerToggleStyle, "data-testid": "show-scripts", children: [SP_JSX.jsx("span", { style: headerToggleLabelStyle, children: "Scripts" }), SP_JSX.jsx("div", { style: toggleBoxStyle, children: SP_JSX.jsx(SwitchBox, { name: "scripts", checked: showScripts, disabled: applying, style: CONTENTS_ONLY, children: SP_JSX.jsx(DFL.Toggle, { value: showScripts, disabled: applying, onChange: traceUiAction("cheat_selection_modal.show_scripts", (checked) => { clearError(); setShowScripts(checked); setPage(0); setExpanded(null); }, (shown) => ({ shown })) }) }) })] })] })) }) }), storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, scroll: true, testId: "cheats-stored-only", label: liveUnavailableReason ? "Live control is unavailable for this table" : "Cheat Engine is not running", description: tight ? undefined : storedOnlyLine, help: tight ? `${storedOnlyLine} ${storedOnlyHelp}` : storedOnlyHelp }) })), offeredIds.length > 0 && !storedOnly && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(PanelRow, { truncate: true, testId: "cheats-remembered-offered", label: offeredWaiting > 0 ? `${offeredWaiting} from last time, not on yet: press Apply` : "Cheats from last time are left off", description: tight ? undefined : rememberedOfferLine, help: tight ? rememberedOfferLine : undefined }) })), (partialCommit || unsaved) && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "Partly applied", description: [
+                                        partialCommit?.runtimeChanged
                                             ? "Some commands were already accepted before this failed, so the rows below show what Cheat Engine actually holds rather than what was staged."
                                             : null,
-                                        partialCommit.durableChanged
+                                        partialCommit?.durableChanged
                                             ? "This table's saved configuration was written, so it stays stored and is used the next time this table is loaded."
                                             : null,
-                                        partialCommit.durableUnknown
+                                        partialCommit?.durableUnknown
                                             ? "CE Decky could not confirm whether this table's saved state was written; refresh before deciding what to do."
                                             : null,
+                                        unsaved ? "Press Apply again to save what is on now for this table." : null,
                                         "Closing does not undo any of it.",
                                     ].filter(Boolean).join(" ") }) })), !loading && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs(SideBySide, { testId: "cheats-filters", children: [SP_JSX.jsx(DFL.DropdownItem, { label: "Section", rgOptions: sections.map((section) => ({ data: section.key, label: section.label })), selectedOption: selectedSection.key, onChange: traceUiAction("cheat_selection_modal.section", (option) => { clearError(); setSectionKey(String(option.data)); setSearch(""); setPage(0); setExpanded(null); }, (option) => ({ section: String(option.data) })), disabled: applying }), SP_JSX.jsx(FilterField, { value: search, onChange: traceUiEdit("cheat_selection_modal.filter", (event) => { clearError(); setSearch(String(event.target.value ?? "")); setPage(0); setExpanded(null); }), disabled: applying })] }) }), SP_JSX.jsx("div", { ref: setListNode, style: fullPageHeight === null ? undefined : { minHeight: fullPageHeight }, "data-testid": "cheat-list", children: visible.map((control) => {
                                             if (control.id === null)
@@ -14048,7 +14133,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                                             const keptOutsideList = isExpanded && !touchedValues.has(recordId)
                                                 ? storedValueOutsideList(control, [
                                                     configuredByIdRef.current.get(recordId),
-                                                    ...rememberedPreferences
+                                                    ...savedChoices
                                                         .filter((preference) => preference.record_id === recordId)
                                                         .map((preference) => preference.value),
                                                 ])
@@ -14093,7 +14178,7 @@ function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = 
                                                                 }, { record_id: recordId }), disabled: applying || pinning })), SP_JSX.jsx(SwitchBox, { name: "pinned", checked: isPinned, disabled: applying || pinning, style: CONTENTS_ONLY, children: SP_JSX.jsx(DFL.ToggleField, { label: "Pinned", description: "Show this control directly on the CE Decky panel for this exact table.", checked: isPinned, onChange: traceUiAction("cheat_selection_modal.pinned", (checked) => void togglePin(recordId, checked), (pinned) => ({ app_id: appId, table_sha: inspection.sha256, record_id: recordId, pinned })), disabled: applying || pinning, bottomSeparator: "none" }) }), SP_JSX.jsx(DFL.Field, { label: "Record", description: `${control.kind} \u00b7 ID ${recordId}`, bottomSeparator: "none" })] })) : null }) }, recordId));
                                         }) }), matching.length === 0 && SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { label: "No controls", description: "No supported controls match this section/filter." }) })] }))] }) }), error && (SP_JSX.jsx("div", { style: bottomErrorStyle, children: SP_JSX.jsx(RefusalBlock, { testId: "cheat-apply-error", children: SP_JSX.jsx(DFL.Field, { label: errorTitle, description: error, bottomSeparator: "none" }) }) })), confirmingClose && (SP_JSX.jsxs("div", { style: bottomErrorStyle, "data-testid": "unsaved-prompt", children: [SP_JSX.jsx(DFL.Field, { label: unsavedCount > 0
                                 ? `${unsavedCount} unapplied change${unsavedCount === 1 ? "" : "s"}`
-                                : "Some of this Apply was already committed", description: partialCommit
+                                : "Some of this Apply was already committed", description: partialCommit || unsaved
                                 ? "Discard only drops the edits still on screen; what was already written to Cheat Engine or saved for this table stays as it is."
                                 : "Apply them to the running Cheat Engine, or discard them and close.", bottomSeparator: "none" }), SP_JSX.jsxs(ActionGroup, { style: { gap: 8, padding: "4px 0 0" }, children: [SP_JSX.jsx(DFL.DialogButton, { style: modalActionStyle, disabled: applying || pinning, onClick: traceUiAction("cheat_selection_modal.apply", () => { if (applyingRef.current || pinningRef.current)
                                         return; setConfirmingClose(false); void apply(); }), children: "Apply" }), SP_JSX.jsx(DFL.DialogButton, { style: modalActionStyle, disabled: applying || pinning, onClick: traceUiAction("cheat_selection_modal.discard", () => { if (applyingRef.current || pinningRef.current)
@@ -19844,6 +19929,13 @@ function Content() {
                 return control && state.record_id !== null && state.active === false
                     && switchDisagreement(control, false, state.value) !== null ? [state.record_id] : [];
             });
+            // Written off and read back so, and something else by the time everything
+            // was read again: the game put it back. Not one in a script's memory,
+            // which is gone with the scripts, nor one that reads nothing now, nor one
+            // this call wrote nothing to, which it says nothing about.
+            const wentBack = finalState.results.filter((state) => state.record_id !== null && state.ok
+                && result.writtenOffIds.includes(state.record_id) && !allocated.has(state.record_id)
+                && displayableControlValue(state.value) !== null && !sameWrittenValue(state.value, offValues.get(state.record_id)));
             logUi("cheats.disable_all_remembered", {
                 app_id: game.appId,
                 deactivated: result.deactivatedIds.length,
@@ -19855,6 +19947,7 @@ function Content() {
                 corrected_ids: result.correctedIds.slice(0, 16),
                 // Written to off and not reading it afterwards.
                 not_put_back_ids: result.notPutBack?.recordIds.slice(0, 16) ?? [],
+                went_back_ids: wentBack.slice(0, 16).map((state) => state.record_id),
                 // Off, on in the game and not this call's to write: what a report that
                 // a cheat stayed on after Disable all would have to be read from.
                 left_on_in_game: leftOnInGame.length,
@@ -19866,15 +19959,8 @@ function Content() {
             // "off" it is replayed under a running script as the cheat on. Values
             // are kept; Auto-load writes none for a record whose script stays off.
             // So is one a script allocates from elsewhere in the table, and any other
-            // the game does not read at its off key now: a key nothing was seen to
-            // hold is one the next Auto-load would write for the first time, and for
-            // a flag not proven safe that is the write this call left out.
-            const readsOff = new Set(finalState.results.flatMap((state) => {
-                const off = state.record_id === null ? null : switchValueFor(controlById.get(state.record_id), false);
-                return off !== null && state.ok && state.value !== null && sameWrittenValue(state.value, off) ? [state.record_id] : [];
-            }));
-            const offWithNoKey = new Set([...touched].filter((recordId) => !readsOff.has(recordId) || allocated.has(recordId)
-                || sitsInsideScript(controlById.get(recordId), controls)));
+            // the game does not read at its off key now.
+            const offWithNoKey = offKeysNotHeld(touched, finalState.results, controls, allocated);
             // The scripts that hold records are dropped from what is remembered,
             // since nothing under them is on. A value with values under it is a cheat
             // and is remembered off like one, with the value it held kept.
@@ -19909,6 +19995,11 @@ function Content() {
             // next Auto-load would bring it all back for one flag the game refused.
             if (result.notPutBack)
                 throw result.notPutBack.error;
+            if (wentBack.length > 0) {
+                const named = wentBack.slice(0, 3).map((state) => `\u201c${controlRowLabel(controlById.get(state.record_id))}\u201d`).join(", ");
+                throw new Error(`Every cheat was switched off, but the game did not keep the off value of ${named}`
+                    + `${wentBack.length > 3 ? ` and ${wentBack.length - 3} more` : ""}, so ${wentBack.length === 1 ? "that cheat" : "those cheats"} may still be running in the game.`);
+            }
             toaster.toast({
                 title: "CE Decky",
                 body: disableAllSummary(result.deactivated, result.corrected),

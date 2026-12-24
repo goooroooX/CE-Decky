@@ -115,6 +115,11 @@ class SessionDescriptor:
     # because it reads a record and never the table's own labels, so it is
     # carried from the same inspection the user reviewed.
     switch_off: tuple[tuple[int, str], ...] = ()
+    # The script whose memory such a record stands in, by the record's ID, for
+    # the ones a script of the table allocates. Once that script is off the
+    # address is nobody's, and only the bridge can say so at the moment it
+    # would write. Absent for the game's own memory.
+    switch_off_owners: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -378,6 +383,7 @@ class SessionStore:
             startup=tuple(effective_startup_plan(profile, inspection)),
             is_shortcut=profile.is_shortcut,
             switch_off=switch_off_values(inspection),
+            switch_off_owners=switch_off_owners(inspection),
             # From the same inspection the user reviewed and consented to, so
             # the bridge does not have to read the table again to know whether
             # Cheat Engine has a question to ask about it.
@@ -968,6 +974,9 @@ def render_descriptor(descriptor: SessionDescriptor) -> bytes:
             action.record_id, action.kind, percent_encode(action.value), "1" if action.proof else "0"))
     if len(descriptor.switch_off) > MAX_SWITCH_OFF_VALUES:
         raise ValueError("too many switch off values")
+    owners = dict(descriptor.switch_off_owners)
+    if len(owners) != len(descriptor.switch_off_owners) or not owners.keys() <= {record_id for record_id, _ in descriptor.switch_off}:
+        raise ValueError("switch off owner is repeated or has no switch off value")
     seen_switch: set[int] = set()
     for record_id, value in descriptor.switch_off:
         _record_id(record_id)
@@ -976,7 +985,10 @@ def render_descriptor(descriptor: SessionDescriptor) -> bytes:
         seen_switch.add(record_id)
         if not value or utf8_len(value) > MAX_RUNTIME_COMMAND_VALUE_BYTES:
             raise ValueError("switch off value is empty or too large")
-        lines.append("S\t{}\t{}".format(record_id, percent_encode(value)))
+        line = "S\t{}\t{}".format(record_id, percent_encode(value))
+        if record_id in owners:
+            line += "\t{}".format(_record_id(owners[record_id]))
+        lines.append(line)
     return _bounded_lines(lines)
 
 
@@ -985,6 +997,7 @@ def parse_descriptor(data: bytes) -> SessionDescriptor:
     fields: dict[str, str] = {}
     startup: list[StartupAction] = []
     switch_off: list[tuple[int, str]] = []
+    switch_off_owners: list[tuple[int, int]] = []
     seen_startup: set[tuple[int, str]] = set()
     seen_switch: set[int] = set()
     for line in lines[1:]:
@@ -1017,7 +1030,7 @@ def parse_descriptor(data: bytes) -> SessionDescriptor:
             startup.append(StartupAction(rid, kind, value, (), proof))
             if len(startup) > MAX_STARTUP_ACTIONS:
                 raise ValueError("too many startup actions")
-        elif parts[0] == "S" and len(parts) == 3:
+        elif parts[0] == "S" and len(parts) in (3, 4):
             rid = _parse_int(parts[1], "MemoryRecord ID", allow_zero=True, max_value=0x7FFFFFFF)
             value = percent_decode(parts[2])
             if not value:
@@ -1026,6 +1039,8 @@ def parse_descriptor(data: bytes) -> SessionDescriptor:
                 raise ValueError("duplicate switch off value for MemoryRecord")
             seen_switch.add(rid)
             switch_off.append((rid, value))
+            if len(parts) == 4:
+                switch_off_owners.append((rid, _parse_int(parts[3], "MemoryRecord ID", allow_zero=True, max_value=0x7FFFFFFF)))
             if len(switch_off) > MAX_SWITCH_OFF_VALUES:
                 raise ValueError("too many switch off values")
         else:
@@ -1054,6 +1069,7 @@ def parse_descriptor(data: bytes) -> SessionDescriptor:
         startup=tuple(startup),
         is_shortcut=None if "is_shortcut" not in fields else _parse_bool(fields["is_shortcut"], "is_shortcut"),
         switch_off=tuple(switch_off),
+        switch_off_owners=tuple(switch_off_owners),
         table_has_lua=None if "table_has_lua" not in fields else _parse_bool(fields["table_has_lua"], "table_has_lua"),
     )
 
@@ -2108,6 +2124,31 @@ def switch_off_values(inspection: TableInspection) -> tuple[tuple[int, str], ...
     # carry thousands of one-bit fields of the game's own data beside them.
     kept = (record_id for _owned, _list, record_id in sorted(order)[:MAX_SWITCH_OFF_VALUES])
     return tuple(sorted((record_id, found[record_id]) for record_id in kept))
+
+
+def switch_off_owners(inspection: TableInspection) -> tuple[tuple[int, int], ...]:
+    """The script each flag of `switch_off_values` stands in the memory of, where one of the table's allocates it.
+
+    The stop asks for it at the moment it would write: a script can be off
+    already with its flag still on, wherever the table files the flag, and what
+    the record reads then is nothing or somebody else's. A flag the inspector
+    named no script for stands on the nearest one around it, which is where it
+    was found safe to write.
+    """
+    by_id: dict[int, object] = {}
+    for control in inspection.controls:
+        if control.id is not None:
+            by_id.setdefault(control.id, control)
+    found = []
+    for record_id, _off in switch_off_values(inspection):
+        control = by_id[record_id]
+        if not control.script_owned:
+            continue
+        around = _enclosing_script_ids(control, by_id)
+        owner_id = control.owner_script_id if control.owner_script_id is not None else around[-1] if around else None
+        if owner_id is not None:
+            found.append((record_id, owner_id))
+    return tuple(found)
 
 
 def script_switch_ids(inspection: TableInspection) -> tuple[int, ...]:

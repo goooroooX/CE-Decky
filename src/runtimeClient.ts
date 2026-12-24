@@ -27,6 +27,8 @@ export interface DeactivateAllResult {
   /** Records already off that still held their on key, written back to their off key. */
   corrected: number;
   correctedIds: readonly number[];
+  /** Every record written to its off key that read it straight afterwards. */
+  writtenOffIds: readonly number[];
   /**
    * Switches that did not read their off key after it was written, and what to
    * say about the first. Handed back rather than thrown, because everything
@@ -1030,7 +1032,18 @@ export async function applyRuntimeSelection(
     return (any ? scripts.some(runs) : scripts.every((recordId) => runs(recordId) || switchedOnHere.has(recordId)))
       ? [] : [state.record_id];
   }));
-  const wantedOf = (state: RuntimeDesiredState) => addressGone.has(state.record_id) ? null : wantedValue(state);
+  // And what goes off while Cheat Engine reads nothing at it: there is no
+  // address to write the off key to. Only the key of a switch, which is the
+  // table's; a value the user typed is still owed an answer. Found on the read
+  // each write is sent from, so for one that waits for a script, after it.
+  const readsNoAddress = new Set<number>();
+  const noteUnreadable = (state: RuntimeDesiredState | undefined, result: RuntimeResult | undefined): boolean => {
+    if (!state || !result || state.active !== false || !state.switch_values || wantedOf(state) === null || !readsNothing(result)) return false;
+    readsNoAddress.add(state.record_id);
+    return true;
+  };
+  const wantedOf = (state: RuntimeDesiredState) =>
+    addressGone.has(state.record_id) || readsNoAddress.has(state.record_id) ? null : wantedValue(state);
   const missing = new Set(before.unavailable.flatMap((result) => result.record_id === null ? [] : [result.record_id]));
   const alreadyAbsentOff = new Set<number>();
   const deferred: RuntimeDesiredState[] = [];
@@ -1038,6 +1051,7 @@ export async function applyRuntimeSelection(
   // is released with the rest and written once that script has run.
   const releasedFirst = new Set<number>();
   for (const desired of ordered) {
+    if (!waitsForAScriptHere(desired)) noteUnreadable(desired, current.get(desired.record_id));
     if (waitsForAScriptHere(desired) && (desired.active !== false || wantedOf(desired) !== null)) {
       deferred.push(desired);
       if (desired.active === false) releasedFirst.add(desired.record_id);
@@ -1091,6 +1105,8 @@ export async function applyRuntimeSelection(
   const settle = (batch: RuntimeBatchResult) => {
     for (const result of batch.results) {
       if (result.ok) continue;
+      // The address went between the read and the write: off, and no key.
+      if (result.active === false && noteUnreadable(byId.get(result.record_id ?? -1), result)) continue;
       // A switch-on whose address resolved to nothing is the same kind of
       // answer: about this one cheat, so the rest of the call goes on as it
       // did when the bridge reported both under one code.
@@ -1194,6 +1210,7 @@ export async function applyRuntimeSelection(
         if (result.record_id === null) continue;
         const desired = stillMissing.get(result.record_id);
         if (!desired) continue;
+        noteUnreadable(desired, result);
         pending.push(...commandsFor(desired, result));
         stillMissing.delete(result.record_id);
       }
@@ -1271,7 +1288,7 @@ export async function applyRuntimeSelection(
     // left to read, and the write was answered while there was.
     const wentWithScript = desired.active === false && desired.before !== undefined && deliberatelyOff.has(desired.before)
       && displayableControlValue(result.value) === null;
-    if (wanted !== null && !wentWithScript && !holdsWritten(result.value, wanted)) {
+    if (wanted !== null && !wentWithScript && !noteUnreadable(desired, result) && !holdsWritten(result.value, wanted)) {
       const name = desired.label ?? `MemoryRecord ${result.record_id}`;
       throw new RuntimeOperationError(
         desired.held_off
@@ -1337,12 +1354,12 @@ export async function applyRuntimeSelection(
     })),
   ];
   const offNotWritten = disabling.flatMap((state) =>
-    wantedValue(state) !== null && (addressGone.has(state.record_id) || alreadyAbsentOff.has(state.record_id) || blocked.has(state.record_id))
+    wantedValue(state) !== null && (wantedOf(state) === null || alreadyAbsentOff.has(state.record_id) || blocked.has(state.record_id))
       ? [state.record_id] : []);
   if (offNotWritten.length > 0) {
     logUi("runtime.released_without_off_key", {
       app_id: appId, count: offNotWritten.length, record_ids: offNotWritten.slice(0, 16),
-      scripts_not_running: ordered.filter((state) => addressGone.has(state.record_id)).length,
+      scripts_not_running: addressGone.size, reads_nothing: readsNoAddress.size,
     });
   }
   return {
@@ -1391,7 +1408,7 @@ export async function deactivateAllActiveControls(
   }
   if (unique.length === 0) {
     const empty = await queryRuntimeControls(appId, []);
-    return { queried: 0, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], envelope: empty.envelope };
+    return { queried: 0, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: empty.envelope };
   }
 
   let queried: Awaited<ReturnType<typeof runForRecordChunks>>;
@@ -1458,11 +1475,12 @@ export async function deactivateAllActiveControls(
   const staleAllocated = holdingOn.filter((recordId) => allocated(recordId) && addressIsLive(recordId));
   const staleOff = holdingOn.filter((recordId) => !allocated(recordId));
   const correctedIds: number[] = [];
+  const writtenOffIds: number[] = [];
   // Said once everything else is done: what one flag refused is no reason to
   // leave the scripts running or another flag at its on value.
   const notPutBack: { recordId: number; error: RuntimeOperationError }[] = [];
   if (activeIds.length === 0 && staleOff.length === 0 && staleAllocated.length === 0) {
-    return { queried: unique.length, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], envelope: queried.envelope };
+    return { queried: unique.length, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: queried.envelope };
   }
 
   let verified: Awaited<ReturnType<typeof runForRecordChunks>> = queried;
@@ -1521,7 +1539,10 @@ export async function deactivateAllActiveControls(
           // that the assignment was made, whatever the game holds after it.
           if (!result.ok || !holdsWritten(result.value, offValues.get(result.record_id)!)) {
             notPutBack.push({ recordId: result.record_id, error: notPutBackError(result, stale, batchEnvelope) });
-          } else if (stale) correctedIds.push(result.record_id);
+            continue;
+          }
+          writtenOffIds.push(result.record_id);
+          if (stale) correctedIds.push(result.record_id);
         }
       },
       from,
@@ -1606,6 +1627,7 @@ export async function deactivateAllActiveControls(
     deactivatedIds: activeIds,
     corrected: correctedIds.length,
     correctedIds,
+    writtenOffIds,
     ...(notPutBack.length > 0 ? { notPutBack: { recordIds: notPutBack.map((item) => item.recordId), error: notPutBack[0].error } } : {}),
     envelope,
   };

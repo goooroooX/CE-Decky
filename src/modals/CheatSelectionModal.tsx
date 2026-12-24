@@ -59,6 +59,7 @@ import {
   unusedActiveScripts,
   rememberedScriptChoices,
   activeCheatsUnder,
+  offKeysNotHeld,
   offWithoutSwitchKeys,
   absentUnderStoppedScripts,
   addressStands,
@@ -185,6 +186,22 @@ interface Props {
   onCancel: () => void;
 }
 
+/** What `onApplied` is still owed after an Apply it did not save. */
+interface UnsavedChoices {
+  remembered: StartupPreference[];
+  leftOn: readonly TableControl[];
+  refused: readonly RefusedActivation[];
+  configurationOnly: boolean;
+}
+
+/** Of the cheats an earlier Apply left on, once each, those the game still reads on. */
+function stillLeftOn(
+  left: readonly TableControl[], results: ReadonlyMap<number | null, RuntimeResult>,
+): TableControl[] {
+  return [...new Map(left.map((control) => [control.id, control])).values()].filter((control) =>
+    sameWrittenValue(results.get(control.id)?.value ?? "", control.switch_on_value ?? ""));
+}
+
 export function CheatSelectionModal({ appId, inspection, live, liveUnavailableReason = null, autoloadEnabled, pinned, startupPreferences, rememberedPreferences, configuredValues, onApplied, onCompatibilityConfirmed, onTogglePin, onSaveConfiguredValues, onTableRefused, onValidateStartupPlan, onSnapshot, onSnapshotInvalidated, onCancel }: Props) {
   useUiSurface("CheatSelectionModal", inspection.sha256);
   // Every path that reads or writes the running session asks this, never `live`
@@ -256,6 +273,17 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     durableChanged: boolean;
     durableUnknown: boolean;
   } | null>(null);
+  /**
+   * What an Apply left in the game and could not save for this table.
+   *
+   * Reading the game back clears the edits that are in it by then, so what they
+   * were was lost: the next Apply had nothing touched, reported success and
+   * saved the selection from before both. Until one is saved, this stands for
+   * the saved choices everywhere this screen reads them, and what else that
+   * Apply had to say is said by the one that saves it.
+   */
+  const [unsaved, setUnsaved] = useState<UnsavedChoices | null>(null);
+  const savedChoices = unsaved?.remembered ?? rememberedPreferences;
   const notePartialCommit = (next: Partial<{ runtimeChanged: boolean; durableChanged: boolean; durableUnknown: boolean }>) =>
     setPartialCommit((current) => ({
       runtimeChanged: false, durableChanged: false, durableUnknown: false, ...current, ...next,
@@ -323,7 +351,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
   // A saved value its read-only list does not declare is never written, so it
   // never stands for the row's value either: the row falls through to what the
   // game holds, and the open row says the saved one is not used.
-  const resolvedValue = (recordId: number, live: string | null | undefined, remembered: readonly StartupPreference[] = rememberedPreferences): string | null => {
+  const resolvedValue = (recordId: number, live: string | null | undefined, remembered: readonly StartupPreference[] = savedChoices): string | null => {
     const control = controlById.get(recordId);
     const saved = (value: string | null | undefined) => control ? declaredValue(control, value ?? null) : value;
     return pinnedControlValue(
@@ -354,7 +382,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     states: Record<number, StagedState>,
     results: readonly RuntimeResult[],
     unavailable: readonly RuntimeResult[],
-    remembered: readonly StartupPreference[] = rememberedPreferences,
+    remembered: readonly StartupPreference[] = savedChoices,
   ): Record<number, StagedState> => {
     for (const recordId of absentUnderStoppedScripts(safeControls, results, unavailable)) {
       if (recordId in states) continue;
@@ -653,7 +681,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
    */
   const hasSavedChoice = (recordId: number): boolean => offeredIds.includes(recordId)
     || configuredByIdRef.current.has(recordId)
-    || [...startupPreferences, ...rememberedPreferences].some((item) => item.record_id === recordId);
+    || [...startupPreferences, ...savedChoices].some((item) => item.record_id === recordId);
 
   const touchActive = (recordId: number, active: boolean) => {
     if (applyingRef.current || pinningRef.current) return;
@@ -706,9 +734,10 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
    * A failure before any command took effect is the ordinary transient case, so
    * the staged edits survive it and Apply can simply be pressed again. Only a
    * confirmed difference from the last confirmed state adopts the live answer
-   * and labels the outcome partial.
+   * and labels the outcome partial. That answer is returned, and nothing where
+   * there is none or it differs in nothing.
    */
-  const reconcileLiveState = async (): Promise<boolean> => {
+  const reconcileLiveState = async (): Promise<RuntimeResult[] | null> => {
     const previousValues = currentValuesRef.current;
     let observed;
     try {
@@ -725,7 +754,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       logUiFailure("cheats.reconcile_failed", cause, { appId });
       liveStateUnknownRef.current = true;
       notePartialCommit({ runtimeChanged: true });
-      return true;
+      return null;
     }
     liveStateUnknownRef.current = false;
     setUnavailableRecords(new Set(
@@ -747,7 +776,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     noteCurrentValues(observed.results);
     onSnapshot?.([...observed.results, ...observed.unavailable], observed.envelope);
     setLastConfirmed(reconciled);
-    if (!changed) return false;
+    if (!changed) return null;
     setStaged(reconciled);
     setTouchedActive(new Set<number>());
     // The form now shows what the game holds rather than the offer, so the row
@@ -756,7 +785,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     setOfferedIds([]);
     setTouchedValues(new Set<number>());
     notePartialCommit({ runtimeChanged: true });
-    return true;
+    return observed.results;
   };
 
   const apply = async () => {
@@ -772,6 +801,10 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     // close prompt used to offer to "discard".
     let committedDurable = false;
     let mutatedRuntime = false;
+    // The selection the game was confirmed to hold, once there is one, and
+    // before that how to read it out of what the game is found holding.
+    let confirmedChoices: UnsavedChoices | null = null;
+    let choicesIn: ((results: readonly RuntimeResult[]) => UnsavedChoices) | null = null;
     const operation = startUiOperation("cheats.apply", { app_id: appId, table_sha: inspection.sha256, active_changes: touchedActive.size, value_changes: touchedValues.size });
     // Started where the `finally` below is certain to clear it: one left running
     // would mark the next Apply as long before it had begun.
@@ -872,7 +905,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       // user's for the same reason, unless this Apply switches it off.
       const chosen = new Set([
         ...[...touchedActive].filter((recordId) => effective[recordId]?.active === true),
-        ...[...rememberedScriptChoices(safeControls, rememberedPreferences)]
+        ...[...rememberedScriptChoices(safeControls, savedChoices)]
           .filter((recordId) => effective[recordId]?.active !== false),
       ]);
       // Off now and on before, read from what is running rather than from what
@@ -987,7 +1020,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         ...[...effectiveTouchedActive].filter((recordId) => effective[recordId]?.active === true && onlyValueOf(recordId) !== null),
       ]);
       const prospectiveRemembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(
-        safeControls, stagedStates, rememberedPreferences, effectiveTouchedActive, writtenValues, pluginManaged,
+        safeControls, stagedStates, savedChoices, effectiveTouchedActive, writtenValues, pluginManaged,
       ), offWithNoKey, safeControls));
       const budgetError = rememberedSelectionBudgetError(startupPreferences, prospectiveRemembered);
       if (budgetError) throw new Error(budgetError);
@@ -1039,7 +1072,8 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         // returned made a failed write look saved: Back then closed without the
         // unsaved-change confirmation and the choices were lost.
         setStaged(effective);
-        await onApplied(prospectiveRemembered, null, undefined, effectiveTouchedActive.size === 0);
+        await onApplied(prospectiveRemembered, null, undefined, effectiveTouchedActive.size === 0 && unsaved === null);
+        setUnsaved(null);
         setLastConfirmed(effective);
         setTouchedActive(new Set<number>());
         setTouchedValues(new Set<number>());
@@ -1176,6 +1210,24 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         onSnapshotInvalidated?.();
         mutatedRuntime = true;
       }
+      // Of what this press asked for, only what the game was then found to
+      // hold: the rest did not happen, and stays as it was saved. A record that
+      // is not there was asked off and is.
+      const configurationOnly = desired.length === 0 && (unsaved?.configurationOnly ?? true);
+      choicesIn = (results) => {
+        const now = new Map(results.map((result) => [result.record_id, result]));
+        const took = new Set([...effectiveTouchedActive].filter((recordId) =>
+          (now.get(recordId)?.active ?? false) === effective[recordId]?.active));
+        return {
+          remembered: withoutClearedValues(offWithoutSwitchKeys(
+            rememberedSelection(safeControls, results, savedChoices, took, new Set<number>(), pluginManaged),
+            offKeysNotHeld(new Set([...took].filter((recordId) => effective[recordId]?.active === false)), results, safeControls, allocated),
+            safeControls,
+          )),
+          leftOn: stillLeftOn([...leftOnRef.current, ...unsaved?.leftOn ?? []], now),
+          refused: unsaved?.refused ?? [], configurationOnly: false,
+        };
+      };
       const confirmed = await applyRuntimeSelection(
         appId, desired, (answered, total) => setApplyProgress({ answered, total }),
       );
@@ -1232,7 +1284,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
         return displayableControlValue(result.value) === null && typed !== null ? { ...result, value: typed } : result;
       });
       const remembered = withoutClearedValues(offWithoutSwitchKeys(rememberedSelection(
-        safeControls, rememberedStates, rememberedPreferences, effectiveTouchedActive, writtenValues, pluginManaged,
+        safeControls, rememberedStates, savedChoices, effectiveTouchedActive, writtenValues, pluginManaged,
       ), new Set([...offWithNoKey, ...confirmed.offNotWritten ?? []]), safeControls));
       const finalBudgetError = rememberedSelectionBudgetError(startupPreferences, remembered);
       if (finalBudgetError) {
@@ -1266,7 +1318,17 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       // With no runtime writes there is no mutation baseline to preserve for
       // reconciliation, and a save failure must still show the latest readback.
       if (!mutatedRuntime) noteCurrentValues(finalState.results);
-      await onApplied(remembered, finalState.envelope ?? confirmed.envelope, leftOnRef.current, desired.length === 0, refused);
+      const finallyById = new Map(finalState.results.map((result) => [result.record_id, result]));
+      confirmedChoices = {
+        remembered, configurationOnly,
+        // Of an Apply that was not saved, only what is still so.
+        leftOn: [...leftOnRef.current, ...stillLeftOn(unsaved?.leftOn ?? [], finallyById).filter((control) =>
+          !leftOnRef.current.some((other) => other.id === control.id) && !touchedIds.has(control.id!))],
+        refused: [...refused, ...(unsaved?.refused ?? []).filter((item) =>
+          !touchedIds.has(item.record_id) && finallyById.get(item.record_id)?.active !== true)],
+      };
+      await onApplied(remembered, finalState.envelope ?? confirmed.envelope, confirmedChoices.leftOn, configurationOnly, confirmedChoices.refused);
+      setUnsaved(null);
       noteCurrentValues(finalState.results);
       setLastConfirmed(confirmedState);
       liveStateUnknownRef.current = false;
@@ -1307,7 +1369,9 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
       // Reconciliation reports the runtime half; the durable half is known here
       // and stands on its own. Both are recorded, because one Apply can leave
       // both behind and a single answer described only the live game.
-      if (mutatedRuntime) await reconcileLiveState();
+      const found = mutatedRuntime ? await reconcileLiveState() : null;
+      if (confirmedChoices) setUnsaved(confirmedChoices);
+      else if (found && choicesIn) setUnsaved(choicesIn(found));
       // The durable half is more than this modal's own configured-value write:
       // the parent commits the remembered selection and Auto-load as separate
       // mutations, so a failure of the later one arrives carrying the fact that
@@ -1363,7 +1427,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
     // decline what they never chose.
     const pendingOffer = [...offered].filter((recordId) => !touchedValues.has(recordId)
       && staged[recordId]?.active === true && lastConfirmed[recordId]?.active !== true).length;
-    if (unsavedCount - pendingOffer > 0 || partialCommit) {
+    if (unsavedCount - pendingOffer > 0 || partialCommit || unsaved) {
       setConfirmingClose(true);
       return;
     }
@@ -1473,22 +1537,23 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
               />
             </PanelSectionRow>
           )}
-          {partialCommit && (
+          {(partialCommit || unsaved) && (
             <PanelSectionRow>
               {/* Every surface this Apply reached is named, because it can have
                   reached more than one and closing undoes none of them. */}
               <Field
                 label="Partly applied"
                 description={[
-                  partialCommit.runtimeChanged
+                  partialCommit?.runtimeChanged
                     ? "Some commands were already accepted before this failed, so the rows below show what Cheat Engine actually holds rather than what was staged."
                     : null,
-                  partialCommit.durableChanged
+                  partialCommit?.durableChanged
                     ? "This table's saved configuration was written, so it stays stored and is used the next time this table is loaded."
                     : null,
-                  partialCommit.durableUnknown
+                  partialCommit?.durableUnknown
                     ? "CE Decky could not confirm whether this table's saved state was written; refresh before deciding what to do."
                     : null,
+                  unsaved ? "Press Apply again to save what is on now for this table." : null,
                   "Closing does not undo any of it.",
                 ].filter(Boolean).join(" ")}
               />
@@ -1588,7 +1653,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
                 const keptOutsideList = isExpanded && !touchedValues.has(recordId)
                   ? storedValueOutsideList(control, [
                     configuredByIdRef.current.get(recordId),
-                    ...rememberedPreferences
+                    ...savedChoices
                       .filter((preference) => preference.record_id === recordId)
                       .map((preference) => preference.value),
                   ])
@@ -1804,7 +1869,7 @@ export function CheatSelectionModal({ appId, inspection, live, liveUnavailableRe
               label={unsavedCount > 0
                 ? `${unsavedCount} unapplied change${unsavedCount === 1 ? "" : "s"}`
                 : "Some of this Apply was already committed"}
-              description={partialCommit
+              description={partialCommit || unsaved
                 ? "Discard only drops the edits still on screen; what was already written to Cheat Engine or saved for this table stays as it is."
                 : "Apply them to the running Cheat Engine, or discard them and close."}
               bottomSeparator="none"

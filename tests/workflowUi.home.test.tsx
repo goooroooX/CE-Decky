@@ -602,7 +602,7 @@ describe("Home panel and managed setup", () => {
       .mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve(stale); }))
       .mockResolvedValue(off);
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], envelope: liveRuntime(),
+      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: liveRuntime(),
     });
     await act(async () => { quickAccess.visible = false; quickAccess.listeners.forEach((notify) => notify()); });
     await act(async () => { quickAccess.visible = true; quickAccess.listeners.forEach((notify) => notify()); });

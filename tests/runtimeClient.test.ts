@@ -98,7 +98,7 @@ describe("runtime ACK client", () => {
     api.getRuntimeStatus.mockResolvedValueOnce(live).mockResolvedValueOnce(live);
 
     await expect(applyRuntimeSelection(10, [])).resolves.toEqual({ envelope: live, results: [] });
-    await expect(deactivateAllActiveControls(10, [])).resolves.toEqual({ queried: 0, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], envelope: live });
+    await expect(deactivateAllActiveControls(10, [])).resolves.toEqual({ queried: 0, active: 0, deactivated: 0, deactivatedIds: [], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live });
     expect(api.writeRuntimeCommands).not.toHaveBeenCalled();
   });
 
@@ -1762,12 +1762,11 @@ describe("a flag that waits for the script that allocates it", () => {
     expect(results.find((result) => result.record_id === 2)?.value).toBe("??");
   });
 
-  it("still fails a flag that cannot be read while the script that allocates it runs", async () => {
-    const scriptActive = { value: false };
-    allocatingBridge(scriptActive);
+  it("still fails a value of the user's own that lands on nothing", async () => {
+    allocatingBridge({ value: false });
 
     await expect(applyRuntimeSelection(10, [
-      { record_id: 2, active: false, value: null, structure: ["1"], label: "Flag", switch_values: { on: "1", off: "0" }, before: 1 },
+      { record_id: 2, active: false, value: "50", structure: ["1"], label: "Amount" },
     ])).rejects.toThrow();
   });
 
@@ -1829,6 +1828,56 @@ describe("a flag that waits for the script that allocates it", () => {
       { record_id: 1, active: true, value: null, structure: ["0"], label: "Script" }, { ...waiting, after: [1] }]);
     expect(starting()).toEqual([["set_active", 2, "0"], ["set_active", 1, "1"], ["set_value", 2, "0"]]);
     expect(started.offNotWritten).toBeUndefined();
+  });
+
+  // 1 runs all along and 2 reads as given for each read or answer in turn, the
+  // last of them from then on; 3 is an unrelated cheat of the same press.
+  function readingBridge(reads: string[]) {
+    let generation = 1;
+    const active = new Map([[1, true], [2, true], [3, false]]);
+    const results: any[] = [];
+    let at = 0;
+    api.getRuntimeStatus.mockImplementation(async () => envelope(generation, [...results]));
+    api.writeRuntimeCommands.mockImplementation(async (_appId: number, commands: any[]) => {
+      for (const command of commands) {
+        const id = command.record_id;
+        if (command.kind === "set_active") active.set(id, command.value === "1");
+        const value = id === 2 ? reads[Math.min(at++, reads.length - 1)] : "";
+        const ok = !(command.kind === "set_value" && value === "??");
+        results.push({ generation, record_id: id, ok, active: active.get(id), value, error: ok ? null : "no address", error_code: ok ? null : "mutation_failed" });
+        generation += 1;
+      }
+      return { ok: true, count: commands.length, next_generation: generation };
+    });
+    return () => api.writeRuntimeCommands.mock.calls.flatMap((call: any[]) => call[1])
+      .filter((command: any) => command.kind !== "query").map((command: any) => [command.kind, command.record_id, command.value]);
+  }
+  const fly = { record_id: 3, active: true, value: null, structure: ["2"], label: "Fly" };
+
+  it.each([
+    ["before the press", ["??"], [["set_active", 2, "0"], ["set_active", 3, "1"]]],
+    // Read, then released, then written to nothing.
+    ["before its write", ["1", "1", "??"], [["set_active", 2, "0"], ["set_value", 2, "0"], ["set_active", 3, "1"]]],
+    ["before it is checked", ["1", "1", "0", "??"], [["set_active", 2, "0"], ["set_value", 2, "0"], ["set_active", 3, "1"]]],
+  ])("switches off one that reads nothing %s with no key, and finishes the press", async (_when, reads, commands) => {
+    const sent = readingBridge(reads);
+    const { offNotWritten, results } = await applyRuntimeSelection(10, [flagOff({ scripts: [1], any: false }), fly]);
+    expect(sent()).toEqual(commands);
+    expect(offNotWritten).toEqual([2]);
+    expect(results.find((result) => result.record_id === 3)?.active).toBe(true);
+  });
+
+  it("still fails one that reads its on key after its off key was written", async () => {
+    readingBridge(["1", "1", "0", "1"]);
+    await expect(applyRuntimeSelection(10, [flagOff({ scripts: [1], any: false }), fly])).rejects.toThrow(/kept 1 instead of 0/);
+  });
+
+  it("writes no key after a script this call starts where the flag still reads nothing", async () => {
+    const sent = readingBridge(["1", "1", "??"]);
+    const { before: _before, stands_on: _stands, ...waiting } = flagOff({ scripts: [3], any: false });
+    const { offNotWritten } = await applyRuntimeSelection(10, [{ ...waiting, after: [3] }, fly]);
+    expect(sent()).toEqual([["set_active", 2, "0"], ["set_active", 3, "1"]]);
+    expect(offNotWritten).toEqual([2]);
   });
 
   it("needs every script a flag stands on, and one it was not told of is not running", async () => {

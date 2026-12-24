@@ -3367,6 +3367,29 @@ export function offWithoutSwitchKeys(
 }
 
 /**
+ * Of the switches that went off (`wentOff`), those whose off key was not seen
+ * to hold where it can be trusted: read back as anything else, unreadable or
+ * gone, or standing in a script's memory. A key nothing was seen to hold is one
+ * the next Auto-load would write for the first time, and for a flag not proven
+ * safe to switch off that is the write that was left out.
+ */
+export function offKeysNotHeld(
+  wentOff: ReadonlySet<number>,
+  states: readonly RuntimeStateLike[],
+  controls: readonly TableControl[],
+  allocated: ReadonlySet<number>,
+): Set<number> {
+  const stateById = new Map(states.map((state) => [state.record_id, state]));
+  return new Set(controls.flatMap((control) => {
+    if (control.id === null || !wentOff.has(control.id)) return [];
+    const off = switchValueFor(control, false);
+    const value = stateById.get(control.id)?.value ?? null;
+    const held = off !== null && value !== null && sameWrittenValue(value, off);
+    return held && !allocated.has(control.id) && !sitsInsideScript(control, controls) ? [] : [control.id];
+  }));
+}
+
+/**
  * Enclosing scripts this change leaves on with nothing under them on, deepest
  * first.
  *

@@ -139,6 +139,12 @@ local function record_proxy(definition)
       local other = state.records[definition.activates_on_disable]
       if other then other.Active = true end
     end
+    -- And one that switches another record off, as a script that takes the one
+    -- it was built on down with it does.
+    if not value and definition.deactivates_on_disable then
+      local other = state.records[definition.deactivates_on_disable]
+      if other then other.Active = false end
+    end
     if backing.Active then state.events[#state.events + 1] = "activate " .. tostring(definition.id) end
     -- Switching on a script is what creates the records inside it.
     if backing.Active then

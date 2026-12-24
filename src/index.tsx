@@ -90,7 +90,7 @@ import { canAutoImportLocalMember, forgetAllRejectedArtifacts } from "./tableImp
 import { isDeckyFilePickerCancellation } from "./deckyFilePicker";
 import { DIFFERENT_BUILD_EXPLANATION, type RefusedActivation, EVERY_PATTERN_FOUND, NO_PATTERNS_SCANNED, MAX_LIVE_CONTROLS, RuntimeOperationError, RuntimeQueryAbortedError, applyRuntimeSelection, deactivateAllActiveControls, queryReadingInertScripts, queryRuntimeControlsPartial, sendRuntimeCommandAndWait } from "./runtimeClient";
 import { aggregateTableHolders, tableHolderIds, tableOwnerNames } from "./tableHolders";
-import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, sitsInsideScript, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, switchValueFor, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, scriptsBehind, standsOn, scriptsToWaitFor, scriptToGoOffBefore, heldByAnother, sameWrittenValue, soleListedValue, switchDisagreement, switchesStillTyped, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
+import { PANEL_CATCH_UP_DELAY_MS, absentLiveTarget, autoloadSettleRemainingMs, absentUnderStoppedScripts, activeCheatsUnder, disableAllSummary, offWithoutSwitchKeys, rememberedScriptChoices, recordsWaitingForScripts, defaultTargetProcess, withoutWineRuntimeProcesses, panelUpdateOffer, antiCheatBlockedReason, blockedTableLookups, controlNeedsValueInput, controlRowLabel, switchOffValues, offKeysNotHeld, displayableControlValue, switchValuesFor, switchesToHoldOff, switchesLeftOn, leftOnSentence, dirtyRunRefusal, dirtyRunNotice, stopLeftChangedNotice, type OwnedStopVerdict, gamesOnThisDevice, providerDisplayName, refusedStartupEnable, divergentLiveTarget, enclosingControlIds, launchOwnership, inactiveAncestorControls, isExactAttachedRuntime, isExactRuntimeSession, importedTableArtifacts, isValidProcessBasename, latestRuntimeResult, localTableArtifacts, ambiguousScanFinding, missingScanFinding, pinnedCheatRows, pinnedControlValue, declaredValue, settingsForStartedScripts, scriptsBehind, standsOn, scriptsToWaitFor, scriptToGoOffBefore, heldByAnother, sameWrittenValue, soleListedValue, switchDisagreement, switchesStillTyped, pinnedMissingCount, rememberedSelection, rememberedSelectionBudgetError, safeActionableControls, scriptListedControlIds, selfTestSummary, tableSourceLabel, unusedActiveScripts, withoutKnownLaunchers } from "./uiModel";
 import { HomePanel } from "./components/HomePanel";
 import { PLUGIN_DIALOG_CLASS, focusFirstEnabled } from "./components/PanelDensity";
 import { showActionFailure, showCheatsNotSwitchedOn } from "./modals/ActionFailureModal";
@@ -3698,6 +3698,13 @@ function Content() {
         return control && state.record_id !== null && state.active === false
           && switchDisagreement(control, false, state.value) !== null ? [state.record_id] : [];
       });
+      // Written off and read back so, and something else by the time everything
+      // was read again: the game put it back. Not one in a script's memory,
+      // which is gone with the scripts, nor one that reads nothing now, nor one
+      // this call wrote nothing to, which it says nothing about.
+      const wentBack = finalState.results.filter((state) => state.record_id !== null && state.ok
+        && result.writtenOffIds.includes(state.record_id) && !allocated.has(state.record_id)
+        && displayableControlValue(state.value) !== null && !sameWrittenValue(state.value!, offValues.get(state.record_id)!));
       logUi("cheats.disable_all_remembered", {
         app_id: game.appId,
         deactivated: result.deactivatedIds.length,
@@ -3709,6 +3716,7 @@ function Content() {
         corrected_ids: result.correctedIds.slice(0, 16),
         // Written to off and not reading it afterwards.
         not_put_back_ids: result.notPutBack?.recordIds.slice(0, 16) ?? [],
+        went_back_ids: wentBack.slice(0, 16).map((state) => state.record_id),
         // Off, on in the game and not this call's to write: what a report that
         // a cheat stayed on after Disable all would have to be read from.
         left_on_in_game: leftOnInGame.length,
@@ -3720,15 +3728,8 @@ function Content() {
       // "off" it is replayed under a running script as the cheat on. Values
       // are kept; Auto-load writes none for a record whose script stays off.
       // So is one a script allocates from elsewhere in the table, and any other
-      // the game does not read at its off key now: a key nothing was seen to
-      // hold is one the next Auto-load would write for the first time, and for
-      // a flag not proven safe that is the write this call left out.
-      const readsOff = new Set(finalState.results.flatMap((state) => {
-        const off = state.record_id === null ? null : switchValueFor(controlById.get(state.record_id)!, false);
-        return off !== null && state.ok && state.value !== null && sameWrittenValue(state.value, off) ? [state.record_id!] : [];
-      }));
-      const offWithNoKey = new Set([...touched].filter((recordId) => !readsOff.has(recordId) || allocated.has(recordId)
-        || sitsInsideScript(controlById.get(recordId)!, controls)));
+      // the game does not read at its off key now.
+      const offWithNoKey = offKeysNotHeld(touched, finalState.results, controls, allocated);
       // The scripts that hold records are dropped from what is remembered,
       // since nothing under them is on. A value with values under it is a cheat
       // and is remembered off like one, with the value it held kept.
@@ -3766,6 +3767,11 @@ function Content() {
       // Said only now: everything that did go off is remembered off, or the
       // next Auto-load would bring it all back for one flag the game refused.
       if (result.notPutBack) throw result.notPutBack.error;
+      if (wentBack.length > 0) {
+        const named = wentBack.slice(0, 3).map((state) => `\u201c${controlRowLabel(controlById.get(state.record_id)!)}\u201d`).join(", ");
+        throw new Error(`Every cheat was switched off, but the game did not keep the off value of ${named}`
+          + `${wentBack.length > 3 ? ` and ${wentBack.length - 3} more` : ""}, so ${wentBack.length === 1 ? "that cheat" : "those cheats"} may still be running in the game.`);
+      }
       toaster.toast({
         title: "CE Decky",
         body: disableAllSummary(result.deactivated, result.corrected),

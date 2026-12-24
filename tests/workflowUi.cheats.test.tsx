@@ -696,7 +696,7 @@ describe("Cheat selection workflow", () => {
         runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: after, unavailable });
         return { envelope: live, results: after };
       });
-      const onApplied = vi.fn(async (..._args: any[]) => undefined);
+      const onApplied = overrides.props?.onApplied ?? vi.fn(async (..._args: any[]) => undefined);
       renderCheatModal({ inspection: { ...inspect, total_entries: controls.length, controls, ...overrides.table } as any, onApplied, ...overrides.props });
       await screen.findByTestId(`cheat-row-${controls.at(-1).id}`);
       return {
@@ -863,6 +863,118 @@ describe("Cheat selection workflow", () => {
         expect(remembered.find((one) => one.record_id === 1)).toEqual({ record_id: 1, active: false, value: null });
         cleanup();
       }
+    });
+
+    describe("after an Apply that was not saved", () => {
+      /** The game as it is written to, and a save refused as often as given. */
+      async function openHolding(was: boolean, refusals: number, props: Record<string, any> = {}) {
+        const onApplied = vi.fn(async (..._args: any[]): Promise<any> => undefined);
+        for (let at = 0; at < refusals; at += 1) onApplied.mockRejectedValueOnce(new Error("could not be saved"));
+        await open(own, [reads(1, was, was ? "1" : "0"), reads(3, false)], {
+          props: { rememberedPreferences: [{ record_id: 1, active: was, value: was ? "1" : null }], onApplied, ...props } });
+        const game = new Map([[1, reads(1, was, was ? "1" : "0")], [3, reads(3, false)]]);
+        const answer = () => ({ envelope: liveRuntime(), results: [...game.values()], unavailable: [] });
+        const failing = new Set<number>();
+        runtimeClient.queryRuntimeControlsPartial.mockImplementation(async () => answer());
+        runtimeClient.applyRuntimeSelection.mockReset();
+        runtimeClient.applyRuntimeSelection.mockImplementation(async (_app: number, desired: any[]) => {
+          for (const one of desired) {
+            if (failing.delete(one.record_id)) throw new Error("the game refused it");
+            game.set(one.record_id, reads(one.record_id, one.active, one.record_id === 1 ? (one.active ? "1" : "0") : null));
+          }
+          return answer();
+        });
+        const pressApply = () => fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+        const sent = () => runtimeClient.applyRuntimeSelection.mock.calls.map((call: any) => call[1].map((one: any) => one.record_id));
+        const saved = (at: number) => onApplied.mock.calls[at][0].find((one: any) => one.record_id === 1);
+        return { onApplied, pressApply, sent, saved, failing };
+      }
+
+      it.each([[true, "off"], [false, "on"]])("saves what it did when pressed again, writing nothing twice (was on=%s, goes %s)", async (was) => {
+        const { onApplied, pressApply, sent, saved } = await openHolding(was, 1);
+        press(1);
+        pressApply();
+        await screen.findByText(/could not be saved/);
+        expect(screen.getByText(/Press Apply again to save what is on now for this table/)).toBeTruthy();
+
+        pressApply();
+        await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(2));
+        expect(sent()).toEqual([[1], []]);
+        expect(saved(0)).toMatchObject({ active: !was, value: was ? "0" : "1" });
+        expect(onApplied.mock.calls[1][0]).toEqual(onApplied.mock.calls[0][0]);
+        // It is the press that switched it, and is reported as one.
+        expect(onApplied.mock.calls[1][3]).toBe(false);
+        await waitFor(() => expect(screen.queryByText(/Press Apply again/)).toBeNull());
+      });
+
+      it("adds what was changed since, and lets it be changed back", async () => {
+        const { onApplied, pressApply, sent, saved } = await openHolding(true, 2);
+        press(1);
+        pressApply();
+        await screen.findByText(/could not be saved/);
+        press(3);
+        pressApply();
+        await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(2));
+        await screen.findByText(/could not be saved/);
+        expect(saved(1)).toMatchObject({ active: false });
+        expect(onApplied.mock.calls[1][0]).toContainEqual({ record_id: 3, active: true, value: null });
+
+        press(1);
+        pressApply();
+        await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(3));
+        expect(sent()).toEqual([[1], [3], [1]]);
+        expect(saved(2)).toEqual({ record_id: 1, active: true, value: "1" });
+        expect(onApplied.mock.calls[2][0]).toContainEqual({ record_id: 3, active: true, value: null });
+      });
+
+      it("saves what a press that failed part way did change, and not the rest", async () => {
+        // 3 was on last time, so it is asked for again and stays asked for.
+        const { onApplied, pressApply, sent, saved, failing } = await openHolding(true, 0, {
+          rememberedPreferences: [{ record_id: 1, active: true, value: "1" }, { record_id: 3, active: true, value: null }] });
+        failing.add(3);
+        press(1);
+        pressApply();
+        await screen.findByText(/the game refused it/);
+        expect(onApplied).not.toHaveBeenCalled();
+
+        pressApply();
+        await waitFor(() => expect(onApplied).toHaveBeenCalledOnce());
+        expect(sent().at(-1)).toEqual([]);
+        expect(saved(0)).toMatchObject({ active: false });
+        expect(onApplied.mock.calls[0][0]).toContainEqual({ record_id: 3, active: true, value: null });
+      });
+
+      it("still names what was refused once it is saved", async () => {
+        const { onApplied, pressApply, sent } = await openHolding(true, 1);
+        const refused = [{ record_id: 3, label: "Fly", reason: "it went straight back off" }];
+        const answer = runtimeClient.applyRuntimeSelection.getMockImplementation()!;
+        runtimeClient.applyRuntimeSelection.mockImplementationOnce(async (app: number, desired: any[]) =>
+          ({ ...await answer(app, desired.filter((one) => one.record_id !== 3)), refused }));
+        press(1);
+        press(3);
+        pressApply();
+        await screen.findByText(/could not be saved/);
+        pressApply();
+        await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(2));
+        expect(sent().at(-1)).toEqual([]);
+        expect(onApplied.mock.calls[0][4]).toHaveLength(1);
+        expect(onApplied.mock.calls[1][4]).toEqual(onApplied.mock.calls[0][4]);
+      });
+
+      it("asks before closing for as long as it is not saved", async () => {
+        const onCancel = vi.fn();
+        const { onApplied, pressApply } = await openHolding(true, 2, { onCancel });
+        press(1);
+        pressApply();
+        await screen.findByText(/could not be saved/);
+        // The second press writes nothing to the game and saves nothing either.
+        pressApply();
+        await waitFor(() => expect(onApplied).toHaveBeenCalledTimes(2));
+        await screen.findByText(/could not be saved/);
+        fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        expect(await screen.findByRole("button", { name: "Keep editing" })).toBeTruthy();
+        expect(onCancel).not.toHaveBeenCalled();
+      });
     });
 
     const amount = (structure: string[], more: Record<string, unknown> = {}) => ({

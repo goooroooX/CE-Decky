@@ -1223,7 +1223,7 @@ describe("Durable writes reconcile one mutation at a time", () => {
     api.getRuntimeStatus.mockResolvedValue(live);
     const state = trackedStatus();
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], envelope: live,
+      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live,
     });
     const off = [{ generation: 2, record_id: 7, ok: true, active: false, value: "100", error: null }];
     runtimeClient.queryRuntimeControlsPartial
@@ -1250,7 +1250,7 @@ describe("Durable writes reconcile one mutation at a time", () => {
     api.getRuntimeStatus.mockResolvedValue(live);
     trackedStatus();
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], envelope: live,
+      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live,
     });
     const off = [{ generation: 2, record_id: 7, ok: true, active: false, value: "100", error: null }];
     runtimeClient.queryRuntimeControlsPartial
@@ -1653,7 +1653,7 @@ describe("Unknown durable outcomes are never stated as definite", () => {
     const live = liveRuntime();
     api.getRuntimeStatus.mockResolvedValue(live);
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], envelope: live,
+      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live,
     });
     const off = [{ generation: 2, record_id: 7, ok: true, active: false, value: "100", error: null }];
     runtimeClient.queryRuntimeControlsPartial

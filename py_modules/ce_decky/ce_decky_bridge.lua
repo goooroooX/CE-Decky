@@ -360,6 +360,7 @@ local function parseDescriptor(data)
   local startup = {}
   local startupSeen = {}
   local switchOff = {}
+  local switchOffOwner = {}
   local switchOffCount = 0
   local allowed = {
     session_id = true, app_id = true, is_shortcut = true, ce_sha256 = true, table_sha256 = true,
@@ -395,7 +396,7 @@ local function parseDescriptor(data)
       if startupSeen[startupKey] then return nil, "duplicate startup action" end
       startupSeen[startupKey] = true
       startup[#startup + 1] = { record_id = rid, kind = parts[3], value = decoded, proof = proof }
-    elseif parts[1] == "S" and #parts == 3 then
+    elseif parts[1] == "S" and (#parts == 3 or #parts == 4) then
       -- The key this record is switched off at. Releasing a frozen record
       -- leaves the value it was frozen at in the game, so a quiesce that only
       -- released them would report every flag down with every flag still on.
@@ -406,6 +407,11 @@ local function parseDescriptor(data)
       if not decoded then return nil, err end
       if decoded == "" or #decoded > MAX_COMMAND_VALUE_BYTES then return nil, "invalid switch off value" end
       if switchOff[rid] ~= nil then return nil, "duplicate switch off value" end
+      if #parts == 4 then
+        -- The script whose memory it stands in, for a flag of the table's own.
+        switchOffOwner[rid] = canonicalInteger(parts[4], true, MAX_RECORD_ID)
+        if not switchOffOwner[rid] then return nil, "invalid switch off owner" end
+      end
       switchOff[rid] = decoded
       switchOffCount = switchOffCount + 1
     else
@@ -448,6 +454,7 @@ local function parseDescriptor(data)
   end
   fields.startup = startup
   fields.switch_off = switchOff
+  fields.switch_off_owner = switchOffOwner
   return fields
 end
 
@@ -1508,7 +1515,9 @@ local function recordDepth(record)
   return depth
 end
 
-local function activeRecordsToQuiesce()
+-- Every script met switched on is added to `scripts` by its ID, which is what
+-- `switchOffValue` asks whether a flag's memory is still there.
+local function activeRecordsToQuiesce(scripts)
   local count = addressListCount()
   if not count then return nil end
   local found = {}
@@ -1544,6 +1553,10 @@ local function activeRecordsToQuiesce()
           name = numeric or ("the record at position " .. tostring(index)),
           depth = recordDepth(record), script = isScriptRecord(record),
         }
+        if numeric ~= nil and found[#found].script then
+          scripts[numeric] = scripts[numeric] or {}
+          table.insert(scripts[numeric], record)
+        end
       end
     end
   end
@@ -1567,12 +1580,26 @@ local function markUnsettled(run, id)
   run.unsettled[#run.unsettled + 1] = id or "?"
 end
 
--- The key this record is switched off at, where its own table declares one.
-local function switchOffValue(id)
+-- The key this record is to be written off at, where its own table declares one
+-- and the address it would be written at is still its own.
+--
+-- A flag the table's own script allocates has an address only while that script
+-- runs, and the script can be off with the flag still on: switched off before
+-- the stop, or by another script's `[DISABLE]` during it. What the record reads
+-- then is nothing, or what is left in memory given back to the game, so a write
+-- there fails for a game that is clean or lands on something else. Asked of the
+-- script itself at that moment; one no walk met switched on is not running, and
+-- one that cannot answer is not known to be.
+local function switchOffValue(run, id)
   if id == nil then return nil end
-  local values = state.descriptor.switch_off
-  if not values then return nil end
-  return values[id]
+  local off = (state.descriptor.switch_off or {})[id]
+  local owner = (state.descriptor.switch_off_owner or {})[id]
+  if off == nil or owner == nil then return off end
+  for _, script in ipairs(run.scripts[owner] or {}) do
+    local ok, active = pcall(function() return script.Active end)
+    if ok and active == true then return off end
+  end
+  return nil
 end
 
 -- Count one record as down, leaving it at its off key where it has one.
@@ -1582,7 +1609,8 @@ end
 -- down with every flag still at 1 in the running game, which is the leak the
 -- whole quiesce exists to close. The write happens after the release, for the
 -- same reason the panel does it in that order: the value the game keeps is the
--- one written last.
+-- one written last. A flag whose script is off already is down once released:
+-- that script's own `[DISABLE]` is what put it back.
 --
 -- Nothing is counted until every check it needed has passed. A record with no
 -- identity cannot be looked up in that list of keys at all, so it leaves here
@@ -1593,7 +1621,7 @@ local function countRecordDown(run, entry)
     markUnsettled(run, entry.name)
     return
   end
-  local off = switchOffValue(entry.id)
+  local off = switchOffValue(run, entry.id)
   if off ~= nil then
     local written = pcall(function() entry.record.Value = off end)
     local readOk, value = pcall(function() return entry.record.Value end)
@@ -1750,7 +1778,7 @@ local function advanceQuiesce()
   -- out is not the game being clean: a table whose `[DISABLE]` keeps switching
   -- another record on would otherwise be reported as put down with one of its
   -- cheats still running. What is still on then is named instead.
-  local again, complete = activeRecordsToQuiesce()
+  local again, complete = activeRecordsToQuiesce(run.scripts)
   if again and not complete then markUnsettled(run, "a record that could not be read") end
   if not again then
     -- Nothing can be verified at all, which is a failed quiesce rather than a
@@ -1833,14 +1861,15 @@ local function executeCommand(command)
       result(command.generation, nil, false, nil, "put_down=0;unsettled=", "a quiesce is already running", "quiesce_unsettled")
       return
     end
-    local records, complete = activeRecordsToQuiesce()
+    local scripts = {}
+    local records, complete = activeRecordsToQuiesce(scripts)
     if not records then
       result(command.generation, nil, false, nil, "put_down=0;unsettled=", "AddressList unavailable", "address_list_unavailable")
       return
     end
     state.quiesce = {
       generation = command.generation, records = records, index = 0, put_down = 0,
-      unsettled = {}, named = {}, pending = nil, ticks = 0, sweeps = 0,
+      unsettled = {}, named = {}, pending = nil, ticks = 0, sweeps = 0, scripts = scripts,
     }
     -- A list that is what this managed to ask about rather than what the table
     -- holds. Named now, because the walk that follows it cannot discover what

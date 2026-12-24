@@ -14,7 +14,7 @@ from ce_decky.ct_hooks import bytes_held, flags_safe_to_switch_off
 from ce_decky.ct_inspector import MAX_DROPDOWN_BYTES, inspect_table
 from ce_decky.profiles import ConfiguredValue, GameProfile, StartupPreference
 from ce_decky.session_protocol import (
-    effective_startup_plan, outside_read_only_list, script_switch_ids, startup_left_on, switch_off_values,
+    effective_startup_plan, outside_read_only_list, script_switch_ids, startup_left_on, switch_off_owners, switch_off_values,
 )
 
 ON_OFF = "<DropDownList>0:Disabled\n1:Enabled</DropDownList>"
@@ -1052,6 +1052,16 @@ def test_a_record_read_through_a_pointer_has_no_default_of_the_name(tmp_path: Pa
     inspection = _inspect(tmp_path, _script(1, _narrow("dd 1"), behind))
     found = next(control for control in inspection.controls if control.id == 3)
     assert (found.owner_script_id, found.declared_default, found.switch_off_is_safe) == (1, None, False)
+
+
+def test_the_stop_is_told_the_script_a_flag_stands_in_wherever_it_is_filed(tmp_path: Path):
+    flag, own = _entry(2, "Cheat", address="bFlag", more=ON_OFF), _entry(3, "Own", more=ON_OFF)
+    beside = _inspect(tmp_path, _script(1, _narrow("dd 1")), flag, own)
+    inside = _inspect(tmp_path, _script(1, _narrow("dd 1"), _script(4, "[ENABLE]\nnop\n[DISABLE]", flag + own)))
+    # 3 is the game's own and names no script, inside one or not.
+    for inspection in (beside, inside):
+        assert dict(switch_off_values(inspection)) == {2: "0", 3: "0"}
+        assert switch_off_owners(inspection) == ((2, 1),)
 
 
 def test_a_flag_remembered_off_with_no_key_is_named_and_not_written(tmp_path: Path):

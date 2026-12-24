@@ -1188,7 +1188,7 @@ describe("Pinned live controls", () => {
     api.getRuntimeStatus.mockResolvedValue(live);
     runtimeClient.queryRuntimeControls.mockResolvedValue({ envelope: live, results });
     runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ ...{ envelope: live, results }, unavailable: [] });
-    runtimeClient.deactivateAllActiveControls.mockResolvedValue({ queried: 2, active: 2, deactivated: 2, deactivatedIds: [21, 20], corrected: 0, correctedIds: [], envelope: live });
+    runtimeClient.deactivateAllActiveControls.mockResolvedValue({ queried: 2, active: 2, deactivated: 2, deactivatedIds: [21, 20], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live });
     api.setRememberedCheats.mockResolvedValue({});
     renderContent();
 
@@ -1236,7 +1236,7 @@ describe("Pinned live controls", () => {
       .mockResolvedValue({ envelope: live, results: after, unavailable: [{ generation: 6, record_id: 21, ok: false, active: null, value: null, error: "MemoryRecord missing", error_code: "record_missing" }] });
     // Only the child and its script were active, so only they were switched off.
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 3, active: 2, deactivated: 2, deactivatedIds: [21, 20], corrected: 0, correctedIds: [], envelope: live,
+      queried: 3, active: 2, deactivated: 2, deactivatedIds: [21, 20], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live,
     });
     api.setRememberedCheats.mockResolvedValue({});
     renderContent();
@@ -1293,7 +1293,7 @@ describe("Pinned live controls", () => {
       .mockResolvedValueOnce({ envelope: live, results, unavailable: [] })
       .mockResolvedValue({ envelope: live, results: after, unavailable: [{ generation: 6, record_id: 21, ok: false, active: null, value: null, error: "MemoryRecord missing", error_code: "record_missing" }] });
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 4, active: 4, deactivated: 4, deactivatedIds: [21, 24, 23, 20], corrected: 0, correctedIds: [], envelope: live,
+      queried: 4, active: 4, deactivated: 4, deactivatedIds: [21, 24, 23, 20], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live,
     });
     api.setRememberedCheats.mockResolvedValue({});
     renderContent();
@@ -1348,7 +1348,7 @@ describe("Pinned live controls", () => {
       .mockResolvedValueOnce({ envelope: live, results, unavailable: [missing(21), missing(25)] })
       .mockResolvedValue({ envelope: live, results: after, unavailable: [missing(21), missing(25)] });
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 4, active: 1, deactivated: 1, deactivatedIds: [23], corrected: 0, correctedIds: [], envelope: live,
+      queried: 4, active: 1, deactivated: 1, deactivatedIds: [23], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live,
     });
     api.setRememberedCheats.mockResolvedValue({});
     renderContent();
@@ -1447,7 +1447,7 @@ describe("Pinned live controls", () => {
       .mockResolvedValueOnce({ envelope: live, results, unavailable: [] })
       .mockResolvedValue({ envelope: live, results: after, unavailable: [] });
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 8, active: 3, deactivated: 3, deactivatedIds: [27, 26, 20], corrected: 3, correctedIds: [29, 30, 31], envelope: live,
+      queried: 8, active: 3, deactivated: 3, deactivatedIds: [27, 26, 20], corrected: 3, correctedIds: [29, 30, 31], writtenOffIds: [], envelope: live,
     });
     api.setRememberedCheats.mockResolvedValue({});
     renderContent();
@@ -1491,7 +1491,7 @@ describe("Pinned live controls", () => {
     runtimeClient.queryRuntimeControls.mockResolvedValue({ envelope: live, results });
     runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results, unavailable: [] });
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 3, active: 3, deactivated: 3, deactivatedIds: [22, 21, 20], corrected: 0, correctedIds: [], envelope: live,
+      queried: 3, active: 3, deactivated: 3, deactivatedIds: [22, 21, 20], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live,
     });
     api.setRememberedCheats.mockResolvedValue({});
     renderContent();
@@ -1710,7 +1710,7 @@ describe("Pinned live controls", () => {
       // 42 still reads what was left in memory its script gave back.
       .mockResolvedValue({ envelope: live, results: reads([null, "??", "0", "0", "??"], false), unavailable: [] });
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 5, active: 5, deactivated: 5, deactivatedIds: [41, 42, 43, 44, 40], corrected: 0, correctedIds: [], envelope: live,
+      queried: 5, active: 5, deactivated: 5, deactivatedIds: [41, 42, 43, 44, 40], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live,
     });
     api.setRememberedCheats.mockClear();
     api.setRememberedCheats.mockResolvedValue({});
@@ -1724,6 +1724,44 @@ describe("Pinned live controls", () => {
     expect([41, 42, 43, 44].map((id) => kept.get(id))).toEqual([[false, null], [false, null], [false, "0"], [false, null]]);
   });
 
+  it("says which cheat the game put back on after Disable all wrote it off, once the rest is remembered", async () => {
+    const flag = (id: number, name: string, more: Record<string, unknown> = {}) => ({
+      ...inspect.controls[0], id, description: name, path: [name], structure: [name], kind: "dropdown",
+      dropdown_values: [["0", "Off"], ["1", "On"]], switch_on_value: "1", ...more });
+    const controls = [flag(7, "Fly"), flag(8, "Quest done"), flag(9, "bGod"), flag(10, "Speed")];
+    api.inspectTableSha.mockResolvedValue({ ...inspect, controls, script_switch_ids: [9], switch_off_values: controls.map(({ id }) => [id, "0"]) });
+    const live = liveRuntime();
+    const reads = (active: boolean, values: string[]) => controls.map(({ id }, at) =>
+      ({ generation: 9, record_id: id, ok: true, active: active && id !== 8, value: values[at], error: null }));
+    for (const [values, said] of [
+      // 8 is the game's own and nothing was written to it; 9 is in memory its
+      // script gave back; 10 has no address any more.
+      [["1", "1", "1", "??"], /did not keep the off value of \u201cFly\u201d, so that cheat may/],
+      [["7", "1", "1", "5"], /did not keep the off value of \u201cFly\u201d, \u201cSpeed\u201d, so those cheats may/],
+      [["00", "1", "1", "0"], null],
+    ] as [string[], RegExp | null][]) {
+      live.status.results = reads(true, ["1", "1", "1", "1"]);
+      api.getRuntimeStatus.mockResolvedValue(live);
+      api.setRememberedCheats.mockClear();
+      api.setRememberedCheats.mockResolvedValue({});
+      decky.toast.mockClear();
+      runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: live.status.results, unavailable: [] });
+      runtimeClient.deactivateAllActiveControls.mockImplementation(async () => {
+        runtimeClient.queryRuntimeControlsPartial.mockResolvedValue({ envelope: live, results: reads(false, values), unavailable: [] });
+        return { queried: 4, active: 3, deactivated: 3, deactivatedIds: [7, 9, 10], corrected: 0, correctedIds: [], writtenOffIds: [7, 9, 10], envelope: live };
+      });
+      renderContent();
+      await screen.findByText(/^\d+ active/);
+      fireEvent.click(await screen.findByRole("button", { name: "Disable all" }));
+
+      await waitFor(() => expect(api.setRememberedCheats).toHaveBeenCalled());
+      expect(api.setRememberedCheats.mock.calls.at(-1)![2]).toContainEqual({ record_id: 7, active: false, value: values[0] === "00" ? "0" : null });
+      if (said) await waitFor(() => expect(failureShown()).toMatch(said));
+      else await waitFor(() => expect(decky.toast).toHaveBeenCalled());
+      cleanup();
+    }
+  });
+
   it("remembers what Disable all switched off although one cheat did not take its off key", async () => {
     // Thrown before it was remembered, every cheat that had gone off came back
     // with the next Auto-load, for one the game would not let go of.
@@ -1733,7 +1771,7 @@ describe("Pinned live controls", () => {
     api.setRememberedCheats.mockResolvedValue({});
     const live = liveRuntime();
     runtimeClient.deactivateAllActiveControls.mockResolvedValue({
-      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], envelope: live,
+      queried: 1, active: 1, deactivated: 1, deactivatedIds: [7], corrected: 0, correctedIds: [], writtenOffIds: [], envelope: live,
       notPutBack: { recordIds: [7], error: new Error("one could not be put back to its off value") },
     });
     renderContent();

@@ -121,6 +121,7 @@ def _descriptor(
     status_path: str = "Z:\\status.txt",
     table_has_lua: bool = False,
     switch_off: tuple[tuple[int, str], ...] = (),
+    switch_off_owners: tuple[tuple[int, int], ...] = (),
 ) -> bytes:
     return render_descriptor(
         SessionDescriptor(
@@ -136,6 +137,7 @@ def _descriptor(
             is_shortcut=False,
             table_has_lua=table_has_lua,
             switch_off=switch_off,
+            switch_off_owners=switch_off_owners,
         )
     )
 
@@ -3755,6 +3757,56 @@ def test_a_switch_that_will_not_take_its_off_value_is_named_rather_than_counted(
     assert answered[-1].error_code == "quiesce_unsettled"
     assert "unsettled=6" in (answered[-1].value or "")
     assert "put_down=0" in (answered[-1].value or "")
+
+
+_ALLOCATES = "[ENABLE]\nalloc(bFlag,4)\n[DISABLE]\n"
+
+
+@pytest.mark.parametrize(("records", "written"), [
+    # Off before the stop, the flag still on: at what was left there, and at nothing.
+    ({5: {"active": False, "script": _ALLOCATES}, 6: {"active": True, "value": "1"}}, False),
+    ({5: {"active": False, "script": _ALLOCATES}, 6: {"active": True, "value": "??", "value_error": True}}, False),
+    ({5: {"active": False, "script": _ALLOCATES}, 6: {"active": True, "value": "1", "activation_async_ticks": 2}}, False),
+    # Taken down during the walk by a deeper script that goes first.
+    ({5: {"active": True, "script": _ALLOCATES}, 6: {"active": True, "value": "1"}, 8: {"active": False},
+      7: {"active": True, "parent": 8, "script": "[ENABLE]\n[DISABLE]\n", "deactivates_on_disable": 5}}, False),
+    # Running until the walk reaches it, which is after the flag.
+    ({5: {"active": True, "script": _ALLOCATES}, 6: {"active": True, "value": "1"}}, True),
+    # The ID answers to no script that is on.
+    ({5: {"active": True}, 6: {"active": True, "value": "1"}}, False),
+], ids=["stale", "unread", "async", "taken-down", "live", "not-a-script"])
+def test_a_stop_writes_a_flag_off_only_while_its_script_runs(tmp_path: Path, records: dict, written: bool):
+    """After its script the address is nobody's: the write lands on other memory, or fails for a game that is clean."""
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(switch_off=((6, "0"),), switch_off_owners=((6, 5),)),
+        scenario={
+            "target_process": "game.exe", "target_pid": 4321, "record_order": sorted(records),
+            "records": records, "steps": [{"ticks": 12}],
+        },
+        controls={"control.txt": _control(RuntimeCommand(1, "quiesce"))},
+    )
+    answered = [item for item in run.status().results if item.generation == 1]
+    assert answered and answered[-1].ok is True and (answered[-1].value or "").endswith(";unsettled=")
+    left = [line for line in run.stdout.splitlines() if line.startswith("value 6 ")]
+    assert left == [f"value 6 {'0' if written else records[6]['value']}"]
+    order = [line for line in run.stdout.splitlines() if line.startswith("deactivated ")]
+    assert "deactivated 6" in order and (not written or order == ["deactivated 6", "deactivated 5"])
+
+
+def test_a_switch_of_the_games_own_is_written_off_whatever_script_is_off(tmp_path: Path):
+    run = _run(
+        tmp_path,
+        descriptor=_descriptor(switch_off=((4, "0"), (6, "0")), switch_off_owners=((6, 5),)),
+        scenario={
+            "target_process": "game.exe", "target_pid": 4321, "record_order": [4, 5, 6],
+            "records": {4: {"active": True, "value": "1"}, 5: {"active": False, "script": _ALLOCATES}, 6: {"active": True, "value": "1"}},
+            "steps": [{"ticks": 8}],
+        },
+        controls={"control.txt": _control(RuntimeCommand(1, "quiesce"))},
+    )
+    assert "put_down=2;unsettled=" in [item.value for item in run.status().results if item.generation == 1]
+    assert [line for line in run.stdout.splitlines() if line.startswith("value ") and line[6] in "46"] == ["value 4 0", "value 6 1"]
 
 
 def test_a_record_that_comes_on_while_the_quiesce_walks_is_still_put_down(tmp_path: Path):
